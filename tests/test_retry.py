@@ -85,7 +85,7 @@ def test_terminal_errors_do_not_retry_even_with_server_advice(runner, code, stat
 @pytest.mark.parametrize("hints, retry_after, delay, scheduled", [
     ({"resets_at": 2800}, None, 1800, True),
     ({"resets_in_seconds": "120", "retry_after_ms": 240000}, 180, 240, True),
-    ({"resets_at": 999, "resets_in_seconds": "NaN", "retry_after_ms": -1}, None, 300, False),
+    ({"resets_at": 999, "resets_in_seconds": "NaN", "retry_after_ms": -1}, None, 60, False),
     ({}, 0, 60, True),
 ])
 def test_usage_reset_schedule(runner, monkeypatch, hints, retry_after, delay, scheduled):
@@ -96,14 +96,14 @@ def test_usage_reset_schedule(runner, monkeypatch, hints, retry_after, delay, sc
 
 def test_usage_limit_without_reset_polls_but_stops_at_the_budget(runner, monkeypatch):
     mod, agent, waits, _, sends, script = runner
-    monkeypatch.setattr(mod, "USAGE_LIMIT_MAX_WAIT_S", 600)
+    monkeypatch.setattr(mod, "USAGE_LIMIT_MAX_WAIT_S", 120)
     agent.credentials = lambda refresh: (None, "chatgpt")
     body = json.dumps({"error": {"code": mod.USAGE_LIMIT_CODE}})
     script([mod._providers.HTTPStatusError(429, body)] * 3)
     with pytest.raises(mod.ModelError) as failed:
         agent.call_model()
     assert failed.value.code == mod.USAGE_LIMIT_CODE
-    assert waits == [300, 300] and len(sends) == 3
+    assert waits == [60, 60] and len(sends) == 3
 
 
 @pytest.mark.parametrize("code, retry_after, settings", [

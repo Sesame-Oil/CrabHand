@@ -89,8 +89,8 @@ NON_RETRYABLE_CODES = {
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 CHATGPT_USAGE_LIMIT_CODES = {USAGE_LIMIT_CODE, "usage_limit_reached"}
-USAGE_LIMIT_POLL_S = 300.0
-USAGE_LIMIT_MAX_WAIT_S = 5 * 3600 + USAGE_LIMIT_POLL_S
+USAGE_LIMIT_POLL_S = 60.0
+USAGE_LIMIT_MAX_WAIT_S = 5 * 3600 + 5 * 60
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}

@@ -176,7 +176,7 @@ are respected without shortening a long delay. After HTTP retries, only server a
 and invalid-request errors stop. An expired ChatGPT access token is refreshed once.
 
 On ChatGPT sign-in only, `auto_resume_usage_limit` keeps a blocked model request pending and automatically
-retries it when the plan says usage resets. Without a reset time, it checks every five minutes. It waits up to
+retries it when the plan says usage resets. Without a reset time, it checks every minute. It waits up to
 five hours plus five minutes per blocked request (or the remaining `retry_budget_s`, if lower); a reset reported
 beyond the remaining budget stops the turn. Previously completed tools are not rerun. Stop cancels the wait.
 The Freehand process must remain running: closing it or rebooting does not schedule a restart. Set
