@@ -1,0 +1,588 @@
+use crate::config::{Auth, Config, OPENAI_BASE, Provider};
+use crate::session::{now, private_dir, private_file, write_atomic, write_json};
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use fs2::FileExt;
+use reqwest::{Client, Url};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time,
+};
+use uuid::Uuid;
+
+const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+const DYNAMIC_CLIENT: &str = "dynamic_agent_client";
+const CALLBACK: &str = "/auth/callback";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Chatgpt,
+    ApiKey,
+    None,
+}
+
+pub struct Credential {
+    pub kind: Kind,
+    pub token: Option<String>,
+    pub(crate) subject: Option<String>,
+}
+
+pub fn client() -> Result<Client> {
+    Client::builder()
+        .user_agent(format!("freehand-rs/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("create HTTP client")
+}
+
+fn auth_base() -> Result<Url> {
+    let value = env::var("FREEHAND_AUTH_BASE").unwrap_or_else(|_| "https://auth.openai.com".into());
+    let url = Url::parse(&value).context("invalid OAuth base")?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        bail!("OAuth base must be an HTTPS origin (or HTTP loopback)");
+    }
+    Ok(url)
+}
+
+#[derive(Clone)]
+pub struct Store {
+    home: PathBuf,
+    http: Client,
+    #[cfg(test)]
+    pub(crate) fake_chatgpt: bool,
+}
+
+impl Store {
+    pub fn new(home: &Path, http: Client) -> Self {
+        Self {
+            home: home.into(),
+            http,
+            #[cfg(test)]
+            fake_chatgpt: false,
+        }
+    }
+
+    fn read(&self) -> Result<Value> {
+        let path = self.home.join("auth.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let data: Value = serde_json::from_slice(&bytes).context("invalid auth.json")?;
+                if !data.is_object() {
+                    bail!("auth.json must be a JSON object");
+                }
+                Ok(data)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+            Err(e) => Err(e).context("read auth.json"),
+        }
+    }
+
+    fn save(&self, data: &Value) -> Result<()> {
+        write_json(&self.home.join("auth.json"), data)
+    }
+
+    async fn lock(&self) -> Result<fs::File> {
+        private_dir(&self.home)?;
+        let file = private_file(&self.home.join("auth.lock"), false)?;
+        time::timeout(Duration::from_secs(90), async {
+            loop {
+                match FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => return Ok(file),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        time::sleep(Duration::from_millis(100)).await
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await
+        .context("timed out waiting on auth.lock")?
+        .context("lock auth.json")
+    }
+
+    fn active(data: &Value) -> Option<(&str, &Value)> {
+        let id = data.get("active")?.as_str()?;
+        Some((id, data.get("accounts")?.get(id)?))
+    }
+
+    fn active_plan(data: &Value) -> bool {
+        Self::active(data)
+            .is_some_and(|(_, a)| a["plan_usage"] == true && a["refresh_token"].is_string())
+    }
+
+    pub fn status(&self) -> Result<Value> {
+        let data = self.read()?;
+        let api_keys: Vec<_> = data["api_keys"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+            .collect();
+        Ok(json!({"chatgpt": Self::active_plan(&data), "api_keys_saved": api_keys}))
+    }
+
+    pub async fn save_key(&self, name: &str, value: Option<&str>) -> Result<()> {
+        let _lock = self.lock().await?;
+        let mut data = self.read()?;
+        let keys = map_field(&mut data, "api_keys")?;
+        if let Some(value) = value {
+            keys.insert(name.into(), json!(value));
+        } else {
+            keys.remove(name);
+        }
+        self.save(&data)
+    }
+
+    pub async fn credential(&self, cfg: &Config, refresh: bool) -> Result<Credential> {
+        #[cfg(test)]
+        if self.fake_chatgpt {
+            assert!(cfg.api_base.starts_with("http://127.0.0.1:"));
+            return Ok(Credential {
+                kind: Kind::Chatgpt,
+                token: Some("test-placeholder".into()),
+                subject: Some("test".into()),
+            });
+        }
+        if cfg.auth == Auth::None {
+            return Ok(Credential {
+                kind: Kind::None,
+                token: None,
+                subject: None,
+            });
+        }
+        let data = self.read()?;
+        let env_key = || {
+            env::var(&cfg.api_key_env)
+                .ok()
+                .filter(|key| !key.is_empty())
+        };
+        let key = || {
+            env_key().or_else(|| {
+                data["api_keys"][&cfg.api_key_env]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            })
+        };
+        let plan = cfg.allows_plan_auth()
+            && (cfg.auth == Auth::Chatgpt
+                || (cfg.auth == Auth::Auto
+                    && Self::active_plan(&data)
+                    && (cfg.api_key_env == cfg.provider.defaults().2 || key().is_none())));
+        if plan {
+            return Ok(Credential {
+                kind: Kind::Chatgpt,
+                token: Some(self.plan_token(&data, refresh).await?),
+                subject: Self::active(&data).map(|(subject, _)| subject.into()),
+            });
+        }
+        if let Some(token) = key() {
+            return Ok(Credential {
+                kind: Kind::ApiKey,
+                token: Some(token),
+                subject: None,
+            });
+        }
+        if cfg.auth == Auth::ApiKey
+            || cfg.provider == Provider::Anthropic
+            || cfg.api_base.trim_end_matches('/') == OPENAI_BASE
+        {
+            bail!(
+                "no API credential; set {} or sign in with `freehand-rs login`",
+                cfg.api_key_env
+            );
+        }
+        Ok(Credential {
+            kind: Kind::None,
+            token: None,
+            subject: None,
+        })
+    }
+
+    async fn plan_token(&self, first: &Value, force: bool) -> Result<String> {
+        let (subject, account) =
+            Self::active(first).context("sign in with `freehand-rs login` first")?;
+        if !Self::active_plan(first) {
+            bail!("this sign-in does not have ChatGPT plan access; sign in again");
+        }
+        let fresh = |a: &Value| a["expires_at"].as_f64().unwrap_or(0.0) > now() + 300.0;
+        if !force && fresh(account) {
+            return Ok(field(account, "access_token")?.into());
+        }
+        let _lock = self.lock().await?;
+        let mut data = self.read()?;
+        let (current, acct) =
+            Self::active(&data).context("sign in with `freehand-rs login` first")?;
+        if current != subject || !Self::active_plan(&data) {
+            bail!("ChatGPT sign-in changed; retry the task manually");
+        }
+        if fresh(acct) && (!force || acct["access_token"] != account["access_token"]) {
+            return Ok(field(acct, "access_token")?.into());
+        }
+        let token = self
+            .token(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", field(acct, "client_id")?),
+                ("refresh_token", field(acct, "refresh_token")?),
+                ("resource", OPENAI_BASE),
+            ])
+            .await?;
+        let acct = &mut data["accounts"][subject];
+        apply_token(acct, &token)?;
+        let access = field(acct, "access_token")?.into();
+        self.save(&data)?;
+        Ok(access)
+    }
+
+    async fn token(&self, fields: &[(&str, &str)]) -> Result<Value> {
+        let url = auth_base()?.join("/api/accounts/oauth/token")?;
+        let response = self
+            .http
+            .post(url)
+            .form(fields)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .context("OAuth token request failed")?;
+        if !response.status().is_success() {
+            bail!(
+                "OAuth token exchange failed (HTTP {}); sign in again",
+                response.status()
+            );
+        }
+        response
+            .json()
+            .await
+            .context("invalid OAuth token response")
+    }
+
+    pub async fn login(&self, port: u16, new_account: bool, no_browser: bool) -> Result<()> {
+        let data = self.read()?;
+        let existing = if new_account {
+            None
+        } else {
+            Self::active(&data)
+        };
+        let client_id = existing
+            .and_then(|(_, a)| a["client_id"].as_str())
+            .unwrap_or(DYNAMIC_CLIENT);
+        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+            Err(e) if port != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                TcpListener::bind(("127.0.0.1", 0)).await?
+            }
+            result => result?,
+        };
+        let redirect = format!(
+            "http://127.0.0.1:{}{CALLBACK}",
+            listener.local_addr()?.port()
+        );
+        let verifier = secret();
+        let state = secret();
+        let nonce = secret();
+        let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+        let host_id = self.host_id().await?;
+        let mut url = auth_base()?.join("/api/accounts/authorize")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.extend_pairs([
+                ("client_id", client_id),
+                ("response_type", "code"),
+                ("redirect_uri", &redirect),
+                (
+                    "scope",
+                    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+                ),
+                ("resource", OPENAI_BASE),
+                ("state", &state),
+                ("nonce", &nonce),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("ext_agent_host_id", &host_id),
+            ]);
+            if client_id == DYNAMIC_CLIENT {
+                q.append_pair("agent_name_hint", "Freehand");
+            } else if let Some(email) = existing.and_then(|(_, a)| a["email"].as_str()) {
+                q.append_pair("login_hint", email);
+            }
+        }
+        eprintln!("Continue with ChatGPT in your browser:\n{url}");
+        if !no_browser {
+            open_browser(url.as_str());
+        }
+        let (code, issued) = time::timeout(Duration::from_secs(600), callback(listener, &state))
+            .await
+            .context("timed out waiting for sign-in")??;
+        let issued = match (client_id, issued.as_deref()) {
+            (DYNAMIC_CLIENT, Some(value)) if !value.is_empty() && value != DYNAMIC_CLIENT => value,
+            (DYNAMIC_CLIENT, _) => bail!("callback did not contain an issued client ID"),
+            (expected, value) if value.is_none() || value == Some(expected) => expected,
+            _ => bail!("callback client ID did not match this sign-in"),
+        };
+        let token = self
+            .token(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", issued),
+                ("code", &code),
+                ("code_verifier", &verifier),
+                ("redirect_uri", &redirect),
+                ("resource", OPENAI_BASE),
+            ])
+            .await?;
+        let claims = check_claims(field(&token, "id_token")?, issued, &nonce)?;
+        let subject = field(&claims, "sub")?;
+        if existing.is_some_and(|(id, _)| client_id != DYNAMIC_CLIENT && id != subject) {
+            bail!("account does not match; use login --new-account for a different account");
+        }
+        let _lock = self.lock().await?;
+        let mut data = self.read()?;
+        let acct = map_field(&mut data, "accounts")?
+            .entry(subject)
+            .or_insert_with(|| json!({}));
+        acct["subject"] = json!(subject);
+        acct["client_id"] = json!(issued);
+        acct["email"] = claims["email"].clone();
+        acct["issuer"] = claims["iss"].clone();
+        acct["ext_agent_host_id"] = json!(host_id);
+        apply_token(acct, &token)?;
+        data["active"] = json!(subject);
+        self.save(&data)?;
+        println!("Signed in with ChatGPT.");
+        Ok(())
+    }
+
+    async fn host_id(&self) -> Result<String> {
+        let _lock = self.lock().await?;
+        let path = self.home.join("host_id");
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.trim().starts_with("urn:uuid:") {
+                return Ok(text.trim().into());
+            }
+        }
+        let value = Uuid::new_v4().urn().to_string();
+        write_atomic(&path, format!("{value}\n").as_bytes())?;
+        Ok(value)
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        let _lock = self.lock().await?;
+        let mut data = self.read()?;
+        let Some((id, acct)) = Self::active(&data) else {
+            return Ok(());
+        };
+        let id = id.to_owned();
+        if let (Some(token), Some(client_id)) =
+            (acct["refresh_token"].as_str(), acct["client_id"].as_str())
+        {
+            let result = async {
+                let base = auth_base()?;
+                let discovery: Value = self
+                    .http
+                    .get(base.join("/.well-known/openid-configuration")?)
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let endpoint = Url::parse(field(&discovery, "revocation_endpoint")?)?;
+                if endpoint.origin() != base.origin() {
+                    bail!("unexpected revocation origin");
+                }
+                self.http
+                    .post(endpoint)
+                    .form(&[
+                        ("token", token),
+                        ("token_type_hint", "refresh_token"),
+                        ("client_id", client_id),
+                    ])
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if result.is_err() {
+                eprintln!("Remote revocation could not be confirmed; clearing local sign-in.");
+            }
+        }
+        if let Some(acct) = data["accounts"][&id].as_object_mut() {
+            for key in ["access_token", "refresh_token", "id_token", "expires_at"] {
+                acct.remove(key);
+            }
+        }
+        self.save(&data)
+    }
+}
+
+fn map_field<'a>(
+    value: &'a mut Value,
+    name: &str,
+) -> Result<&'a mut serde_json::Map<String, Value>> {
+    let field = value
+        .as_object_mut()
+        .context("invalid auth record")?
+        .entry(name)
+        .or_insert_with(|| json!({}));
+    field
+        .as_object_mut()
+        .with_context(|| format!("invalid auth field {name}"))
+}
+
+fn field<'a>(data: &'a Value, name: &str) -> Result<&'a str> {
+    data[name]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("missing auth field {name}"))
+}
+
+fn apply_token(account: &mut Value, token: &Value) -> Result<()> {
+    if !account.is_object() {
+        bail!("invalid account record");
+    }
+    let access = field(token, "access_token")?;
+    let refresh = field(token, "refresh_token")?;
+    let expires = token["expires_in"]
+        .as_f64()
+        .filter(|v| *v > 0.0)
+        .context("missing auth expiry")?;
+    if let Some(scopes) = token["scope"].as_str().filter(|s| !s.is_empty()) {
+        let scopes: Vec<_> = scopes.split_whitespace().collect();
+        account["plan_usage"] = json!(scopes.contains(&PLAN_SCOPE));
+        account["scopes"] = json!(scopes);
+    }
+    account["access_token"] = json!(access);
+    account["refresh_token"] = json!(refresh);
+    account["expires_at"] = json!(now() + expires);
+    Ok(())
+}
+
+fn check_claims(token: &str, client_id: &str, nonce: &str) -> Result<Value> {
+    // This token comes directly from the token endpoint over TLS (OIDC Core §3.1.3.7).
+    let payload = token.split('.').nth(1).context("malformed ID token")?;
+    let claims: Value = serde_json::from_slice(&B64.decode(payload).context("malformed ID token")?)
+        .map_err(|_| anyhow::anyhow!("malformed ID token"))?;
+    let issuer = auth_base()?;
+    let aud = &claims["aud"];
+    let correct_aud = aud == client_id
+        || aud
+            .as_array()
+            .is_some_and(|values| values.iter().any(|v| v == client_id));
+    if claims["iss"] != issuer.as_str().trim_end_matches('/')
+        || !correct_aud
+        || claims["nonce"] != nonce
+        || claims["exp"].as_f64().unwrap_or(0.0) < now() - 60.0
+    {
+        bail!("ID token claims did not match this sign-in");
+    }
+    field(&claims, "sub")?;
+    Ok(claims)
+}
+
+fn secret() -> String {
+    [
+        Uuid::new_v4().simple().to_string(),
+        Uuid::new_v4().simple().to_string(),
+    ]
+    .concat()
+}
+
+async fn callback(listener: TcpListener, state: &str) -> Result<(String, Option<String>)> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let request = time::timeout(Duration::from_secs(3), async {
+            let mut buf = Vec::new();
+            let mut block = [0u8; 1024];
+            while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                let n = stream.read(&mut block).await?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&block[..n]);
+                if buf.windows(4).any(|x| x == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Ok::<_, std::io::Error>(buf)
+        })
+        .await;
+        let Ok(Ok(buf)) = request else {
+            continue;
+        };
+        let request = String::from_utf8_lossy(&buf);
+        let target = request
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("GET "))
+            .and_then(|line| line.split_whitespace().next())
+            .filter(|path| path.starts_with('/'));
+        let url = target.and_then(|target| Url::parse(&format!("http://127.0.0.1{target}")).ok());
+        let result = url.filter(|url| url.path() == CALLBACK).and_then(|url| {
+            let fields: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            if fields.get("state").map(String::as_str) != Some(state) {
+                return None;
+            }
+            Some(
+                fields
+                    .get("code")
+                    .filter(|_| !fields.contains_key("error"))
+                    .cloned()
+                    .map(|code| (code, fields.get("client_id").cloned()))
+                    .context("browser sign-in did not complete"),
+            )
+        });
+        let success = matches!(result, Some(Ok(_)));
+        let (status, body) = if success {
+            (
+                "200 OK",
+                "Sign-in response received. Return to the terminal.",
+            )
+        } else {
+            ("400 Bad Request", "This response did not complete sign-in.")
+        };
+        let _ = stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+            Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await;
+        if let Some(result) = result {
+            return result;
+        }
+    }
+}
+
+pub fn open_browser(url: &str) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}

@@ -278,6 +278,12 @@ ChatGPT 로그인으로 작업 중 사용 한도에 걸리면, Freehand가 리�
 끄려면 새 세션용 `~/.freehand/config.json` 또는 기존 세션의 `config.json`에
 `"auto_resume_usage_limit": false`를 설정하세요.
 
+## Rust 버전 (이 포크)
+
+[Rust 구현과 빌드 방법](rust/README.md)을 참고하세요. `freehand-rs`는 Python 없이 실행되는 별도 실행 파일이며,
+기존 Python 버전과 세션을 분리합니다. 대화형·헤드리스 명령줄과 로컬 웹 화면을 지원하지만 아직 원본의 전체 기능을
+대체하지는 않습니다.
+
 ## 라이선스
 
 MIT 라이선스입니다. [LICENSE](LICENSE)를 참조하십시오.

@@ -1,0 +1,326 @@
+use crate::{
+    auth::{Kind, Store},
+    provider::{self, ApiError, Reply},
+    session::{Session, now, private_dir},
+    tool, usage,
+};
+use anyhow::{Context, Result, bail};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::{path::PathBuf, time::Duration};
+
+pub struct Agent {
+    pub session: Session,
+    pub store: Store,
+    pub http: Client,
+}
+
+impl Agent {
+    pub async fn run(
+        &mut self,
+        input: Option<(&str, &[PathBuf])>,
+        event: impl FnMut(Value),
+    ) -> Result<String> {
+        self.run_with_cancel(input, event, async {
+            tokio::signal::ctrl_c().await.context("listen for Ctrl-C")
+        })
+        .await
+    }
+
+    pub async fn run_with_cancel(
+        &mut self,
+        input: Option<(&str, &[PathBuf])>,
+        mut event: impl FnMut(Value),
+        cancelled: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<String> {
+        let cfg = self.session.config.clone();
+        self.session.reload_items()?;
+        provider::repair(cfg.provider, &mut self.session.items);
+        if let Some((text, images)) = input {
+            let user = provider::user(cfg.provider, text, images)?;
+            self.session.items.push(user);
+            if self.session.info.title.is_none() {
+                self.session.info.title = Some(text.chars().take(100).collect());
+            }
+        } else if !self.session.info.unfinished {
+            bail!("this session has no unfinished turn");
+        }
+        self.session.info.unfinished = true;
+        self.session.info.status = "running".into();
+        self.session.save()?;
+        event(json!({"type":"session", "id":self.session.info.id}));
+        let result = tokio::select! {
+            result = self.turn(&mut event) => result,
+            interrupted = cancelled => match interrupted {
+                Ok(()) => Err(anyhow::anyhow!("interrupted by user")),
+                Err(error) => Err(error),
+            },
+        };
+        let usage_limit = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<ApiError>())
+            .is_some_and(ApiError::plan_limit);
+        self.session.info.status = if result.is_ok() {
+            "done"
+        } else if usage_limit {
+            "stopped_usage_limit"
+        } else {
+            "error"
+        }
+        .into();
+        self.session.info.unfinished = result.is_err();
+        provider::repair(cfg.provider, &mut self.session.items);
+        self.session.save()?;
+        result
+    }
+
+    async fn turn(&mut self, event: &mut impl FnMut(Value)) -> Result<String> {
+        let cfg = self.session.config.clone();
+        let logs = self.session.dir.join("outputs");
+        let mut text = String::new();
+        for _ in 0..cfg.max_turns {
+            self.session.reload_items()?;
+            self.session.info.calls += 1;
+            let turn = self.session.info.calls;
+            let reply = self.model_call(turn, event).await?;
+            self.session.trace(
+                &json!({"type":"response", "call":turn, "output":reply.items, "usage":reply.usage}),
+            )?;
+            if !reply.text.is_empty() {
+                event(json!({"type":"text", "text":reply.text}));
+                text = reply.text;
+            }
+            self.session.items.extend(reply.items);
+            self.session.save()?;
+            for (index, call) in reply.calls.iter().enumerate() {
+                private_dir(&logs)?;
+                let path = logs.join(format!("{turn}-{}.txt", index + 1));
+                event(json!({"type":"tool_start", "name":call.name, "args":call.args}));
+                let result = tool::run(
+                    call,
+                    &self.session.info.cwd,
+                    &path,
+                    cfg.bash_timeout_s,
+                    &cfg.api_key_env,
+                )
+                .await;
+                self.session
+                    .items
+                    .push(provider::tool_result(cfg.provider, &call.id, &result));
+                self.session.save()?;
+                event(json!({"type":"tool_end", "name":call.name, "result":result}));
+            }
+            if reply.calls.is_empty() && !reply.incomplete {
+                return Ok(text);
+            }
+        }
+        bail!("max_turns={} reached", cfg.max_turns)
+    }
+
+    async fn model_call(&mut self, turn: usize, event: &mut impl FnMut(Value)) -> Result<Reply> {
+        let cfg = self.session.config.clone();
+        let mut refreshed = false;
+        let mut force_refresh = false;
+        let mut regular = 0_u32;
+        let mut usage_waited = 0.0;
+        let mut total_waited = 0.0;
+        let mut usage_retries = 0;
+        let mut initial_auth = None;
+        loop {
+            let credential = self.store.credential(&cfg, force_refresh).await?;
+            force_refresh = false;
+            let identity = (credential.kind, credential.subject.as_deref());
+            let first =
+                initial_auth.get_or_insert_with(|| (identity.0, identity.1.map(str::to_owned)));
+            if (first.0, first.1.as_deref()) != identity {
+                bail!(
+                    "authentication method or account changed during retry; resume the session manually"
+                );
+            }
+            let body = provider::request(
+                &cfg,
+                &self.session.items,
+                &self.session.prompt,
+                &self.session.info.id,
+                credential.kind == Kind::Chatgpt,
+            );
+            self.session
+                .trace(&json!({"type":"request", "call":turn, "body":body}))?;
+            event(json!({"type":"model_call", "turn":turn}));
+            let error = match provider::send(&self.http, &cfg, &credential, &body).await {
+                Ok(reply) => return Ok(reply),
+                Err(error) => error,
+            };
+            self.session
+                .trace(&json!({"type":"error", "call":turn, "message":error.to_string()}))?;
+            let api = error.downcast_ref::<ApiError>();
+            if api.is_some_and(|e| e.status == 401)
+                && credential.kind == Kind::Chatgpt
+                && !refreshed
+            {
+                force_refresh = true;
+                refreshed = true;
+                continue;
+            }
+            if let Some(limit) = api.filter(|e| e.plan_limit()) {
+                if limit.status == 429
+                    && credential.kind == Kind::Chatgpt
+                    && cfg.auto_resume_usage_limit
+                {
+                    if let Some(wait) =
+                        usage::plan(limit, now(), usage_waited, total_waited, cfg.retry_budget_s)
+                    {
+                        usage_retries += 1;
+                        self.session.info.status = "waiting_usage_limit".into();
+                        self.session.save()?;
+                        event(
+                            json!({"type":"retry", "layer":"usage_limit", "reason":"ChatGPT plan usage limit reached",
+                            "wait_s":wait.seconds, "retry_at":now()+wait.seconds, "scheduled":wait.scheduled, "attempt":usage_retries}),
+                        );
+                        tokio::time::sleep(Duration::from_secs_f64(wait.seconds)).await;
+                        usage_waited += wait.seconds;
+                        total_waited += wait.seconds;
+                        self.session.info.status = "running".into();
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
+            let retryable = api.is_some_and(|e| {
+                !matches!(
+                    e.code(),
+                    Some("insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached")
+                ) && (matches!(e.status, 408 | 409 | 500..=599)
+                    || e.status == 429
+                        && (e.retry_after.is_some()
+                            || matches!(
+                                e.code(),
+                                Some("rate_limit_exceeded" | "rate_limit_error")
+                            )))
+            }) || error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_body());
+            if !retryable || regular >= 5 {
+                return Err(error);
+            }
+            let wait = api
+                .and_then(|error| error.retry_after)
+                .unwrap_or(0.2 * 2_f64.powi(regular as i32));
+            if wait > 24.0 * 3600.0
+                || cfg
+                    .retry_budget_s
+                    .is_some_and(|budget| wait + total_waited > budget)
+            {
+                return Err(error);
+            }
+            regular += 1;
+            event(
+                json!({"type":"retry", "layer":"request", "reason":error.to_string(), "wait_s":wait,
+                "retry_at":now()+wait,"attempt":regular,"max_retries":5}),
+            );
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+            total_waited += wait;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Settings};
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn plan_limit_resumes_same_request_after_one_minute_without_rerunning_bash() {
+        type Requests = Arc<Mutex<Vec<Value>>>;
+        async fn fake(
+            State(requests): State<Requests>,
+            Json(req): Json<Value>,
+        ) -> impl IntoResponse {
+            let mut requests = requests.lock().unwrap();
+            requests.push(req);
+            match requests.len() {
+                1 => (
+                    StatusCode::OK,
+                    Json(
+                        json!({"output":[{"type":"function_call","call_id":"first","name":"bash",
+                    "arguments":"{\"command\":\"echo once >> count.txt\"}"}]}),
+                    ),
+                ),
+                2 => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error":{"type":"usage_limit_reached"}})),
+                ),
+                _ => (
+                    StatusCode::OK,
+                    Json(
+                        json!({"output":[{"type":"message","role":"assistant","content":[{"text":"done"}]}]}),
+                    ),
+                ),
+            }
+        }
+        let requests = Requests::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route("/v1/responses", post(fake))
+            .with_state(requests.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let cfg = Config::new(
+            Settings::default(),
+            Settings {
+                api_base: Some(api_base),
+                ..Settings::default()
+            },
+            false,
+        )
+        .unwrap();
+        let http = Client::builder().no_proxy().build().unwrap();
+        let mut store = Store::new(folder.path(), http.clone());
+        store.fake_chatgpt = true;
+        let session = Session::create(folder.path(), folder.path().into(), cfg).unwrap();
+        let mut agent = Agent {
+            session,
+            store,
+            http,
+        };
+        let mut waits = Vec::new();
+        let mut paused_at = None;
+        let result = agent
+            .run_with_cancel(
+                Some(("count", &[])),
+                |event| {
+                    if event["layer"] == "usage_limit" {
+                        waits.push(event["wait_s"].as_f64().unwrap());
+                        tokio::time::pause();
+                        paused_at = Some(tokio::time::Instant::now());
+                    } else if event["type"] == "model_call" {
+                        if let Some(start) = paused_at.take() {
+                            assert!(start.elapsed() >= Duration::from_secs(60));
+                            tokio::time::resume();
+                        }
+                    }
+                },
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(waits, vec![60.0]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1], requests[2]);
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("count.txt")).unwrap(),
+            "once\n"
+        );
+        server.abort();
+    }
+}

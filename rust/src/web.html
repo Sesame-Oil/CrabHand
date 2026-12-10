@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Freehand Rust</title><style>
+body{font:16px system-ui;max-width:60rem;padding:1rem;margin:auto;color:#18181b;background:#fafafa}
+header, .buttons{display:flex;gap:.7rem;align-items:center;flex-wrap:wrap}h1{margin-right:auto}button,select,textarea{font:inherit}textarea{display:block;width:100%;box-sizing:border-box;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:1rem;border:1px solid #ddd;border-radius:.5rem}small{color:#555}
+</style><header><h1>Freehand Rust</h1><label>Session <select id="sessions"><option value="">New session</option></select></label></header>
+<p><small>Local agent. Commands run with the current user's permissions, not in a sandbox.</small></p>
+<form id="run"><label for="task">Task</label><textarea id="task" rows="5"></textarea><div class="buttons">
+<button id="send" type="submit">Run</button><button id="retry" type="button">Retry unfinished turn</button>
+<button id="stop" type="button" disabled>Stop</button><span id="status" role="status"></span></div></form>
+<section id="events" aria-live="polite"></section><script src="/app.js" defer></script></html>
