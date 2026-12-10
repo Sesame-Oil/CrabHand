@@ -82,6 +82,64 @@ def test_terminal_errors_do_not_retry_even_with_server_advice(runner, code, stat
     assert len(sends) == 1 and waits == []
 
 
+@pytest.mark.parametrize("hints, retry_after, delay, scheduled", [
+    ({"resets_at": 2800}, None, 1800, True),
+    ({"resets_in_seconds": "120", "retry_after_ms": 240000}, 180, 240, True),
+    ({"resets_at": 999, "resets_in_seconds": "NaN", "retry_after_ms": -1}, None, 300, False),
+    ({}, 0, 60, True),
+])
+def test_usage_reset_schedule(runner, monkeypatch, hints, retry_after, delay, scheduled):
+    mod, *_ = runner
+    monkeypatch.setattr(mod.time, "time", lambda: 1000)
+    assert mod.usage_limit_delay(json.dumps({"error": hints}), retry_after) == (delay, scheduled)
+
+
+def test_usage_limit_without_reset_polls_but_stops_at_the_budget(runner, monkeypatch):
+    mod, agent, waits, _, sends, script = runner
+    monkeypatch.setattr(mod, "USAGE_LIMIT_MAX_WAIT_S", 600)
+    agent.credentials = lambda refresh: (None, "chatgpt")
+    body = json.dumps({"error": {"code": mod.USAGE_LIMIT_CODE}})
+    script([mod._providers.HTTPStatusError(429, body)] * 3)
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert failed.value.code == mod.USAGE_LIMIT_CODE
+    assert waits == [300, 300] and len(sends) == 3
+
+
+@pytest.mark.parametrize("code, retry_after, settings", [
+    ("subscription_sharing_usage_limit_exceeded", 7 * 24 * 3600, {}),
+    ("subscription_sharing_usage_limit_exceeded", 600, {"retry_budget_s": 300}),
+    ("subscription_sharing_usage_limit_exceeded", 600, {"auto_resume_usage_limit": False}),
+    ("insufficient_quota", 600, {}),
+])
+def test_usage_limit_does_not_wait_for_longer_resets_or_quota_errors(runner, code, retry_after, settings):
+    mod, agent, waits, _, sends, script = runner
+    agent.cfg.update(settings)
+    agent.credentials = lambda refresh: (None, "chatgpt")
+    script([mod._providers.HTTPStatusError(429, json.dumps({"error": {"code": code}}), retry_after)])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert failed.value.code == code and not waits and len(sends) == 1
+
+
+def test_usage_limit_wait_can_be_cancelled(runner):
+    mod, agent, _, _, sends, script = runner
+    agent.credentials = lambda refresh: (None, "chatgpt")
+    body = json.dumps({"error": {"code": mod.USAGE_LIMIT_CODE}})
+    script([mod._providers.HTTPStatusError(429, body)])
+    agent._sleep = lambda delay: (agent.cancel(), mod.Agent._sleep(agent, delay))
+    with pytest.raises(mod.Cancelled):
+        agent.call_model()
+    assert len(sends) == 1
+
+
+def test_auto_resume_usage_limit_can_be_disabled_for_new_sessions(tmp_path, monkeypatch):
+    from freehand import session
+
+    monkeypatch.setattr(session, "load_settings", lambda: {"auto_resume_usage_limit": False})
+    assert session.new_config(tmp_path, interactive=True)["auto_resume_usage_limit"] is False
+
+
 @pytest.mark.parametrize("error", [ConnectionError("offline"), urllib.error.URLError(socket.gaierror("DNS"))])
 def test_remote_network_waits_past_stream_limit_and_eventually_recovers(runner, error):
     mod, agent, waits, events, sends, script = runner

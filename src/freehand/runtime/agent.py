@@ -27,6 +27,7 @@ import getpass
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -87,6 +88,9 @@ NON_RETRYABLE_CODES = {
     "model_not_found", "content_policy_violation",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
+CHATGPT_USAGE_LIMIT_CODES = {USAGE_LIMIT_CODE, "usage_limit_reached"}
+USAGE_LIMIT_POLL_S = 300.0
+USAGE_LIMIT_MAX_WAIT_S = 5 * 3600 + USAGE_LIMIT_POLL_S
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
@@ -221,6 +225,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "request_extra": None,
     "accounts": None,
     "retry_budget_s": None,
+    "auto_resume_usage_limit": True,
     "request_max_retries": 4,
     "stream_max_retries": 5,
     "unbounded_connection_retries": True,
@@ -261,6 +266,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "request_extra": "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}",
         "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; "
                           "null = use retry counts and keep waiting for a lost network",
+        "auto_resume_usage_limit": "wait for ChatGPT plan usage to reset and retry the blocked model call",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
@@ -656,6 +662,34 @@ def _innermost(message: str) -> str:
     return re.sub(r"\s+", " ", message).strip()[:400]
 
 
+def usage_limit_delay(body: str, retry_after: float | None) -> tuple[float, bool]:
+    """Prefer the service's schedule over polling; do not infer a reset time from the plan name or other accounts."""
+    waits: list[float] = []
+
+    def add(value: Any, offset: float = 0.0, scale: float = 1.0) -> None:
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            try:
+                delay = float(value) * scale - offset
+            except (ValueError, OverflowError):
+                return
+            if math.isfinite(delay) and delay >= 0:
+                waits.append(delay)
+
+    add(retry_after)
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        for fields in (payload, error) if isinstance(error, dict) else (payload,):
+            add(fields.get("resets_at"), offset=time.time())
+            add(fields.get("resets_in_seconds"))
+            add(fields.get("retry_after_ms"), scale=0.001)
+    # A zero or very short hint should not turn a real usage cap into a tight retry loop.
+    return (max(60.0, *waits), True) if waits else (USAGE_LIMIT_POLL_S, False)
+
+
 def retry_delay(attempt: int) -> float:
     return RETRY_DELAY_S * 2 ** min(attempt, 32) * random.uniform(0.9, 1.1)
 
@@ -899,8 +933,9 @@ class Agent:
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
-            if "progress_updates" in data and type(data["progress_updates"]) is not bool:
-                raise ValueError("progress_updates must be true or false")
+            for key in ("progress_updates", "auto_resume_usage_limit"):
+                if key in data and type(data[key]) is not bool:
+                    raise ValueError(f"{key} must be true or false")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -1126,6 +1161,24 @@ class Agent:
             self.meta["throttle_wait_s"] += wait
         return True
 
+    def _wait_for_usage_reset(self, body: str, retry_after: float | None, waited: float, attempt: int) -> float:
+        wait, scheduled = usage_limit_delay(body, retry_after)
+        remaining = USAGE_LIMIT_MAX_WAIT_S - waited
+        budget = self.cfg.get("retry_budget_s")
+        if budget is not None:
+            remaining = min(remaining, float(budget) - self._retry_waited)
+        if wait > remaining:
+            return 0.0
+        # Save already delivered messages as well as the previously completed tool results before a long wait.
+        if self.saved_len != len(self.items) or self.edited_pending:
+            self.save_transcript(good=False)
+        self.save_meta()
+        self._backoff(wait, "ChatGPT plan usage limit reached", attempt, 429,
+                      "Waiting for the reported reset; this task will continue automatically." if scheduled else
+                      "No reset time reported. Freehand will check again and continue when usage is available.",
+                      layer="usage_limit")
+        return wait
+
     def fallback_http(self, detail: str) -> None:
         self._ws_off = True
         message = "Falling back from WebSockets to HTTPS transport."
@@ -1244,7 +1297,8 @@ class Agent:
 
     def call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
-        unreadable = retries = connection_retries = 0
+        unreadable = retries = connection_retries = usage_retries = 0
+        usage_waited = 0.0
         limit = self._retry_limit("stream_max_retries")
         self._retry_waited = 0.0
         last: Exception | None = None
@@ -1273,31 +1327,42 @@ class Agent:
                 if unreadable > 1:
                     raise last from None
                 reason, status = "the response could not be read", 200
-            except _providers.HTTPStatusError as exc:
+            except (_providers.HTTPStatusError, StreamFailure) as exc:
                 self._check_cancel()
-                last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
+                http_error = isinstance(exc, _providers.HTTPStatusError)
+                code = _auth.error_code(exc.body) if http_error else exc.code or _auth.error_code(exc.body)
+                usage_limit = kind == "chatgpt" and code in CHATGPT_USAGE_LIMIT_CODES
+                status = exc.status if http_error else (429 if usage_limit or code == USAGE_LIMIT_CODE else 200)
+                last = ModelError(status, exc.body)
+                if status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
-                if last.code in NON_RETRYABLE_CODES:
+                if usage_limit and status == 429:
+                    if self.cfg.get("auto_resume_usage_limit") is True:
+                        waited = self._wait_for_usage_reset(exc.body, exc.retry_after, usage_waited, usage_retries)
+                        if waited:
+                            usage_waited += waited
+                            usage_retries += 1
+                            continue
                     raise last from None
-                # HTTP 5xx has already used its request retries. Only server advice permits another batch.
-                rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
-                if not (exc.status in (408, 409) or (exc.status == 429 and rate_limit)
-                        or (exc.status == 429 or exc.status >= 500) and exc.retry_after is not None):
-                    raise self._gave_up(last) from None
-                retry_after, status = exc.retry_after, exc.status
-                reason, detail = f"HTTP {status}", error_detail(exc.body)
-            except StreamFailure as exc:
-                self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
-                        or (self.edited_pending and last.rejects_transcript_edit())):
+                if code in NON_RETRYABLE_CODES:
                     raise last from None
                 retry_after = exc.retry_after
-                if exc.code in ("server_overloaded", "policy_capacity_unavailable") and retry_after is None:
-                    raise last from None
-                status, reason, detail = last.status, f"the stream failed ({exc.code})", error_detail(exc.body)
+                detail = error_detail(exc.body)
+                if http_error:
+                    # HTTP 5xx has already used its request retries. Only server advice permits another batch.
+                    rate_limit = code in ("rate_limit_exceeded", "rate_limit_error")
+                    if not (status in (408, 409) or (status == 429 and rate_limit)
+                            or (status == 429 or status >= 500) and retry_after is not None):
+                        raise self._gave_up(last) from None
+                    reason = f"HTTP {status}"
+                else:
+                    if (image_input_error(exc.body) or _compaction.overflow(last)
+                            or (self.edited_pending and last.rejects_transcript_edit())):
+                        raise last from None
+                    if code in ("server_overloaded", "policy_capacity_unavailable") and retry_after is None:
+                        raise last from None
+                    reason = f"the stream failed ({code})"
             except StreamInterrupted as exc:
                 self._check_cancel()
                 last, reason = exc, _connection_problem(exc)
@@ -1764,7 +1829,8 @@ class Agent:
                     self.save_transcript()
                     self.save_meta()
                     continue
-                if exc.code == USAGE_LIMIT_CODE:
+                if (exc.code == USAGE_LIMIT_CODE or (exc.status == 429 and exc.code == "usage_limit_reached"
+                                                     and self.meta.get("auth") == "chatgpt")):
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
                                                    f"of it). Manage usage: {_auth.USAGE_URL}")
                 if exc.code == "context_length_exceeded" or re.search(

@@ -57,6 +57,16 @@ def test_diagnostics_are_visible_escaped_and_countdown_does_not_duplicate(page):
     assert not page.eval("Boolean(log.querySelector('.retry-status'))")
 
 
+def test_chatgpt_usage_wait_shows_reset_and_keeps_stop_available(page):
+    begin(page)
+    show(page, {"type": "retry", "layer": "usage_limit", "status": 429, "wait_s": 3600,
+                "detail": "Waiting for the reported reset; this task will continue automatically."})
+    assert page.eval("log.querySelector('.retry-label').textContent") == "Waiting for ChatGPT usage reset"
+    assert page.eval("log.querySelector('.retry-status button').textContent") == "Stop"
+    show(page, {"type": "retry_end"})
+    assert not page.eval("Boolean(log.querySelector('.retry-status'))")
+
+
 def test_network_status_restores_from_hello_and_is_translated(page):
     begin(page)
     page.eval("show({type:'hello',state:{busy:true,project:null,cwd:'/work',queued:[],pending:{},retry:{"

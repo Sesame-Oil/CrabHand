@@ -268,6 +268,16 @@ AgentOpt 시리즈 프로젝트는 계속 추가될 예정입니다. 자세한 �
 Freehand는 OpenAI, Anthropic, Google과 제휴 관계가 없으며 이들로부터 보증을 받지도 않았습니다. ChatGPT, Codex, Claude,
 Claude Code, Gemini, Gemini CLI는 각 소유자의 상표이며, 여기서는 호환성을 설명하기 위한 목적으로만 언급합니다.
 
+## ChatGPT 사용 한도 자동 재개 (이 포크)
+
+ChatGPT 로그인으로 작업 중 사용 한도에 걸리면, Freehand가 리셋 시각까지 기다렸다가 같은 요청을
+다시 보내 작업을 이어갑니다. 리셋 시각을 받지 못하면 5분마다 확인하며, 대기는 기본적으로 요청당
+최대 5시간 5분입니다. API 키 할당량 오류는 자동 재개 대상이 아닙니다. 대기 중에는 작업을 취소할 수
+있고, Freehand 프로세스를 종료하거나 서버를 재부팅하면 자동으로 다시 시작하지 않습니다.
+
+끄려면 새 세션용 `~/.freehand/config.json` 또는 기존 세션의 `config.json`에
+`"auto_resume_usage_limit": false`를 설정하세요.
+
 ## 라이선스
 
 MIT 라이선스입니다. [LICENSE](LICENSE)를 참조하십시오.
