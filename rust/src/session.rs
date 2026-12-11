@@ -31,6 +31,15 @@ pub fn private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 
+pub fn managed_workspace(home: &Path, path: &Path) -> bool {
+    [("rust-workspaces", 1), ("worktrees", 2)]
+        .into_iter()
+        .any(|(directory, depth)| {
+            path.strip_prefix(home.join(directory))
+                .is_ok_and(|relative| relative.components().count() == depth)
+        })
+}
+
 pub fn private_file(path: &Path, create_new: bool) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
@@ -110,6 +119,14 @@ struct ConnectionChange {
     info: Info,
     items: Vec<Value>,
     prompt: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ConversationBackup {
+    items: Vec<Value>,
+    info: Info,
+    provider: Provider,
+    retained: String,
 }
 
 impl ConnectionChange {
@@ -334,6 +351,72 @@ impl Session {
             .filter(|(_, item)| crate::context::user_start(item))
             .nth(turn)
             .map(|(index, _)| index)
+    }
+
+    pub fn rewind_points(&self) -> Result<Vec<Value>> {
+        let history = self.history_items()?;
+        let archived = history
+            .iter()
+            .filter(|item| crate::context::user_start(item))
+            .count()
+            .saturating_sub(
+                self.items
+                    .iter()
+                    .filter(|item| crate::context::user_start(item))
+                    .count(),
+            );
+        Ok(history.iter().filter(|item| crate::context::user_start(item)).enumerate()
+            .map(|(turn, item)| json!({"turn":turn,"archived":turn < archived,
+                "text":crate::instructions::user_text(&crate::context::text(item)).chars().take(240).collect::<String>()}))
+            .collect())
+    }
+
+    pub fn rewind_cut(&self, turn: usize) -> Result<usize> {
+        let archived = self
+            .rewind_points()?
+            .iter()
+            .take_while(|row| row["archived"] == true)
+            .count();
+        turn.checked_sub(archived)
+            .and_then(|turn| self.user_boundary(turn))
+            .context("choose a turn within the current model context")
+    }
+
+    pub fn has_rewind_backup(&self) -> bool {
+        self.dir.join("conversation-before-rewind.json").is_file()
+    }
+
+    pub fn rewind_conversation(&mut self, cut: usize) -> Result<()> {
+        let retained = self.items.get(..cut).context("invalid rewind point")?;
+        let backup = ConversationBackup {
+            items: self.items.clone(),
+            info: self.info.clone(),
+            provider: self.config.provider,
+            retained: fingerprint(&json!(retained))?,
+        };
+        write_json(&self.dir.join("conversation-before-rewind.json"), &backup)?;
+        self.items.truncate(cut);
+        self.info.unfinished = false;
+        self.info.status = "idle".into();
+        self.save()
+    }
+
+    pub fn put_conversation_back(&mut self) -> Result<()> {
+        let path = self.dir.join("conversation-before-rewind.json");
+        let backup: ConversationBackup =
+            serde_json::from_slice(&fs::read(&path)?).context("read conversation recovery")?;
+        anyhow::ensure!(
+            self.config.provider.transcript() == backup.provider.transcript()
+                && self.info.calls == backup.info.calls
+                && backup.retained == fingerprint(&json!(self.items))?,
+            "the conversation changed after the rewind"
+        );
+        self.items = backup.items;
+        self.info.status = backup.info.status;
+        self.info.unfinished = backup.info.unfinished;
+        self.save()?;
+        fs::remove_file(path)?;
+        Ok(())
     }
 
     pub fn history_items(&self) -> Result<Vec<Value>> {

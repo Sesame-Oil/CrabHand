@@ -40,6 +40,8 @@ let titleEnabled = false;
 let completionVersion = 0;
 const pageOpenedAt = Date.now() / 1000;
 const marked = new Map();
+let findText = '';
+let findIndex = -1;
 
 const pathQuery = value => encodeURIComponent(value || '');
 async function request(path, method = 'GET', data, place = workspace) {
@@ -503,7 +505,76 @@ async function manage() {
       const file = await sessionAction('export', { format });
       download('freehand-' + selected + '.' + format, file.contents, 'text/plain;charset=utf-8');
     })),
-    button('Context', async () => display(JSON.stringify(await sessionAction('context'), null, 2))));
+    button('Context', async () => display(JSON.stringify(await sessionAction('context'), null, 2))),
+    button('Rewind', rewindPanel));
+}
+
+async function rewindPanel() {
+  if (!selected || busy) throw Error('Choose an idle session');
+  const [info, catalog] = await Promise.all([sessionAction('snapshots'), projects()]);
+  const session = selected;
+  const turn = document.createElement('select');
+  turn.setAttribute('aria-label', 'Conversation turn');
+  turn.replaceChildren(...info.turns.filter(row => !row.archived).map(row => new Option(row.text || 'Image', row.turn)));
+  const snapshot = document.createElement('select');
+  snapshot.setAttribute('aria-label', 'File snapshot');
+  snapshot.replaceChildren(new Option('Select a file snapshot', ''), ...info.snapshots.map(row =>
+    new Option(new Date(row.time * 1000).toLocaleString() + ' · ' + row.label, row.id)));
+  const files = document.createElement('div');
+  const chosen = new Set();
+  async function loadFiles() {
+    chosen.clear();
+    files.replaceChildren();
+    const id = snapshot.value;
+    if (!id) return;
+    const { paths } = await sessionAction('snapshot-paths', { title: id });
+    if (id !== snapshot.value || session !== selected) return;
+    for (const path of paths) {
+      const row = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = true;
+      chosen.add(path);
+      check.onchange = () => { if (check.checked) chosen.add(path); else chosen.delete(path); };
+      row.append(check, path);
+      files.append(row, document.createElement('br'));
+    }
+  }
+  snapshot.onchange = () => loadFiles().catch(error => { status.textContent = error.message; });
+  turn.onchange = () => {
+    const number = Number(turn.value);
+    snapshot.value = info.snapshots.find(row => Number.isInteger(row.turn) && row.turn >= number)?.id || '';
+    snapshot.onchange();
+  };
+  async function refresh() {
+    await switchSession(session, false);
+    await rewindPanel();
+  }
+  async function restore(what) {
+    if (session !== selected || busy) return;
+    if (what !== 'code' && turn.value === '') throw Error('Choose a conversation turn');
+    if (what !== 'conversation' && (!snapshot.value || !chosen.size)) throw Error('Choose at least one file');
+    if (!window.confirm('Rewind the selected changes?')) return;
+    await window.freehandSaveDrafts();
+    await sessionAction('rewind', { what, turn: Number(turn.value), title: snapshot.value || null, paths: [...chosen] });
+    await refresh();
+  }
+  panel.replaceChildren(turn, snapshot, files, button('Preview selected snapshot', async () => {
+    if (!snapshot.value) throw Error('Choose a file snapshot');
+    const result = await sessionAction('diff', { title: snapshot.value });
+    const detail = document.createElement('div');
+    detail.innerHTML = diffHtml(result.patch);
+    files.append(detail);
+  }), ...[['Conversation only', 'conversation'], ['Files only', 'code'], ['Conversation and files', 'both']]
+    .map(([label, what]) => button(label, () => restore(what))));
+  if (info.recover_conversation) panel.append(button('Put conversation back', async () => {
+    await window.freehandSaveDrafts();
+    await sessionAction('put-back', { what: 'conversation' }); await refresh();
+  }));
+  if (info.recover_files) panel.append(button('Put files back', async () => {
+    await sessionAction('put-back', { what: 'code' }); await refresh();
+  }));
+  if (turn.options.length) turn.onchange();
 }
 function theme(value) {
   document.documentElement.dataset.theme = value === 'system'
@@ -755,6 +826,22 @@ async function gitPanel() {
     ['Diff', 'diff'], ['Stashes', 'stash-list'], ['Stash', 'stash'], ['Pop stash', 'stash-pop'],
     ['Fetch', 'fetch'], ['Fast-forward pull', 'pull'],
   ]) controls.append(button(label, () => git(key)));
+  const pullRequest = async action => {
+    const reply = await api('/api/workbench/git', 'POST', { action });
+    const url = new URL(reply.url);
+    if (url.protocol !== 'https:') throw Error('The pull request address is invalid');
+    const link = document.createElement('a');
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    link.textContent = action === 'pr' ? 'Open GitHub compare page' : 'Open pull request';
+    output.replaceChildren(link);
+  };
+  const setRemote = async action => {
+    const name = window.prompt('Git remote name');
+    const url = name && window.prompt('Git remote URL');
+    if (url) await git(action, { name, url });
+  };
   controls.append(button('Staged diff', () => git('diff', { staged: true })),
     withValue('Stage file', 'stage', 'path', 'File relative to this folder'),
     withValue('Unstage file', 'unstage', 'path', 'File relative to this folder'),
@@ -764,13 +851,27 @@ async function gitPanel() {
     withValue('Create branch', 'branch', 'name', 'New branch'),
     withValue('Merge branch', 'merge', 'name', 'Branch to merge'),
     withValue('Delete merged branch', 'delete-branch', 'name', 'Merged branch to delete'),
-    button('Push', () => { if (window.confirm('Push the current branch?')) return git('push'); }),
+    button('Push', () => { if (window.confirm('Push the current branch?')) return git('push', { confirm: true }); }),
+    button('Prepare pull request', () => pullRequest('pr')),
+    button('View pull request', () => pullRequest('view-pr')),
+    button('Add remote', () => setRemote('remote-add')),
+    button('Change remote URL', () => setRemote('remote-set')),
+    button('Remove remote', () => {
+      const name = window.prompt('Git remote name');
+      if (name && window.confirm('Remove this remote?')) return git('remote-remove', { name, confirm: true });
+    }),
     button('Create worktree', async () => {
       const branch = window.prompt('New worktree branch');
       if (!branch?.trim()) return;
       const state = await api('/api/projects', 'GET', undefined, '');
       const result = await api('/api/projects', 'POST', { action: 'worktree', path: workspace || state.cwd, branch });
       await openWorkspace(result.path);
+    }), button('Remove clean worktree', async () => {
+      const path = window.prompt('Path of the linked worktree to remove');
+      if (!path || !window.confirm('Remove this clean worktree?')) return;
+      await api('/api/projects', 'POST', { action: 'remove-worktree', path, confirm: true });
+      await projects();
+      await git('worktrees');
     }));
   panel.replaceChildren(controls, output);
 }
@@ -807,6 +908,50 @@ function previewFile(result, path) {
       panel.append(frame);
     }));
   }
+}
+
+function previewActions(path) {
+  const actions = document.createElement('div');
+  actions.className = 'buttons';
+  const run = (action, fields = {}) => api('/api/workbench/file-action', 'POST', { path, action, ...fields });
+  actions.append(button('Back to files', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/'))),
+    button('Download', async () => {
+      const reply = await request('/api/workbench/download?path=' + pathQuery(path));
+      if (!reply.ok) throw Error((await reply.json()).error || 'Download failed');
+      download(path.split(/[\\/]/).pop(), await reply.blob(), 'application/octet-stream');
+    }), button('Open in app', () => run('open')), button('Show in folder', () => run('reveal')),
+    button('Copy path', async () => navigator.clipboard.writeText((await run('path')).path)));
+  if (window.freehandDesktop?.platform === 'darwin') actions.append(button('Open in Preview', () => run('preview')));
+  const editor = document.createElement('select');
+  editor.setAttribute('aria-label', 'Editor');
+  editor.replaceChildren(...[['code', 'VS Code'], ['cursor', 'Cursor'], ['windsurf', 'Windsurf'], ['zed', 'Zed']]
+    .map(([value, label]) => new Option(label, value)));
+  actions.append(editor, button('Open in editor', () => run('editor', { editor: editor.value })));
+  return actions;
+}
+
+function findInConversation(direction = 1) {
+  const matches = [...log.children].filter(node => findText && node.textContent.toLowerCase().includes(findText));
+  log.querySelector('[data-found]')?.removeAttribute('data-found');
+  if (!matches.length) return 'No matches';
+  findIndex = (findIndex + direction + matches.length) % matches.length;
+  const chosen = matches[findIndex];
+  chosen.dataset.found = '';
+  if (chosen.tagName === 'DETAILS') chosen.open = true;
+  chosen.scrollIntoView({ block: 'center' });
+  return `${findIndex + 1} of ${matches.length}`;
+}
+
+function conversationSearch() {
+  panel.hidden = false;
+  const search = field('Find in conversation', findText, 'search');
+  const count = document.createElement('span');
+  const move = direction => { count.textContent = findInConversation(direction); };
+  search.input.oninput = () => { findText = search.input.value.toLowerCase(); findIndex = -1; move(1); };
+  search.input.onkeydown = event => { if (event.key === 'Enter') move(event.shiftKey ? -1 : 1); };
+  panel.replaceChildren(search.wrap, button('Previous', () => move(-1)), button('Next', () => move(1)), count);
+  search.input.focus();
+  search.input.select();
 }
 async function usage() {
   const data = await api('/api/usage');
@@ -1000,14 +1145,9 @@ async function workbench(action, path = '') {
         }
       }));
     } else if (action === 'file') {
-      const result = await api('/api/workbench/file?path=' + pathQuery(path));
-      previewFile(result, path);
-      panel.prepend(button('Back to files', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/'))),
-        button('Download', async () => {
-          const reply = await request('/api/workbench/download?path=' + pathQuery(path));
-          if (!reply.ok) throw Error((await reply.json()).error || 'Download failed');
-          download(path.split(/[\\/]/).pop(), await reply.blob(), 'application/octet-stream');
-        }));
+      try { previewFile(await api('/api/workbench/file?path=' + pathQuery(path)), path); }
+      catch (problem) { display(problem.message); }
+      panel.prepend(previewActions(path));
     } else if (action === 'git') {
       await gitPanel();
     } else if (action === 'terminal') {
@@ -1039,6 +1179,11 @@ for (const key of [
 window.freehandDesktop?.onCommand((command, value) => {
   if (command === 'workbench') workbench(value);
   else if (command === 'new') switchSession('').then(() => task.focus());
+  else if (command === 'findtext') conversationSearch();
+  else if (command === 'findnext' || command === 'findprev') {
+    status.textContent = findInConversation(command === 'findprev' ? -1 : 1);
+  }
+  else if (command === 'sidebar') panel.hidden = !panel.hidden;
   else if (command === 'session' && value) switchSession(value).catch(e => { status.textContent = e.message; });
   else if (command === 'find' || command === 'settings') workbench(command);
   else if (command === 'folder' && value) {
@@ -1053,6 +1198,9 @@ api('/api/settings').then(data => {
 document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault(); workbench('search');
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault(); conversationSearch();
   }
 });
 async function restoreView() {

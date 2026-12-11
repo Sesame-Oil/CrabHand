@@ -892,6 +892,58 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         .await
         .unwrap();
     assert!(diff["patch"].as_str().unwrap().contains("+web"));
+    let action = |body: Value| {
+        http.post(format!("{url}api/sessions"))
+            .header("x-freehand-token", token)
+            .json(&body)
+    };
+    let review: Value = action(json!({"session":sid,"action":"snapshots"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let checkpoint = review["snapshots"][0]["id"].as_str().unwrap();
+    assert_eq!(review["snapshots"][0]["turn"], 0);
+    assert_eq!(review["turns"][0]["text"], "Check the website.");
+    let files: Value = action(json!({"session":sid,"action":"snapshot-paths","title":checkpoint}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(files["paths"], json!(["web.txt"]));
+    action(json!({"session":sid,"action":"rewind","turn":0,"what":"both","title":checkpoint,"paths":["web.txt"]}))
+        .send().await.unwrap().error_for_status().unwrap();
+    assert!(!temp.path().join("web.txt").exists());
+    let empty: Value = http
+        .get(format!("{url}api/history?session={sid}"))
+        .header("x-freehand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty["messages"], json!([]));
+    for what in ["code", "conversation"] {
+        action(json!({"session":sid,"action":"put-back","what":what}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("web.txt")).unwrap(),
+        "web\n"
+    );
     let out = http
         .post(format!("{url}api/snapshots/undo"))
         .header("x-freehand-token", token)
@@ -1225,6 +1277,29 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
         .await
         .unwrap();
     assert_eq!(csv["rows"], json!([["one", "two,three"]]));
+    let path: Value = send(
+        "workbench/file-action",
+        Some(json!({"action":"path","path":"test.csv"})),
+        true,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(path["path"], json!(project.join("test.csv")));
+    let denied = send(
+        "workbench/file-action",
+        Some(json!({"action":"reveal","path":"../home"})),
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 400);
     let copy = || {
         send(
             "workbench/copy-files",
@@ -1457,6 +1532,7 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
         os::fd::{AsRawFd, FromRawFd},
     };
     let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("sample image.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     let mock = server(
         "/v1/responses",
         vec![(
@@ -1494,7 +1570,7 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     );
     let mut child = cmd(root.path())
         .env("TERM", "xterm")
-        .args(["--api-base", &mock.url, "--auth", "none", "--tui"])
+        .args(["--api-base", &mock.url, "--auth", "none"])
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave)
@@ -1521,7 +1597,9 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     let mut rendered = Vec::new();
     let started = screen(&mut master, &mut rendered, b"Freehand Rust");
     let answered = started
-        && master.write_all(b"from terminal\r").is_ok()
+        && master
+            .write_all(b"\x1b[200~from terminal\nwith image \x1b[201~@sam\t\r")
+            .is_ok()
         && screen(&mut master, &mut rendered, b"viewport reply");
     let exited = answered
         && master.write_all(b"/quit\r").is_ok()
@@ -1537,5 +1615,15 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     );
     let calls = mock.task.join().unwrap();
     let text = calls[0]["input"][0]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(freehand_rs::instructions::user_text(text), "from terminal");
+    assert_eq!(
+        freehand_rs::instructions::user_text(text),
+        "from terminal\nwith image @'sample image.png'"
+    );
+    assert_eq!(calls[0]["input"][0]["content"][1]["type"], "input_image");
+    assert!(
+        calls[0]["input"][0]["content"][1]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
 }

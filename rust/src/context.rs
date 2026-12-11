@@ -143,7 +143,7 @@ fn update<'a>(provider: Provider, item: &'a Value, pending: &mut HashSet<&'a str
     }
 }
 
-fn text(item: &Value) -> String {
+pub(crate) fn text(item: &Value) -> String {
     let content = &item["content"];
     if let Some(text) = content.as_str() {
         text.into()

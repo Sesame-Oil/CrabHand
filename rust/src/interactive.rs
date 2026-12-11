@@ -5,7 +5,12 @@ use freehand_rs::{
     session::{self, Session},
 };
 use serde_json::{Value, json};
-use std::{env, ffi::OsStr, path::Path, process::Stdio};
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::{io::AsyncWriteExt, process::Command};
 
 pub fn text(item: &Value) -> String {
@@ -18,6 +23,36 @@ pub fn text(item: &Value) -> String {
             .filter_map(|block| block["text"].as_str())
             .collect::<String>()
     })
+}
+
+pub fn include_images(cwd: &Path, text: &str, images: &mut Vec<PathBuf>) {
+    for token in shlex::Shlex::new(text) {
+        let path = token
+            .trim_start_matches(['@', '('])
+            .trim_end_matches([',', '.', ')', ':', ';', '!', '?']);
+        if !Path::new(path)
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpeg" | "jpg" | "gif" | "webp"
+                )
+            })
+        {
+            continue;
+        }
+        let path = if let Some(relative) = path.strip_prefix("~/") {
+            env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(relative))
+                .unwrap_or_else(|| cwd.join(path))
+        } else {
+            cwd.join(path)
+        };
+        if path.is_file() && !images.contains(&path) {
+            images.push(path);
+        }
+    }
 }
 
 fn edit_settings(home: &Path, key: &str, value: Value) -> Result<()> {

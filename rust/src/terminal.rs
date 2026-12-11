@@ -114,8 +114,18 @@ impl Composer {
             KeyCode::Char(c) if !c.is_control() => self.insert([c]),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.chars.len(),
+            KeyCode::Home => {
+                self.cursor = self.chars[..self.cursor]
+                    .iter()
+                    .rposition(|c| *c == '\n')
+                    .map_or(0, |position| position + 1)
+            }
+            KeyCode::End => {
+                self.cursor += self.chars[self.cursor..]
+                    .iter()
+                    .position(|c| *c == '\n')
+                    .unwrap_or(self.chars.len() - self.cursor)
+            }
             KeyCode::Backspace if self.cursor > 0 => {
                 self.cursor -= 1;
                 self.chars.remove(self.cursor);
@@ -136,14 +146,117 @@ impl Composer {
         self.insert(text.chars());
     }
     fn view(&self, columns: usize) -> (String, usize) {
+        let display = |c| if c == '\n' { '↵' } else { c };
         let mut start = self.cursor;
         let mut cursor_column = 0;
-        while start > 0 && cursor_column + width(self.chars[start - 1]) < columns {
+        while start > 0 && cursor_column + width(display(self.chars[start - 1])) < columns {
             start -= 1;
-            cursor_column += width(self.chars[start]);
+            cursor_column += width(display(self.chars[start]));
         }
-        let shown: String = self.chars[start..].iter().collect();
+        let shown: String = self.chars[start..].iter().copied().map(display).collect();
         (truncate(&shown, columns), cursor_column)
+    }
+
+    fn next_word(&self) -> usize {
+        let mut index = self.cursor;
+        while index < self.chars.len() && !self.chars[index].is_whitespace() {
+            index += 1;
+        }
+        while index < self.chars.len() && self.chars[index].is_whitespace() {
+            index += 1;
+        }
+        index
+    }
+
+    fn previous_word(&self) -> usize {
+        let mut index = self.cursor;
+        while index > 0 && self.chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        while index > 0 && !self.chars[index - 1].is_whitespace() {
+            index -= 1;
+        }
+        index
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        self.chars.drain(start..end);
+        self.cursor = start;
+    }
+}
+
+struct Completion {
+    start: usize,
+    choices: Vec<String>,
+    next: usize,
+}
+
+impl Completion {
+    fn find(input: &Composer, home: &Path, agent: &Agent) -> Option<Self> {
+        let prefix = &input.chars[..input.cursor];
+        let start = prefix
+            .iter()
+            .rposition(|ch| ch.is_whitespace())
+            .map_or(0, |index| index + 1);
+        let token: String = prefix[start..].iter().collect();
+        let cwd = &agent.session.info.cwd;
+        let choices: Vec<_> = if let Some(query) = token.strip_prefix('@') {
+            crate::workbench::file_matches(cwd, home, query)
+                .into_iter()
+                .filter_map(|path| Some(format!("@{}", shlex::try_quote(&path).ok()?)))
+                .collect()
+        } else if let Some(query) = token
+            .strip_prefix('/')
+            .filter(|_| prefix[..start].iter().all(|c| c.is_whitespace()))
+        {
+            let mut names = [
+                "model",
+                "connection",
+                "effort",
+                "context",
+                "resume",
+                "fork",
+                "rename",
+                "new",
+                "usage",
+                "mcp",
+                "thinking",
+                "theme",
+                "copy",
+                "export",
+                "vim",
+                "diff",
+                "undo",
+                "skills",
+                "retry",
+                "help",
+                "quit",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            names.extend(commands::available(home, cwd, agent.session.config.trusted).into_keys());
+            names.sort_unstable();
+            names.dedup();
+            names
+                .into_iter()
+                .filter(|name| name.starts_with(query))
+                .map(|name| format!("/{name}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (!choices.is_empty()).then_some(Self {
+            start,
+            choices,
+            next: 0,
+        })
+    }
+
+    fn apply(&mut self, input: &mut Composer) {
+        input.remove(self.start, input.cursor);
+        input.insert(self.choices[self.next].chars().chain([' ']));
+        self.next = (self.next + 1) % self.choices.len();
     }
 }
 
@@ -177,16 +290,11 @@ impl View {
             thinking: settings(agent.session.home())["show_thinking"] == "full",
         };
         view.add("/help for commands · Ctrl+C cancels · Page Up/Down scrolls");
-        for item in agent
+        let history = agent
             .session
-            .items
-            .iter()
-            .rev()
-            .take(100)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
+            .history_items()
+            .unwrap_or_else(|_| agent.session.items.clone());
+        for item in &history[history.len().saturating_sub(100)..] {
             let role = match item["role"].as_str() {
                 Some(r @ ("user" | "assistant")) => r,
                 _ => continue,
@@ -422,9 +530,17 @@ pub async fn run(
     if let Some(initial) = initial {
         view.add(&format!("You: {initial}"));
         if let Some(agent) = agent.take() {
+            crate::interactive::include_images(&agent.session.info.cwd, &initial, &mut images);
+            let prompt = commands::expand(
+                &home,
+                &agent.session.info.cwd,
+                agent.session.config.trusted,
+                &initial,
+            )
+            .unwrap_or(initial);
             active = Some(begin(
                 agent,
-                Some(initial),
+                Some(prompt),
                 std::mem::take(&mut images),
                 tx.clone(),
             ));
@@ -433,7 +549,8 @@ pub async fn run(
     let mut history_at = 0;
     let mut vim = settings(&home)["editor_mode"] == "vim";
     let mut insert = !vim;
-    let mut queued = VecDeque::new();
+    let mut queued = VecDeque::<String>::new();
+    let mut completion = None;
     let mut tick = interval(Duration::from_millis(30));
     loop {
         view.draw(&mut screen)?;
@@ -456,7 +573,12 @@ pub async fn run(
                     }
                 } else if let Some(text) = queued.pop_front() {
                     view.add(&format!("You: {text}"));
-                    active = Some(begin(agent.take().unwrap(), Some(text), Vec::new(), tx.clone()));
+                    let agent = agent.take().unwrap();
+                    let mut images = Vec::new();
+                    crate::interactive::include_images(&agent.session.info.cwd, &text, &mut images);
+                    let prompt = commands::expand(&home, &agent.session.info.cwd, agent.session.config.trusted, &text)
+                        .unwrap_or(text);
+                    active = Some(begin(agent, Some(prompt), images, tx.clone()));
                 }
                 view.live.clear();
                 view.status("Ready");
@@ -466,7 +588,8 @@ pub async fn run(
                 let key = match event::read()? {
                     Event::Resize(..) => { view.dirty = true; continue; }
                     Event::Paste(text) => {
-                        view.input.insert(clean(&text).chars().map(|c| if c == '\n' { ' ' } else { c }));
+                        completion = None;
+                        view.input.insert(clean(&text).chars());
                         view.dirty = true;
                         continue;
                     }
@@ -475,18 +598,35 @@ pub async fn run(
                 };
                 let KeyEvent { code, modifiers, .. } = key;
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+                let alt = modifiers.contains(KeyModifiers::ALT);
+                if code != KeyCode::Tab { completion = None; }
                 match code {
                     KeyCode::Esc if vim => { insert = false; view.status("Vim normal"); }
                     KeyCode::Char('i') if vim && !insert && !ctrl => { insert = true; view.status("Vim insert"); }
                     KeyCode::Char('h') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Left); }
                     KeyCode::Char('l') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Right); }
                     KeyCode::Char('x') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Delete); }
+                    KeyCode::Char('0') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Home); }
+                    KeyCode::Char('$') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::End); }
+                    KeyCode::Char('b') if (vim && !insert && !ctrl) || alt => {
+                        view.input.cursor = view.input.previous_word(); view.dirty = true;
+                    }
+                    KeyCode::Char('w') if vim && !insert && !ctrl => {
+                        view.input.cursor = view.input.next_word(); view.dirty = true;
+                    }
+                    KeyCode::Char('f') if alt => { view.input.cursor = view.input.next_word(); view.dirty = true; }
+                    KeyCode::Char('a') if ctrl => { view.dirty |= view.input.edit(KeyCode::Home); }
+                    KeyCode::Char('e') if ctrl => { view.dirty |= view.input.edit(KeyCode::End); }
+                    KeyCode::Char('w') if ctrl => {
+                        view.input.remove(view.input.previous_word(), view.input.cursor); view.dirty = true;
+                    }
                     KeyCode::Char('u') if ctrl && active.is_some() => {
                         if let Some(text) = queued.pop_back() {
                             view.input.set(&text);
                             view.status("Queued message withdrawn");
                         }
                     }
+                    KeyCode::Char('u') if ctrl => { view.input.remove(0, view.input.cursor); view.dirty = true; }
                     KeyCode::Char('c') if ctrl => {
                         if let Some(cancel) = active.as_mut().and_then(|job| job.cancel.take()) {
                             let _ = cancel.send(());
@@ -510,8 +650,14 @@ pub async fn run(
                             view.dirty = true;
                         }
                     }
+                    KeyCode::Tab if insert && !ctrl => {
+                        if let Some(current) = agent.as_ref() {
+                            if completion.is_none() { completion = Completion::find(&view.input, &home, current); }
+                            if let Some(found) = completion.as_mut() { found.apply(&mut view.input); view.dirty = true; }
+                        }
+                    }
                     KeyCode::Enter => {
-                        if modifiers.contains(KeyModifiers::SHIFT) {
+                        if alt || modifiers.contains(KeyModifiers::SHIFT) {
                             view.input.insert(['\n']); view.dirty = true; continue;
                         }
                         if let Some(job) = &active {
@@ -601,7 +747,8 @@ pub async fn run(
                                     current.session.config.trusted, text).unwrap_or_else(|| text.to_owned());
                                 view.add(&format!("You: {text}"));
                                 view.status("Starting…");
-                                let images = std::mem::take(&mut images);
+                                let mut images = std::mem::take(&mut images);
+                                crate::interactive::include_images(&current.session.info.cwd, text, &mut images);
                                 active = Some(begin(agent.take().unwrap(), Some(prompt), images, tx.clone()));
                             }
                         }

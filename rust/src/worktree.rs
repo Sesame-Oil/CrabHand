@@ -214,3 +214,53 @@ pub async fn merge_back(cwd: &Path) -> Result<Value> {
     };
     Ok(json!({"output":output, "into":target, "main":main, "branch":source}))
 }
+
+pub async fn remove(home: &Path, cwd: &Path, target: &Path) -> Result<()> {
+    let cwd = root(cwd).await?;
+    let target = target
+        .canonicalize()
+        .context("resolve worktree to remove")?;
+    ensure!(cwd != target, "choose a different worktree");
+    ensure!(
+        crate::session::list(home, Some(&target))?.is_empty(),
+        "move the worktree's sessions to Trash first"
+    );
+    let listing = git(&cwd, ["worktree", "list", "--porcelain", "-z"]).await?;
+    ensure!(
+        listing
+            .split('\0')
+            .skip(1)
+            .filter_map(|entry| entry.strip_prefix("worktree "))
+            .any(|path| Path::new(path)
+                .canonicalize()
+                .is_ok_and(|path| path == target)),
+        "unknown linked worktree"
+    );
+    let dirty = git(
+        &target,
+        [
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+        ],
+    )
+    .await?;
+    ensure!(
+        dirty.is_empty(),
+        "worktree has modified, untracked, or ignored files"
+    );
+    successful(
+        run(
+            &cwd,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                OsStr::new("--"),
+                target.as_os_str(),
+            ],
+        )
+        .await?,
+    )?;
+    Ok(())
+}

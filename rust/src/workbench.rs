@@ -77,11 +77,9 @@ fn inspect(cwd: &Path, home: &Path, requested: &str) -> Result<(PathBuf, PathBuf
         );
     }
     let path = path.canonicalize()?;
-    let own_workspace = home.as_ref().is_some_and(|home| {
-        cwd.parent()
-            .is_some_and(|root| root == home.join("rust-workspaces"))
-            && cwd != home
-    });
+    let own_workspace = home
+        .as_ref()
+        .is_some_and(|home| freehand_rs::session::managed_workspace(home, cwd));
     ensure!(
         path.starts_with(cwd)
             && (own_workspace || home.as_ref().is_none_or(|home| !path.starts_with(home))),
@@ -253,6 +251,112 @@ pub fn download(cwd: &Path, home: &Path, requested: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+#[derive(serde::Deserialize)]
+pub struct FileAction {
+    pub path: String,
+    pub action: String,
+    pub editor: Option<String>,
+}
+
+pub async fn file_action(cwd: &Path, home: &Path, input: FileAction) -> Result<Value> {
+    let (path, _) = inspect(cwd, home, &input.path)?;
+    let action = input.action.as_str();
+    if action == "path" {
+        return Ok(json!({"path":path}));
+    }
+    let editor = input.editor.as_deref().unwrap_or("code");
+    let app = match editor {
+        "code" => "Visual Studio Code",
+        "cursor" => "Cursor",
+        "windsurf" => "Windsurf",
+        "zed" => "Zed",
+        _ => anyhow::bail!("choose a supported editor"),
+    };
+    let mut command = match action {
+        "reveal" if cfg!(target_os = "macos") => {
+            let mut command = Command::new("/usr/bin/open");
+            command.arg("-R").arg(&path);
+            command
+        }
+        "reveal" if cfg!(windows) => {
+            let mut command = Command::new("explorer.exe");
+            command.arg("/select,").arg(&path);
+            command
+        }
+        "reveal" => {
+            let mut command = Command::new("xdg-open");
+            command.arg(
+                path.parent()
+                    .filter(|parent| parent.starts_with(cwd))
+                    .unwrap_or(cwd),
+            );
+            command
+        }
+        "editor" => {
+            let data = read_file(&path, 4_096)?;
+            let is_text = std::str::from_utf8(&data)
+                .err()
+                .is_none_or(|error| error.error_len().is_none());
+            ensure!(!data.contains(&0) && is_text, "choose a text file");
+            let mut command = if cfg!(target_os = "macos") {
+                let mut command = Command::new("/usr/bin/open");
+                command.args(["-a", app]);
+                command
+            } else {
+                Command::new(editor)
+            };
+            command.arg(&path);
+            command
+        }
+        "open" | "preview" => {
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let data = read_file(&path, 64)?;
+            let image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+                && freehand_rs::provider::image_mime(&data).is_some();
+            let media = image || (ext == "pdf" && data.starts_with(b"%PDF-"));
+            ensure!(
+                media
+                    || (action == "open"
+                        && matches!(ext.as_str(), "txt" | "md" | "csv" | "tsv" | "log")),
+                "choose a supported document or image"
+            );
+            ensure!(
+                action != "preview" || cfg!(target_os = "macos"),
+                "Preview is available on macOS"
+            );
+            let mut command = if cfg!(target_os = "macos") {
+                let mut command = Command::new("/usr/bin/open");
+                if action == "preview" {
+                    command.args(["-a", "Preview"]);
+                }
+                command
+            } else if cfg!(windows) {
+                Command::new("explorer.exe")
+            } else {
+                Command::new("xdg-open")
+            };
+            command.arg(&path);
+            command
+        }
+        _ => anyhow::bail!("unknown file action"),
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let status = timeout(Duration::from_secs(10), command.status())
+        .await
+        .context("the application did not respond")?
+        .context("the application could not be opened")?;
+    ensure!(status.success(), "the application could not open this file");
+    Ok(json!({"ok":true}))
+}
+
 pub fn copy_files(source: &Path, target: &Path, home: &Path, paths: &[String]) -> Result<usize> {
     ensure!(
         !paths.is_empty() && paths.len() <= 100,
@@ -336,6 +440,9 @@ pub struct GitInput {
     name: Option<String>,
     message: Option<String>,
     staged: Option<bool>,
+    url: Option<String>,
+    #[serde(default)]
+    confirm: bool,
 }
 
 pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
@@ -373,7 +480,10 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
             .filter(|message| !message.trim().is_empty() && message.len() <= 10_000)
             .context("enter a Git message")
     };
-    let mut args = match input.action.as_str() {
+    if matches!(input.action.as_str(), "pr" | "view-pr" | "push") {
+        return branch_action(cwd, &input).await;
+    }
+    let args = match input.action.as_str() {
         "status" => vec![
             "status",
             "--short",
@@ -383,6 +493,36 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
         ],
         "branches" => vec!["branch", "--list", "--format=%(refname:short)"],
         "remotes" => vec!["remote"],
+        "remote-add" | "remote-set" => {
+            let url = input
+                .url
+                .as_deref()
+                .filter(|url| {
+                    !url.is_empty()
+                        && url.len() < 2_048
+                        && !url.starts_with('-')
+                        && !url.chars().any(char::is_whitespace)
+                })
+                .context("enter a Git remote URL")?;
+            ensure!(
+                remote_url_allowed(url),
+                "use an HTTPS or SSH Git remote URL"
+            );
+            vec![
+                "remote",
+                if input.action == "remote-add" {
+                    "add"
+                } else {
+                    "set-url"
+                },
+                name()?,
+                url,
+            ]
+        }
+        "remote-remove" => {
+            ensure!(input.confirm, "confirm removing the remote");
+            vec!["remote", "remove", name()?]
+        }
         "worktrees" => vec!["worktree", "list", "--porcelain"],
         "diff" => {
             let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
@@ -412,22 +552,131 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
         "merge" => vec!["merge", "--no-edit", "--", name()?],
         "fetch" => vec!["fetch", "--all"],
         "pull" => vec!["pull", "--ff-only"],
-        "push" => vec!["push"],
         "stash-list" => vec!["stash", "list"],
-        "stash" => vec!["stash", "push"],
+        "stash" => vec!["stash", "push", "--include-untracked"],
         "stash-pop" => vec!["stash", "pop"],
         _ => anyhow::bail!("unknown Git action"),
     };
-    let mut cmd = Command::new("git");
+    let output = git_command(cwd, "git", &args).await?;
+    Ok(json!({"status":output.chars().take(PREVIEW_LIMIT).collect::<String>()}))
+}
+
+fn remote_url_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "https" | "ssh" | "http")
+            && url.has_host()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && (url.scheme() == "ssh" || url.username().is_empty())
+    }) || url.split_once(':').is_some_and(|(host, path)| {
+        host.split_once('@').is_some_and(|(user, host)| {
+            !user.is_empty()
+                && !host.is_empty()
+                && !path.is_empty()
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+        })
+    })
+}
+
+fn repository_url(raw: &str) -> Option<String> {
+    let path = if let Some(path) = raw.strip_prefix("git@github.com:") {
+        path
+    } else if let Some(path) = raw.strip_prefix("ssh://git@github.com/") {
+        path
+    } else {
+        raw.strip_prefix("https://github.com/")?
+    };
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let (owner, repo) = path.split_once('/')?;
+    if [owner, repo].iter().any(|part| {
+        part.is_empty()
+            || *part == "."
+            || *part == ".."
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    }) {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}"))
+}
+
+async fn branch_action(cwd: &Path, input: &GitInput) -> Result<Value> {
+    let branch = git_command(cwd, "git", &["branch", "--show-current"]).await?;
+    let branch = branch.trim();
+    ensure!(!branch.is_empty(), "switch to a branch first");
+    let remotes = git_command(cwd, "git", &["remote"]).await?;
+    let remote = remotes
+        .lines()
+        .find(|name| *name == "origin")
+        .or_else(|| remotes.lines().next())
+        .filter(|name| !name.starts_with('-'))
+        .context("add a Git remote first")?;
+    if input.action == "view-pr" {
+        let output = git_command(cwd, "gh", &["pr", "view", branch, "--json", "url"]).await?;
+        let data: Value = serde_json::from_str(&output)?;
+        let url = data["url"]
+            .as_str()
+            .context("GitHub CLI did not return a pull request URL")?;
+        ensure!(
+            reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https"),
+            "invalid pull request URL"
+        );
+        return Ok(json!({"url":url}));
+    }
+    let upstream = git_command(cwd, "git", &["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .await
+        .is_ok();
+    if input.action == "push" {
+        ensure!(input.confirm, "confirm pushing the current branch");
+        let args = ["push", "--set-upstream", remote, branch];
+        let output =
+            git_command(cwd, "git", if upstream { &["push"][..] } else { &args[..] }).await?;
+        return Ok(json!({"status":output}));
+    }
+    let remote_head = format!("refs/remotes/{remote}/HEAD");
+    let default = git_command(cwd, "git", &["symbolic-ref", "--short", &remote_head])
+        .await
+        .unwrap_or_default();
+    let base = default
+        .trim()
+        .split_once('/')
+        .map_or("main", |(_, base)| base);
+    ensure!(
+        branch != base,
+        "switch to a feature branch to prepare a pull request"
+    );
+    ensure!(upstream, "push this branch before preparing a pull request");
+    let remote_url = git_command(cwd, "git", &["remote", "get-url", remote]).await?;
+    let repo = repository_url(remote_url.trim())
+        .context("a GitHub remote is required to open the compare page")?;
+    let encode = |part: &str| {
+        percent_encoding::utf8_percent_encode(part, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    Ok(json!({"url":format!("{repo}/compare/{}...{}?expand=1", encode(base), encode(branch))}))
+}
+
+async fn git_command(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
-        .args([
-            "--literal-pathspecs",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotePath=false",
-        ])
-        .args(args.drain(..))
+        .args(if program == "git" {
+            &[
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotePath=false",
+            ][..]
+        } else {
+            &[]
+        })
+        .args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     for (name, _) in
@@ -447,8 +696,7 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
             .collect();
         anyhow::bail!("Git command failed: {text}");
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(json!({"status":text.chars().take(PREVIEW_LIMIT).collect::<String>()}))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
@@ -543,6 +791,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn github_comparison_uses_only_the_repository_remote() {
+        for remote in [
+            "git@github.com:owner/repository.git",
+            "https://github.com/owner/repository",
+            "ssh://git@github.com/owner/repository.git",
+        ] {
+            assert_eq!(
+                repository_url(remote).as_deref(),
+                Some("https://github.com/owner/repository")
+            );
+        }
+        for invalid in [
+            "https://github.com/../repository",
+            "https://github.com/owner/repository?query",
+            "https://github.com.example/owner/repository",
+            "https://user@example.test/owner/repository",
+        ] {
+            assert!(repository_url(invalid).is_none());
+        }
+        assert!(!remote_url_allowed("ext::any-transport"));
+        assert!(!remote_url_allowed("https://user:secret@example.test/repo"));
+        assert!(remote_url_allowed("git@github.com:owner/repository.git"));
+    }
+
+    #[test]
     fn preview_is_limited_to_workspace_text() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -555,6 +828,14 @@ mod tests {
             preview(&root, &home, "visible.txt").unwrap()["text"],
             "hello"
         );
+        let linked = home.join("worktrees/project/branch");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join("note.txt"), "linked worktree").unwrap();
+        assert_eq!(
+            preview(&linked, &home, "note.txt").unwrap()["text"],
+            "linked worktree"
+        );
+        assert!(preview(&home, &home, "private").is_err());
         for path in ["..", "home/private", ".git/config", "binary"] {
             assert!(preview(&root, &home, path).is_err());
         }

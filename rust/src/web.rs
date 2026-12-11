@@ -211,6 +211,7 @@ pub async fn serve(
         .route("/api/workbench/files", get(files))
         .route("/api/workbench/file", get(file))
         .route("/api/workbench/download", get(download))
+        .route("/api/workbench/file-action", post(file_action))
         .route("/api/workbench/git", get(git).post(git_action))
         .route("/api/history", get(history))
         .route("/api/events", get(state::events))
@@ -782,6 +783,17 @@ async fn git(Workspace(web): Workspace, headers: HeaderMap) -> Response {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
     panel_response(crate::workbench::git(&web.cwd).await)
+}
+
+async fn file_action(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<crate::workbench::FileAction>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    panel_response(crate::workbench::file_action(&web.cwd, &web.home, input).await)
 }
 
 async fn git_action(

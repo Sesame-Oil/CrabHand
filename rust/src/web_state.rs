@@ -94,7 +94,24 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 .collect();
             return Ok(json!({"patch":patch}));
         }
-        "snapshots" => return Ok(json!({"snapshots":snapshots::list(&target)?})),
+        "snapshots" => {
+            return Ok(
+                json!({"snapshots":snapshots::list(&target)?,"turns":target.rewind_points()?,
+            "recover_conversation":target.has_rewind_backup(),"recover_files":snapshots::can_put_back(&target)}),
+            );
+        }
+        "snapshot-paths" => {
+            let id = action
+                .title
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("choose a snapshot"))?;
+            let _workspace = web
+                .workspace
+                .try_read()
+                .map_err(|_| anyhow::anyhow!("workspace is running"))?;
+            let paths = snapshots::changed_paths(&target, id).await?;
+            return Ok(json!({"paths":paths}));
+        }
         "fork" => {
             let cut = match action.turn {
                 Some(turn) => target.user_boundary(turn + 1).unwrap_or(target.items.len()),
@@ -152,11 +169,7 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 let turn = action
                     .turn
                     .ok_or_else(|| anyhow::anyhow!("choose a message"))?;
-                Some(
-                    target
-                        .user_boundary(turn)
-                        .ok_or_else(|| anyhow::anyhow!("no matching message"))?,
-                )
+                Some(target.rewind_cut(turn)?)
             } else {
                 None
             };
@@ -170,10 +183,21 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 .await?;
             }
             if let Some(cut) = cut {
-                target.items.truncate(cut);
-                target.info.unfinished = false;
-                target.info.status = "idle".into();
+                target.rewind_conversation(cut)?;
             }
+            return Ok(json!({"id":target.info.id}));
+        }
+        "put-back" => {
+            let _workspace = web
+                .workspace
+                .try_write()
+                .map_err(|_| anyhow::anyhow!("workspace is running"))?;
+            match action.what.as_deref() {
+                Some("code") => snapshots::put_back(&target).await?,
+                Some("conversation") => target.put_conversation_back()?,
+                _ => anyhow::bail!("choose what to put back"),
+            }
+            return Ok(json!({"id":target.info.id}));
         }
         _ => anyhow::bail!("unknown session action"),
     }
@@ -481,6 +505,8 @@ pub(super) struct ProjectInput {
     path: Option<PathBuf>,
     branch: Option<String>,
     base: Option<String>,
+    #[serde(default)]
+    confirm: bool,
 }
 
 async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
@@ -518,6 +544,36 @@ async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
                 .await?
                 .canonicalize()?
         }
+        "remove-worktree" => {
+            anyhow::ensure!(input.confirm, "confirm removing the clean worktree");
+            let target = input
+                .path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("choose a worktree"))?
+                .canonicalize()?;
+            anyhow::ensure!(
+                target != web.primary_cwd,
+                "cannot remove the service's project"
+            );
+            let target_project = web
+                .projects
+                .lock()
+                .unwrap()
+                .entry(target.clone())
+                .or_default()
+                .clone();
+            let _target = target_project
+                .workspace
+                .try_write()
+                .map_err(|_| anyhow::anyhow!("worktree is running"))?;
+            #[cfg(unix)]
+            anyhow::ensure!(
+                !target_project.terminals.running(),
+                "close the worktree's terminals first"
+            );
+            freehand_rs::worktree::remove(&web.home, &web.cwd, &target).await?;
+            target
+        }
         _ => anyhow::bail!("unknown project action"),
     };
     config::edit_document(&web.home, |document| {
@@ -526,7 +582,7 @@ async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
             .cloned()
             .and_then(|rows| serde_json::from_value(rows).ok())
             .unwrap_or_default();
-        if input.action == "hide" {
+        if matches!(input.action.as_str(), "hide" | "remove-worktree") {
             rows.retain(|row| row.path != path);
         } else if !rows.iter().any(|row| row.path == path) {
             rows.push(ProjectEntry {
@@ -549,7 +605,7 @@ async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
 }
 
 pub(super) async fn edit_project(
-    State(web): State<Web>,
+    Workspace(web): Workspace,
     headers: HeaderMap,
     Json(input): Json<ProjectInput>,
 ) -> Response {
@@ -1305,6 +1361,10 @@ pub(super) async fn terminal(
         let rows = input.rows.unwrap_or(30);
         if input.action == "start" {
             let _gate = web.lifecycle.lock().unwrap();
+            let _workspace = web
+                .workspace
+                .try_read()
+                .map_err(|_| anyhow::anyhow!("workspace is in use"))?;
             anyhow::ensure!(
                 !web.closing.load(std::sync::atomic::Ordering::Acquire),
                 "the service is restarting"

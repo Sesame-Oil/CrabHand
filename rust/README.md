@@ -50,14 +50,16 @@ freehand-rs mcp list
 freehand-rs worktree new feature/example --base main
 ```
 
-The browser URL grants access to the agent. The default terminal is a line prompt. `--tui` opens an editable
-full-screen composer with scrollback, command history and Ctrl+C cancellation. Use `/help` for commands.
+The browser URL grants access to the agent. An interactive terminal opens an editable full-screen composer with
+scrollback, command history, Tab completion and Ctrl+C cancellation. Use `--line` for the line prompt and `/help`
+to list commands.
 
 ## What is implemented
 
 - Rust CLI, terminal interaction, headless execution and JSONL events. The local browser and Electron workbench
   provide multiple projects, standalone workspaces, per-session drafts, image attachments, search, session actions,
-  Git controls, file previews, integrated Unix terminals, connection profiles, MCP settings and skill editing.
+  concurrent sessions, an inbox, Git controls, file previews, local file actions, integrated Unix terminals,
+  connection profiles, MCP settings and skill editing. The usage panel can read ChatGPT plan limits from Codex CLI.
   The Electron shell can [bundle the Rust backend](../desktop/README.md#use-the-rust-backend).
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   live response deltas, provider-specific reasoning settings, image attachments, and tool call results.
@@ -75,6 +77,7 @@ full-screen composer with scrollback, command history and Ctrl+C cancellation. U
 - ChatGPT sign-in with browser OAuth/PKCE and token refresh, hosted API-key presets, gateways and model catalog sync.
 - Rust session list, continue, retry, rename, fork, Markdown/HTML export and trash recovery. CLI utilities include
   `trace --request/--verify`, `stats --days/--by-model`, `doctor`, `check`, `gc`, and `update`.
+  You can change providers in a Rust session while keeping its messages and tool results.
 - ACP v1 over stdio: create and load sessions, replay messages and tool results, send text, images and embedded
   resources, and cancel a running prompt. On Unix, editor-provided stdio and streamable HTTP MCP servers are
   reachable via `freehand-rs mcp` from Bash during the active turn. The editor session reuses connections in memory.
@@ -88,18 +91,20 @@ full-screen composer with scrollback, command history and Ctrl+C cancellation. U
   `--trust-project` or a saved trusted-project setting.
 - Git worktrees: `worktree new BRANCH [--base REF]` prints the created path; run `worktree merge-back` from a linked
   worktree to merge its branch into the branch checked out in the main worktree. It refuses dirty tracked files
-  or an ongoing Git operation and does not push. Run `freehand-rs` from the new path to start a separate session.
+  or an ongoing Git operation. `worktree remove PATH --yes` removes a clean linked worktree with no saved sessions.
+  The web Git panel can also prepare a GitHub compare link for the current branch.
 - Opt-in file snapshots: `--snapshots` or `"snapshots": true` in config records changes around turns that run Bash.
   Preview or undo the last recorded files with `/diff` and `/undo`, `snapshots diff` and `snapshots undo`, or the
   local web UI. Undo does not rewind the conversation or change the project's Git index. It refuses to apply if
   the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
   to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude
   ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
+  The web rewind panel can take back selected files and conversation turns still in context, then put them back.
 - Manual context management: `context info` estimates the input size, `context trim --keep-turns N` archives older
   messages at safe turn boundaries, and `context restore ARCHIVE` restores that archive if no new messages were added.
   Set `"compaction": {"enabled": true, "threshold_tokens": N}` to request summaries at a fixed threshold. The runtime
   can also summarize near the model's context limit or after an overflow. Summaries preserve recent tool round trips
-  and the original transcript is archived.
+  and the original messages remain available in the browser and Markdown/HTML exports.
 - ChatGPT plan reset: after a recognized plan-limit error, wait for the reported reset or poll every 60 seconds if no
   reset was reported. Wait at most 5 hours 5 minutes (or `retry_budget_s`, if lower). Only the blocked request is
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not
@@ -110,7 +115,7 @@ full-screen composer with scrollback, command history and Ctrl+C cancellation. U
 | Area | Remaining differences |
 | --- | --- |
 | Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
-| Desktop distribution | The desktop release workflow bundles both runtimes on macOS and Linux |
+| GitHub | The web workbench opens the compare page to prepare pull requests |
 | Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
 | Vertex AI | The Google access token comes from `gcloud` |
 

@@ -20,17 +20,26 @@ const EXCLUDES: &str = "node_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\n.mypy
     .ruff_cache/\n.tox/\n.DS_Store\n";
 const ATTRIBUTES: &str = "* -text -filter -eol -crlf -ident -working-tree-encoding !diff\n";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Boundary {
     tree: String,
     skipped: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
+struct RestoreBackup {
+    files: Entry,
+    previous_index: Vec<Entry>,
+    retained_index: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Entry {
     pub id: String,
     pub time: f64,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<usize>,
     before: Boundary,
     after: Boundary,
     #[serde(default)]
@@ -71,7 +80,7 @@ impl Store {
             "snapshots are disabled for a home or root directory"
         );
         ensure!(
-            !cwd.starts_with(&home),
+            !cwd.starts_with(&home) || session::managed_workspace(&home, &cwd),
             "snapshots are disabled inside the Freehand data directory"
         );
         let storage_in_project = home.strip_prefix(&cwd).ok().map(Path::to_owned);
@@ -345,6 +354,7 @@ pub struct Pending {
     store: Store,
     time: f64,
     label: String,
+    turn: Option<usize>,
     before: Boundary,
 }
 
@@ -354,10 +364,17 @@ impl Pending {
         let time = session::now();
         store.initialize().await?;
         let before = store.capture().await?;
+        let turn = session
+            .history_items()?
+            .iter()
+            .filter(|item| crate::context::user_start(item))
+            .count()
+            .checked_sub(1);
         Ok(Self {
             store,
             time,
             label: label.chars().take(100).collect(),
+            turn,
             before,
         })
     }
@@ -373,6 +390,7 @@ impl Pending {
             id: id.clone(),
             time: self.time,
             label: self.label,
+            turn: self.turn,
             before: self.before,
             after,
             restored: BTreeSet::new(),
@@ -384,6 +402,14 @@ impl Pending {
 
 fn index(session: &Session) -> PathBuf {
     session.dir.join("snapshots.json")
+}
+
+fn backup_path(session: &Session) -> PathBuf {
+    session.dir.join("files-before-rewind.json")
+}
+
+pub fn can_put_back(session: &Session) -> bool {
+    backup_path(session).is_file()
 }
 
 pub fn list(session: &Session) -> Result<Vec<Entry>> {
@@ -412,6 +438,20 @@ pub async fn diff(session: &Session, id: Option<&str>) -> Result<String> {
     .into_owned())
 }
 
+pub async fn changed_paths(session: &Session, id: &str) -> Result<Vec<String>> {
+    let entries = list(session)?;
+    let at = entries
+        .iter()
+        .position(|entry| entry.id == id)
+        .context("no matching turn snapshot")?;
+    let store = Store::open(session)?;
+    let mut paths = BTreeSet::new();
+    for entry in &entries[at..] {
+        paths.extend(store.selected(entry, &[]).await?);
+    }
+    Ok(paths.into_iter().collect())
+}
+
 pub async fn undo(session: &Session) -> Result<String> {
     restore(session, None, &[], false).await
 }
@@ -429,6 +469,7 @@ pub async fn restore(
     }
     .context("no matching turn snapshot")?;
     let id = entries[at].id.clone();
+    let previous_index = fs::read(index(session))?;
     let store = Store::open(session)?;
     store.initialize().await?;
     let current = store.capture().await?;
@@ -486,28 +527,27 @@ pub async fn restore(
             check.status.success(),
             "files changed during restore; no files were changed by Freehand"
         );
-        if force {
-            store
-                .checked(
-                    &["update-ref", &format!("refs/freehand/{target}"), &target],
-                    None,
-                )
-                .await?;
-            let entry = Entry {
-                id: Uuid::new_v4().simple().to_string(),
-                time: session::now(),
-                label: "Recovery from forced restore".into(),
-                before: current,
-                after: Boundary {
-                    tree: target,
-                    skipped: BTreeSet::new(),
-                },
-                restored: BTreeSet::new(),
-            };
-            // Keep the old index if Git fails, but retain the tree IDs of the attempted restore.
-            session::write_json(&session.dir.join("force-recovery.json"), &entry)?;
-            recovery = Some(entry);
-        }
+        store
+            .checked(
+                &["update-ref", &format!("refs/freehand/{target}"), &target],
+                None,
+            )
+            .await?;
+        let entry = Entry {
+            id: Uuid::new_v4().simple().to_string(),
+            time: session::now(),
+            label: "Put files back before restore".into(),
+            turn: None,
+            before: current,
+            after: Boundary {
+                tree: target,
+                skipped: BTreeSet::new(),
+            },
+            restored: BTreeSet::new(),
+        };
+        // Keep the old index if Git fails, but retain the tree IDs of the attempted restore.
+        session::write_json(&session.dir.join("force-recovery.json"), &entry)?;
+        recovery = Some(entry);
         store
             .checked(&["apply", "--whitespace=nowarn"], Some(&patch))
             .await?;
@@ -515,10 +555,50 @@ pub async fn restore(
     if only.is_empty() {
         entries.truncate(at);
     }
-    entries.extend(recovery);
-    session::write_json(&index(session), &entries)?;
-    if force {
-        let _ = fs::remove_file(session.dir.join("force-recovery.json"));
+    if let Some(files) = recovery {
+        if force {
+            entries.push(files.clone());
+        }
+        session::write_json(
+            &backup_path(session),
+            &RestoreBackup {
+                files,
+                previous_index: serde_json::from_slice(&previous_index)?,
+                retained_index: format!("{:x}", Sha256::digest(serde_json::to_vec(&entries)?)),
+            },
+        )?;
     }
+    session::write_json(&index(session), &entries)?;
+    let _ = fs::remove_file(session.dir.join("force-recovery.json"));
     Ok(id)
+}
+
+pub async fn put_back(session: &Session) -> Result<()> {
+    let backup: RestoreBackup =
+        serde_json::from_slice(&fs::read(backup_path(session))?).context("read file recovery")?;
+    let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(&list(session)?)?));
+    ensure!(
+        signature == backup.retained_index,
+        "new snapshots were recorded after the rewind"
+    );
+    let store = Store::open(session)?;
+    let files = backup.files;
+    let paths = store.changed(&files.after.tree, &files.before.tree).await?;
+    store.check_paths(&paths)?;
+    let patch = store
+        .patch(&files.after.tree, &files.before.tree, &paths)
+        .await?;
+    let check = store
+        .git(&["apply", "--check", "--whitespace=nowarn"], Some(&patch))
+        .await?;
+    ensure!(
+        check.status.success(),
+        "new edits overlap the files being put back"
+    );
+    store
+        .checked(&["apply", "--whitespace=nowarn"], Some(&patch))
+        .await?;
+    session::write_json(&index(session), &backup.previous_index)?;
+    fs::remove_file(backup_path(session))?;
+    Ok(())
 }

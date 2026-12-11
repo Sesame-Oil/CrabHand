@@ -96,6 +96,19 @@ fn create_and_merge_leave_dirty_worktree_untouched() {
         fs::read_to_string(repo.root.join("file.txt")).unwrap(),
         "feature"
     );
+    let remove = || repo.run(&repo.root, &["remove", linked.to_str().unwrap(), "--yes"]);
+    fs::write(linked.join("new file.txt"), "keep me").unwrap();
+    assert!(!remove().status.success());
+    assert!(linked.join("new file.txt").exists());
+    fs::remove_file(linked.join("new file.txt")).unwrap();
+    let config =
+        freehand_rs::config::Config::new(Default::default(), Default::default(), false).unwrap();
+    let session =
+        freehand_rs::session::Session::create(&repo.home, linked.to_owned(), config).unwrap();
+    assert!(!remove().status.success());
+    session.trash().unwrap();
+    assert!(remove().status.success());
+    assert!(!linked.exists());
 }
 
 #[test]

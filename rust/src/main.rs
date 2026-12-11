@@ -36,9 +36,12 @@ use std::{
 #[derive(Parser)]
 #[command(version, about = "Freehand's native Rust agent harness")]
 struct Args {
-    /// Use the full-screen terminal instead of the line prompt.
-    #[arg(long, conflicts_with = "headless")]
+    /// Require a full-screen terminal.
+    #[arg(long, conflicts_with_all = ["headless", "line"])]
     tui: bool,
+    /// Use the line prompt instead of the full-screen terminal.
+    #[arg(long, conflicts_with = "headless")]
+    line: bool,
     /// Run one task without the interactive prompt; '-' reads stdin.
     #[arg(
         short = 'p',
@@ -293,6 +296,12 @@ enum Worktree {
     },
     /// Merge this linked worktree into the branch in its main worktree.
     MergeBack,
+    /// Remove a clean linked worktree with no saved sessions.
+    Remove {
+        path: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -839,6 +848,11 @@ async fn run(args: Args) -> Result<ExitCode> {
                     serde_json::to_string_pretty(&freehand_rs::worktree::merge_back(&cwd).await?)?
                 );
             }
+            Worktree::Remove { path, yes } => {
+                anyhow::ensure!(yes, "confirm removal with --yes");
+                freehand_rs::worktree::remove(&home, &cwd, &path).await?;
+                println!("Removed {}.", path.display());
+            }
         },
         Some(Action::Doctor) => {
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
@@ -1116,7 +1130,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                     false,
                 )
                 .await?;
-            } else if args.tui {
+            } else if args.tui
+                || (!args.line && io::stdin().is_terminal() && io::stdout().is_terminal())
+            {
                 terminal::run(home, agent, args.image, args.initial).await?;
             } else {
                 eprintln!(
@@ -1137,6 +1153,7 @@ async fn run(args: Args) -> Result<ExitCode> {
                 }
                 let mut images = args.image;
                 if let Some(initial) = args.initial {
+                    interactive::include_images(&agent.session.info.cwd, &initial, &mut images);
                     let initial = expand(&home, &agent, &initial);
                     send_turn(&mut agent, Some((&initial, &images)), false, true).await?;
                     images.clear();
@@ -1197,6 +1214,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                         Ok(None) => (),
                     }
                     let retry = input == "/retry";
+                    if !retry {
+                        interactive::include_images(&agent.session.info.cwd, &input, &mut images);
+                    }
                     let input = expand(&home, &agent, &input);
                     let message = (!retry).then_some((input.as_str(), images.as_slice()));
                     if let Err(error) = send_turn(&mut agent, message, false, true).await {
