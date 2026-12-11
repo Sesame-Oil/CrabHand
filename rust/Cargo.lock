@@ -369,6 +369,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "libc",
+ "percent-encoding",
  "reqwest",
  "rpassword",
  "serde",

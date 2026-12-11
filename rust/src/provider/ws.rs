@@ -5,17 +5,25 @@ use crate::{
     config::{Config, Provider},
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     time::Duration,
 };
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async_with_config,
     tungstenite::{
-        Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        handshake::client::{Request, Response},
+        protocol::WebSocketConfig,
     },
 };
 
@@ -136,6 +144,142 @@ fn add_usage(total: &mut Value, usage: &Value) {
     }
 }
 
+fn bypass(host: &str, port: u16, exclusions: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return true;
+    }
+    exclusions
+        .split(',')
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+        .any(|domain| {
+            if domain == "*" {
+                return true;
+            }
+            let (domain, match_port) = if let Some((domain, port_str)) = domain.rsplit_once(':') {
+                if !domain.contains(':') || domain.ends_with(']') {
+                    (domain, port_str.parse::<u16>().is_ok_and(|n| n == port))
+                } else {
+                    (domain, true)
+                }
+            } else {
+                (domain, true)
+            };
+            let domain = domain
+                .trim_start_matches('.')
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
+            match_port
+                && (host == domain
+                    || host
+                        .strip_suffix(&domain)
+                        .is_some_and(|prefix| prefix.ends_with('.')))
+        })
+}
+
+async fn tunnel(proxy: &reqwest::Url, target: &reqwest::Url) -> Result<TcpStream> {
+    ensure!(
+        proxy.scheme() == "http",
+        "WebSocket needs an HTTP CONNECT proxy"
+    );
+    let host = proxy
+        .host_str()
+        .context("proxy lacks a host")?
+        .trim_matches(['[', ']']);
+    let port = proxy
+        .port_or_known_default()
+        .context("proxy lacks a port")?;
+    let mut socket = TcpStream::connect((host, port))
+        .await
+        .context("connect to WebSocket proxy")?;
+    let host = target.host_str().context("WebSocket lacks a host")?;
+    let port = target
+        .port_or_known_default()
+        .context("WebSocket lacks a port")?;
+    let authority = format!("{host}:{port}");
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !proxy.username().is_empty() || proxy.password().is_some() {
+        let mut login: Vec<_> = percent_encoding::percent_decode_str(proxy.username()).collect();
+        login.push(b':');
+        login.extend(percent_encoding::percent_decode_str(
+            proxy.password().unwrap_or_default(),
+        ));
+        let secret = STANDARD.encode(login);
+        request.push_str(&format!("Proxy-Authorization: Basic {secret}\r\n"));
+    }
+    request.push_str("\r\n");
+    socket
+        .write_all(request.as_bytes())
+        .await
+        .context("request WebSocket tunnel")?;
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        ensure!(
+            header.len() < 16_384,
+            "WebSocket proxy response was too large"
+        );
+        header.push(
+            socket
+                .read_u8()
+                .await
+                .context("read WebSocket proxy response")?,
+        );
+    }
+    let reply = std::str::from_utf8(&header).context("invalid WebSocket proxy response")?;
+    let status = reply.split_ascii_whitespace().nth(1);
+    ensure!(
+        status == Some("200"),
+        "WebSocket proxy did not open a tunnel"
+    );
+    Ok(socket)
+}
+
+async fn connect(
+    target: &reqwest::Url,
+    request: Request,
+    socket: WebSocketConfig,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), anyhow::Error> {
+    let exclusions = std::env::var("no_proxy")
+        .or_else(|_| std::env::var("NO_PROXY"))
+        .unwrap_or_default();
+    let host = target.host_str().unwrap_or_default();
+    let port = target.port_or_known_default().unwrap_or_default();
+    if !bypass(host, port, &exclusions) {
+        let names: &[&str] = if target.scheme() == "wss" {
+            &[
+                "https_proxy",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "HTTP_PROXY",
+                "all_proxy",
+                "ALL_PROXY",
+            ]
+        } else {
+            &["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+        };
+        if let Some(proxy) = names.iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        }) {
+            let proxy = reqwest::Url::parse(&proxy)
+                .map_err(|_| anyhow::anyhow!("invalid WebSocket proxy URL"))?;
+            let tcp = tunnel(&proxy, target).await?;
+            return client_async_tls_with_config(request, tcp, Some(socket), None)
+                .await
+                .map_err(Into::into);
+        }
+    }
+    connect_async_with_config(request, Some(socket), false)
+        .await
+        .map_err(Into::into)
+}
+
 pub async fn send(
     cfg: &Config,
     credential: &Credential,
@@ -172,12 +316,12 @@ pub async fn send(
         .max_frame_size(Some(MAX_RESPONSE));
     let connected = timeout_at(
         start + Duration::from_secs(15),
-        connect_async_with_config(request, Some(socket_config), false),
+        connect(&url, request, socket_config),
     )
     .await
     .context("WebSocket handshake timed out")?;
-    let (mut ws, _) = connected.map_err(|error| match error {
-        WsError::Http(response)
+    let (mut ws, _) = connected.map_err(|error| match error.downcast::<WsError>() {
+        Ok(WsError::Http(response))
             if matches!(response.status().as_u16(), 401 | 408 | 429 | 500..=599) =>
         {
             let body = response
@@ -267,4 +411,45 @@ pub async fn send(
     let reply = decode(Provider::OpenaiResponses, response)?;
     inbox.consumed(&chain.consumed);
     Ok(reply)
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connects_through_http_proxy_without_consuming_tunnel_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = reqwest::Url::parse(&format!(
+            "http://name:p%40ss@{}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(header).unwrap();
+            assert!(request.starts_with("CONNECT model.invalid:443 HTTP/1.1\r\n"));
+            assert!(request.contains(&format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("name:p@ss")
+            )));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nfirst bytes")
+                .await
+                .unwrap();
+        });
+        let target = reqwest::Url::parse("wss://model.invalid/v1/responses").unwrap();
+        let mut stream = tunnel(&proxy, &target).await.unwrap();
+        let mut bytes = [0u8; 11];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"first bytes");
+        server.await.unwrap();
+        assert!(bypass("localhost", 8080, ""));
+        assert!(bypass("api.example.test", 443, ".example.test:443"));
+        assert!(!bypass("api.example.test", 80, ".example.test:443"));
+    }
 }

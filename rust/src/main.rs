@@ -2,6 +2,7 @@ mod acp;
 #[cfg(unix)]
 mod acp_mcp;
 mod interactive;
+mod limits;
 mod maintenance;
 mod mcp_cli;
 #[cfg(unix)]
@@ -375,7 +376,7 @@ fn line(label: &str) -> Result<Option<String>> {
     Ok(Some(input.trim().into()))
 }
 
-fn find_config(home: &Path, cwd: &Path, args: &Args, mut overrides: Settings) -> Result<Session> {
+fn find_config(home: &Path, cwd: &Path, args: &Args, overrides: Settings) -> Result<Session> {
     if args.latest || args.resume.is_some() || args.resume_pending {
         let explicit = args.resume.as_deref();
         let choice;
@@ -412,30 +413,54 @@ fn find_config(home: &Path, cwd: &Path, args: &Args, mut overrides: Settings) ->
             || overrides.api_key_env.is_some()
             || overrides.auth.is_some()
         {
-            bail!("a resumed session keeps its original provider and credential settings");
+            let mut cfg = s.config.with_overrides(overrides)?;
+            if cfg.context_window.is_none() {
+                cfg.context_window = freehand_rs::models::context_window(home, &cfg.model);
+            }
+            s.switch_config(cfg)?;
+        } else {
+            if let Some(model) = overrides.model {
+                s.config.context_window = freehand_rs::models::context_window(home, &model);
+                s.config.model = model;
+            }
+            if let Some(effort) = overrides.reasoning_effort {
+                s.config.reasoning_effort = Some(effort);
+            }
+            if let Some(snapshots) = overrides.snapshots {
+                s.config.snapshots = snapshots;
+            }
+            if let Some(resume) = overrides.auto_resume_usage_limit {
+                s.config.auto_resume_usage_limit = resume;
+            }
+            if let Some(steering) = overrides.mid_turn_steering {
+                s.config.mid_turn_steering = steering;
+            }
+            if let Some(stream) = overrides.stream {
+                s.config.stream = stream;
+            }
+            s.config.validate()?;
         }
-        if let Some(model) = overrides.model.take() {
-            s.config.model = model;
-        }
-        if let Some(effort) = overrides.reasoning_effort.take() {
-            s.config.reasoning_effort = Some(effort);
-        }
-        if args.snapshots {
-            s.config.snapshots = true;
-        }
-        if args.no_auto_resume {
-            s.config.auto_resume_usage_limit = false;
-        }
-        if args.steer {
-            s.config.mid_turn_steering = config::SteeringSetting::Set(true);
-        }
-        if args.no_stream {
-            s.config.stream = false;
-        }
-        s.config.validate()?;
         return Ok(s);
     }
-    let trusted = args.trust_project || config::project_trusted(home, cwd)?;
+    let decision = config::project_trust(home, cwd)?;
+    let project = commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
+    let has_instructions = cwd.join("AGENTS.md").is_file()
+        || cwd.join("CLAUDE.md").is_file()
+        || project.join("AGENTS.md").is_file()
+        || project.join("CLAUDE.md").is_file();
+    let trusted = if decision.is_none()
+        && !args.trust_project
+        && args.print.is_none()
+        && has_instructions
+        && io::stdin().is_terminal()
+    {
+        let answer = line("Trust this project's instructions and skills? [y/N] ")?;
+        let trusted = answer.is_some_and(|answer| answer.eq_ignore_ascii_case("y"));
+        config::set_project_trust(home, cwd, trusted)?;
+        trusted
+    } else {
+        args.trust_project || decision == Some(true)
+    };
     let cfg =
         Config::new(config::settings(home)?, overrides, trusted)?.interactive(args.print.is_none());
     Session::create(home, cwd.into(), cfg)
@@ -931,8 +956,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             Sessions::Rename { id, title } => {
                 let mut s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;
                 anyhow::ensure!(!title.trim().is_empty(), "session title must not be empty");
-                s.info.title = Some(title.trim().chars().take(100).collect());
-                s.save()?;
+                s.rename(&title)?;
             }
             Sessions::Fork { id } => {
                 let s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;

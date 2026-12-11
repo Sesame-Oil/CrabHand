@@ -111,8 +111,18 @@ pub struct RequestSettings {
     pub prompt_cache_key: Option<bool>,
     pub keep_reasoning_items: Option<bool>,
     pub send_reasoning: Option<serde_json::Value>,
+    #[serde(deserialize_with = "null_default")]
     pub request_extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(deserialize_with = "null_default")]
     pub accounts: std::collections::BTreeMap<String, String>,
+}
+
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -184,6 +194,7 @@ impl Config {
             settings.model = None;
             settings.auth = None;
             settings.request = RequestSettings::default();
+            settings.context_window = None;
         }
         if let Some(gateway) = settings
             .gateway
@@ -304,6 +315,18 @@ impl Config {
         Ok(())
     }
 
+    pub fn with_overrides(&self, overrides: Settings) -> Result<Self> {
+        let model_changed = overrides
+            .model
+            .as_ref()
+            .is_some_and(|model| model != &self.model);
+        let mut settings: Settings = serde_json::from_value(serde_json::to_value(self)?)?;
+        if model_changed {
+            settings.context_window = None;
+        }
+        Self::new(settings, overrides, self.trusted)
+    }
+
     pub fn can_steer(&self) -> bool {
         if self.provider != Provider::OpenaiResponses || !self.stream {
             return false;
@@ -358,11 +381,40 @@ pub fn settings(home: &std::path::Path) -> Result<Settings> {
 }
 
 pub fn project_trusted(home: &std::path::Path, cwd: &std::path::Path) -> Result<bool> {
+    Ok(project_trust(home, cwd)? == Some(true))
+}
+
+pub fn project_trust(home: &std::path::Path, cwd: &std::path::Path) -> Result<Option<bool>> {
     let project = crate::commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
     Ok(document(home)?
         .get("projects")
         .and_then(|projects| projects.get(project.to_string_lossy().as_ref()))
-        .is_some_and(|value| value == "trusted"))
+        .and_then(|value| match value.as_str() {
+            Some("trusted") => Some(true),
+            Some("untrusted") => Some(false),
+            _ => None,
+        }))
+}
+
+pub fn set_project_trust(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    decision: bool,
+) -> Result<()> {
+    let project = crate::commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
+    edit_document(home, |data| {
+        let projects = data
+            .entry("projects")
+            .or_insert_with(|| serde_json::json!({}));
+        let projects = projects
+            .as_object_mut()
+            .context("projects setting must be an object")?;
+        projects.insert(
+            project.to_string_lossy().into_owned(),
+            serde_json::json!(if decision { "trusted" } else { "untrusted" }),
+        );
+        Ok(())
+    })
 }
 
 pub fn document(home: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>> {

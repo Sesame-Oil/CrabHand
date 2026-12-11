@@ -164,7 +164,12 @@ impl Agent {
         let input = if let Some((text, images)) = input {
             Some((
                 text,
-                provider::user(self.session.config.provider, text, images)?,
+                provider::user(
+                    self.session.config.provider,
+                    text,
+                    images,
+                    self.session.config.runtime.image_max_bytes,
+                )?,
             ))
         } else {
             None

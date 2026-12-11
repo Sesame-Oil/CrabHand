@@ -33,6 +33,9 @@ let workspace = '';
 let switchingProject = false;
 let sending = false;
 let deferredEvents = [];
+let suggestionEnabled = false;
+let titleEnabled = false;
+let completionVersion = 0;
 
 const pathQuery = value => encodeURIComponent(value || '');
 async function request(path, method = 'GET', data, place = workspace) {
@@ -95,10 +98,29 @@ function remember(data, place = workspace) {
   return writeDraft;
 }
 function editedDraft() {
+  $('suggestion').hidden = true;
   clearTimeout(draftTimer);
   const data = draftData();
   draftTimer = setTimeout(() => remember(data).catch(e => { status.textContent = e.message; }), 180);
 }
+async function auxiliary(id) {
+  const place = workspace;
+  if (titleEnabled) api('/api/suggestion', 'POST', { session: id, kind: 'title' }, place).catch(() => {});
+  if (!suggestionEnabled || task.value || pictures.length || id !== selected) return;
+  const response = await api('/api/suggestion', 'POST', { session: id }, place);
+  if (place === workspace && id === selected && !task.value && !pictures.length && response.text) {
+    $('suggestion').textContent = response.text;
+    $('suggestion').hidden = false;
+  }
+}
+function fillSuggestion() {
+  if ($('suggestion').hidden || task.value) return false;
+  task.value = $('suggestion').textContent;
+  editedDraft();
+  task.focus();
+  return true;
+}
+$('suggestion').onclick = () => task.focus();
 function renderAttachments() {
   attachmentList.replaceChildren(...pictures.map((file, i) => button((file.name || 'Image') + ' · Remove', () => {
     pictures.splice(i, 1); renderAttachments(); editedDraft(); controls();
@@ -128,6 +150,9 @@ async function switchSession(id, save = true) {
   const previous = draftData();
   const savePrevious = save && !changingSession;
   changingSession = true;
+  $('suggestion').hidden = true;
+  $('completion').hidden = true;
+  completionVersion += 1;
   selected = id;
   sessions.value = id;
   task.disabled = true;
@@ -188,6 +213,7 @@ function onEvent(e) {
   if (e.type === 'retry') { waitUntil = e.retry_at; add(e.reason + ' · Retrying in ' + Math.ceil(e.wait_s) + 's'); }
   if (e.type === 'snapshot_error') add(e.message);
   if (e.type === 'result' && e.error) add(e.error);
+  if (e.type === 'result' && e.status === 'done') auxiliary(e.session).catch(() => {});
 }
 async function poll() {
   const place = workspace;
@@ -283,8 +309,40 @@ $('run').onsubmit = e => { e.preventDefault(); submit(false); };
 $('retry').onclick = () => submit(true);
 $('queue').onclick = () => submit(false, true);
 $('stop').onclick = () => api('/api/stop', 'POST').catch(e => { status.textContent = e.message; });
-task.oninput = editedDraft;
+async function completeInput() {
+  const node = $('completion');
+  const version = ++completionVersion;
+  const end = task.selectionStart;
+  const piece = task.value.slice(0, end).match(/(?:^|\s)([@/][^\s]*)$/)?.[1];
+  if (!piece) { node.hidden = true; return; }
+  const data = await api('/api/completions?q=' + pathQuery(piece));
+  if (version !== completionVersion) return;
+  node.replaceChildren(...data.results.map(value => button(value, () => {
+    const insert = value.startsWith('@') ? '@' + (value.includes(' ') ? '"' + value.slice(1) + '"' : value.slice(1)) : value;
+    task.setRangeText(insert + ' ', end - piece.length, end, 'end');
+    node.hidden = true;
+    completionVersion += 1;
+    editedDraft();
+    task.focus();
+  })));
+  node.hidden = !data.results.length;
+}
+task.oninput = () => { editedDraft(); completeInput().catch(() => {}); };
 task.onkeydown = e => {
+  if (!e.isComposing && e.key === 'Escape') {
+    completionVersion += 1;
+    $('completion').hidden = true;
+    $('suggestion').hidden = true;
+  }
+  if (!e.isComposing && (e.key === 'Tab' || e.key === 'ArrowRight') && fillSuggestion()) {
+    e.preventDefault();
+    return;
+  }
+  if (!e.isComposing && e.key === 'Tab' && !$('completion').hidden && $('completion').firstElementChild) {
+    e.preventDefault();
+    $('completion').firstElementChild.click();
+    return;
+  }
   if (e.isComposing || e.key !== 'Enter' || e.shiftKey) return;
   e.preventDefault();
   submit(false, e.ctrlKey || e.metaKey);
@@ -473,13 +531,18 @@ async function settings() {
   choose('Effort', 'reasoning_effort', ['none', 'low', 'medium', 'high', 'xhigh', 'max'], data.reasoning_effort);
   for (const [label, key, fallback] of [
     ['Progress updates', 'progress_updates', true], ['Auto resume after plan limit', 'auto_resume_usage_limit', true],
-    ['File snapshots', 'snapshots', false],
+    ['File snapshots', 'snapshots', false], ['Next question (one additional model request)', 'next_question', false],
+    ['Automatic session titles (one additional model request)', 'session_titles', false],
   ]) {
     const wrapper = document.createElement('label');
     const input = document.createElement('input');
     input.type = 'checkbox';
-    input.checked = data[key] ?? fallback;
-    input.onchange = () => set(key, input.checked).catch(e => { status.textContent = e.message; });
+    input.checked = key === 'session_titles' ? data[key] === 'auto' : data[key] ?? fallback;
+    input.onchange = () => set(key, key === 'session_titles' ? (input.checked ? 'auto' : 'off') : input.checked)
+      .then(() => {
+        if (key === 'session_titles') titleEnabled = input.checked;
+        if (key === 'next_question') suggestionEnabled = input.checked;
+      }).catch(e => { status.textContent = e.message; });
     wrapper.append(input, label + ' ');
     panel.append(wrapper);
   }
@@ -497,6 +560,14 @@ async function settings() {
     else await set('model', model.value);
   }));
   panel.append(button('Connections', connectionsPanel));
+  panel.append(button(data.trusted ? 'Stop trusting project instructions' : 'Trust project instructions', async () => {
+    await api('/api/trust', 'POST', { trusted: !data.trusted }); await settings();
+  }));
+  const budget = field('Maximum session cost (USD)', data.max_cost_usd ?? '', 'number');
+  budget.input.min = '0';
+  budget.input.step = '0.01';
+  panel.append(budget.wrap, button('Save budget', () => set('max_cost_usd',
+    budget.input.value === '' ? null : Number(budget.input.value))));
 }
 function field(label, value = '', type = 'text') {
   const wrap = document.createElement('label');
@@ -546,6 +617,10 @@ async function connectionsPanel(pick) {
       models.value = reply.models.map(row => row.slug).join('\n');
     }),
     button('Make default', async () => { await change('activate'); await connectionsPanel(picker.value); }),
+    ...(selected ? [button('Use in this session', async () => {
+      const result = await sessionAction('model', { connection: picker.value });
+      status.textContent = 'Using ' + result.model;
+    })] : []),
     button('Delete connection', async () => {
       if (window.confirm('Delete this saved connection?')) { await change('delete', { confirm: true }); await connectionsPanel(); }
     }));
@@ -680,6 +755,83 @@ function previewFile(result, path) {
     panel.replaceChildren(table);
   } else if (/\.md$/i.test(path)) panel.replaceChildren(render(result.text || ''));
   else display((result.text || '') + (result.truncated ? '\n[Preview truncated]' : ''));
+  if (/\.html?$/i.test(path) && result.kind === 'text') {
+    panel.prepend(button('Preview HTML', () => {
+      const frame = document.createElement('iframe');
+      frame.setAttribute('sandbox', '');
+      frame.title = 'HTML file preview';
+      frame.style.width = '100%';
+      frame.style.height = '30rem';
+      frame.srcdoc = result.text;
+      panel.append(frame);
+    }));
+  }
+}
+async function usage() {
+  const data = await api('/api/usage');
+  const total = document.createElement('p');
+  total.textContent = data.sessions + ' sessions · ' + data.input_tokens + ' input tokens · ' + data.output_tokens
+    + ' output tokens · $' + data.cost_usd.toFixed(2) + (data.unpriced_calls ? ' · some calls have no price' : '');
+  const table = document.createElement('table');
+  const header = table.insertRow();
+  for (const text of ['Tool', 'Model', 'Input', 'Output', 'Estimated cost']) header.insertCell().textContent = text;
+  for (const row of data.groups) {
+    const tr = table.insertRow();
+    for (const value of [
+      row.tool, row.model, row.usage.input_tokens, row.usage.output_tokens, '$' + row.usage.cost_usd.toFixed(2),
+    ]) tr.insertCell().textContent = value;
+  }
+  panel.replaceChildren(total, table, button('ChatGPT plan limits', () => planLimits(false)));
+}
+async function planLimits(fresh) {
+  const data = await api('/api/limits' + (fresh ? '?fresh=true' : ''));
+  const heading = document.createElement('p');
+  heading.textContent = 'ChatGPT plan' + (data.plan ? ' · ' + data.plan : '') + ' · ' + data.source;
+  const manage = document.createElement('a');
+  manage.textContent = 'Manage plan usage';
+  manage.href = data.manage;
+  manage.target = '_blank';
+  manage.rel = 'noreferrer';
+  panel.replaceChildren(heading, manage, button('Refresh', () => planLimits(true)), button('Back to usage', usage));
+  for (const window of data.windows || []) {
+    const row = document.createElement('p');
+    const duration = window.minutes ? `${Math.round(window.minutes / 60 * 10) / 10} h` : window.id;
+    const reset = window.resets_at ? ' · resets ' + new Date(window.resets_at * 1000).toLocaleString() : '';
+    row.textContent = `${duration} · ${window.used_percent}% used${reset}`;
+    panel.append(row);
+  }
+  if (data.state !== 'ok') {
+    const detail = document.createElement('p');
+    detail.textContent = data.detail || 'Install the Codex CLI to read the plan limits.';
+    if (data.login) detail.textContent += ' Sign in with ' + data.login + '.';
+    panel.append(detail);
+  }
+  if (data.can_install) panel.append(button('Install Codex CLI', async () => {
+    if (!window.confirm('Install the Codex CLI globally with npm?')) return;
+    const result = await api('/api/limits', 'POST', { confirmed: true });
+    if (!result.ok) throw Error(result.detail);
+    await planLimits(true);
+  }));
+}
+function webPreview() {
+  const port = field('Local port', '', 'number');
+  port.input.min = '1';
+  port.input.max = '65535';
+  const frame = document.createElement('iframe');
+  frame.title = 'Local web preview';
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms');
+  frame.style.display = 'block';
+  frame.style.width = '100%';
+  frame.style.height = '30rem';
+  panel.replaceChildren(port.wrap, button('Open preview', () => {
+    const value = Number(port.input.value);
+    if (!Number.isInteger(value) || value < 1 || value > 65535) throw Error('Enter a port between 1 and 65535');
+    frame.src = 'http://127.0.0.1:' + value;
+    if (!frame.isConnected) panel.append(frame);
+  }), button('Mobile width', () => { frame.style.width = 'min(100%,390px)'; }), button('Desktop width', () => {
+    frame.style.width = '100%';
+  }));
+  port.input.focus();
 }
 async function terminalPanel(selectedId) {
   const place = workspace;
@@ -759,6 +911,7 @@ async function workbench(action, path = '') {
       panel.append(header);
       const entries = document.createElement('ul');
       panel.append(entries);
+      const picked = new Set();
       const addEntry = (name, select) => {
         const row = document.createElement('li');
         row.append(button(name, select));
@@ -768,7 +921,22 @@ async function workbench(action, path = '') {
       for (const file of state.files) {
         addEntry(file.name + (file.kind === 'directory' ? '/' : ''),
           () => workbench(file.kind === 'directory' ? 'files' : 'file', file.path));
+        if (file.kind === 'file') {
+          const toggle = document.createElement('input');
+          toggle.type = 'checkbox';
+          toggle.setAttribute('aria-label', 'Select ' + file.name);
+          toggle.onchange = () => { if (toggle.checked) picked.add(file.path); else picked.delete(file.path); };
+          entries.lastElementChild.prepend(toggle);
+        }
       }
+      panel.append(button('Copy selected files to project', async () => {
+        if (!picked.size) throw Error('Choose files to copy');
+        const destination = window.prompt('Path of an open project');
+        if (destination) {
+          const result = await api('/api/workbench/copy-files', 'POST', { destination, paths: [...picked] });
+          panel.append(document.createTextNode(result.copied + ' files copied.'));
+        }
+      }));
     } else if (action === 'file') {
       const result = await api('/api/workbench/file?path=' + pathQuery(path));
       previewFile(result, path);
@@ -794,9 +962,13 @@ async function workbench(action, path = '') {
     } else if (action === 'settings') await settings();
     else if (action === 'manage') await manage();
     else if (action === 'tools') await toolsPanel();
+    else if (action === 'usage') await usage();
+    else if (action === 'preview') webPreview();
   } catch (e) { display(e.message); }
 }
-for (const key of ['files', 'git', 'history', 'health', 'search', 'settings', 'manage', 'trash', 'terminal', 'tools']) {
+for (const key of [
+  'files', 'git', 'history', 'health', 'search', 'settings', 'manage', 'trash', 'terminal', 'tools', 'usage', 'preview',
+]) {
   $(key).onclick = () => workbench(key);
 }
 window.freehandDesktop?.onCommand((command, value) => {
@@ -807,7 +979,16 @@ window.freehandDesktop?.onCommand((command, value) => {
     editProject('open', value).then(done => openWorkspace(done.path)).catch(e => { status.textContent = e.message; });
   }
 });
-api('/api/settings').then(data => theme(data.web_theme || 'system')).catch(() => {});
+api('/api/settings').then(data => {
+  theme(data.web_theme || 'system');
+  suggestionEnabled = data.next_question === true;
+  titleEnabled = data.session_titles === 'auto';
+}).catch(() => {});
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault(); workbench('search');
+  }
+});
 projects().catch(e => { status.textContent = e.message; });
 switchSession('', false).catch(e => { status.textContent = e.message; });
 poll();

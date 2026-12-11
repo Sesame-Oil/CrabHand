@@ -107,6 +107,103 @@ fn responses(item: Value) -> String {
     ])
 }
 
+#[test]
+fn native_resume_switches_provider_and_preserves_tool_history() {
+    let home = tempfile::tempdir().unwrap();
+    let first = server(
+        "/v1/responses",
+        vec![
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(json!({"type":"function_call","call_id":"call_first",
+            "name":"bash","arguments":r#"{"command":"echo result-42"}"#})),
+            ),
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("First reply")),
+            ),
+        ],
+    );
+    let output = cmd(home.path())
+        .args([
+            "--api-base",
+            &first.url,
+            "--auth",
+            "none",
+            "-p",
+            "First question",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(first.task.join().unwrap().len(), 2);
+    let sessions = home.path().join("home/rust-sessions");
+    let dir = std::fs::read_dir(&sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let response =
+        json!({"content":[{"type":"text","text":"Second reply"}],"stop_reason":"end_turn"})
+            .to_string();
+    let second = server(
+        "/v1/messages",
+        vec![
+            ("200 OK", "application/json", response.clone()),
+            ("200 OK", "application/json", response),
+        ],
+    );
+    let output = cmd(home.path())
+        .args([
+            "--continue",
+            "--provider",
+            "anthropic",
+            "--api-base",
+            &second.url,
+            "--auth",
+            "none",
+            "--no-stream",
+            "-p",
+            "Second question",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = cmd(home.path())
+        .args(["--continue", "--no-stream", "-p", "Third question"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = second.task.join().unwrap();
+    let history = &calls[0]["messages"];
+    assert_eq!(history[1]["content"][0]["type"], "tool_use");
+    assert_eq!(history[2]["content"][0]["tool_use_id"], "call_first");
+    assert!(
+        history[2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("result-42")
+    );
+    assert!(calls[1]["messages"].to_string().contains("Second reply"));
+    assert_eq!(std::fs::read_dir(sessions).unwrap().count(), 1);
+    assert!(!dir.join("connection-change.json").exists());
+}
+
 fn message(text: &str) -> Value {
     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]})
 }
@@ -674,6 +771,11 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
                 "text/event-stream",
                 responses(message("web worked")),
             ),
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("Can you verify it?")),
+            ),
         ],
     );
     let mut child = cmd(temp.path())
@@ -799,8 +901,38 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         .unwrap();
     assert_eq!(out.status(), 200);
     assert!(!temp.path().join("web.txt").exists());
+    http.post(format!("{url}api/settings"))
+        .header("x-freehand-token", token)
+        .json(&json!({"key":"next_question","value":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for _ in 0..2 {
+        let suggestion: Value = http
+            .post(format!("{url}api/suggestion"))
+            .header("x-freehand-token", token)
+            .json(&json!({"session":sid}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(suggestion["text"], "Can you verify it?");
+    }
     let calls = mock.task.join().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["tools"], json!([]));
+    assert!(
+        calls[2]["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("web worked")
+    );
     assert_eq!(
         freehand_rs::instructions::user_text(
             calls[0]["input"][0]["content"][0]["text"].as_str().unwrap()
@@ -908,6 +1040,19 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
         .await
         .unwrap();
     assert_eq!(csv["rows"], json!([["one", "two,three"]]));
+    let copy = || {
+        send(
+            "workbench/copy-files",
+            Some(json!({"destination":root,"paths":["test.csv"]})),
+            true,
+        )
+    };
+    assert_eq!(copy().send().await.unwrap().status(), 200);
+    assert_eq!(
+        std::fs::read_to_string(root.join("test.csv")).unwrap(),
+        "one,\"two,three\"\n"
+    );
+    assert_eq!(copy().send().await.unwrap().status(), 400);
     let stage = send(
         "workbench/git",
         Some(json!({"action":"stage","path":"test.csv"})),

@@ -45,6 +45,7 @@ pub(super) struct Action {
     action: String,
     title: Option<String>,
     model: Option<String>,
+    connection: Option<String>,
     effort: Option<String>,
     on: Option<bool>,
     turn: Option<usize>,
@@ -109,30 +110,36 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
             return Ok(json!({"ok":true}));
         }
         "rename" => {
-            let title = action.title.as_deref().unwrap_or_default().trim();
-            anyhow::ensure!(!title.is_empty(), "session title must not be empty");
-            target.info.title = Some(title.chars().take(100).collect());
+            target.rename(action.title.as_deref().unwrap_or_default())?;
+            return Ok(json!({"id":target.info.id}));
         }
         "pin" => target.info.pinned = action.on.unwrap_or(true),
         "archive" => target.info.archived = action.on.unwrap_or(true),
         "model" => {
+            let mut cfg = if let Some(id) = action.connection {
+                freehand_rs::connections::pick(&web.home, &id, target.config.trusted)?.0
+            } else {
+                target.config.clone()
+            };
             if let Some(model) = action
                 .model
                 .filter(|value| !value.trim().is_empty() && value.len() <= 256)
             {
-                target.config.context_window =
-                    freehand_rs::models::context_window(&web.home, &model);
-                target.config.model = model;
+                cfg.context_window = freehand_rs::models::context_window(&web.home, &model);
+                cfg.model = model;
             }
             if let Some(effort) = action.effort {
                 anyhow::ensure!(
                     ["none", "low", "medium", "high", "xhigh", "max"].contains(&effort.as_str()),
                     "invalid effort"
                 );
-                target.config.reasoning_effort = Some(effort);
+                cfg.reasoning_effort = Some(effort);
             }
-            target.config.validate()?;
-            target.save_config()?;
+            if cfg.context_window.is_none() {
+                cfg.context_window = freehand_rs::models::context_window(&web.home, &cfg.model);
+            }
+            target.switch_config(cfg)?;
+            return Ok(json!({"id":target.info.id,"model":target.config.model}));
         }
         "rewind" => {
             let _workspace = web
@@ -241,6 +248,32 @@ pub(super) async fn search(
     })())
 }
 
+pub(super) async fn completions(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Query(query): Query<Search>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    let list: Vec<_> = if let Some(prefix) = query.q.strip_prefix('/') {
+        freehand_rs::commands::available(&web.home, &web.cwd, web.cfg.trusted)
+            .into_keys()
+            .filter(|command| command.starts_with(prefix))
+            .take(12)
+            .map(|name| format!("/{name}"))
+            .collect()
+    } else if let Some(prefix) = query.q.strip_prefix('@') {
+        crate::workbench::file_matches(&web.cwd, &web.home, prefix)
+            .into_iter()
+            .map(|path| format!("@{path}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Json(json!({"results":list})).into_response()
+}
+
 #[derive(Deserialize)]
 pub(super) struct DraftQuery {
     session: Option<String>,
@@ -316,6 +349,9 @@ const SETTINGS: &[&str] = &[
     "reasoning_effort",
     "service_tier",
     "reasoning_summary",
+    "next_question",
+    "session_titles",
+    "max_cost_usd",
 ];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -332,17 +368,17 @@ pub(super) fn known_projects(web: &Web) -> Vec<ProjectEntry> {
             serde_json::from_value(settings.get("rust_web_projects")?.clone()).ok()
         })
         .unwrap_or_default();
-    if !rows.iter().any(|row| row.path == web.cwd) {
+    if !rows.iter().any(|row| row.path == web.primary_cwd) {
         rows.insert(
             0,
             ProjectEntry {
                 name: web
-                    .cwd
+                    .primary_cwd
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                path: web.cwd.clone(),
+                path: web.primary_cwd.clone(),
                 standalone: false,
             },
         );
@@ -461,6 +497,9 @@ pub(super) fn selected_config(web: &Web) -> config::Config {
     let Ok(settings) = config::document(&web.home) else {
         return cfg;
     };
+    if let Ok(Some(trusted)) = config::project_trust(&web.home, &web.cwd) {
+        cfg.trusted = trusted;
+    }
     if let Some(id) = settings.get("active_connection").and_then(Value::as_str) {
         if let Ok((active, _)) = freehand_rs::connections::pick(&web.home, id, cfg.trusted) {
             cfg = active.interactive(true);
@@ -482,6 +521,10 @@ pub(super) fn selected_config(web: &Web) -> config::Config {
         .get("snapshots")
         .and_then(Value::as_bool)
         .unwrap_or(cfg.snapshots);
+    cfg.runtime.max_cost_usd = settings
+        .get("max_cost_usd")
+        .and_then(Value::as_f64)
+        .or(cfg.runtime.max_cost_usd);
     if let Some(model) = settings
         .get("model")
         .and_then(Value::as_str)
@@ -513,10 +556,30 @@ pub(super) async fn settings(Workspace(web): Workspace, headers: HeaderMap) -> R
             .filter_map(|key| Some(((*key).into(), values.get(*key)?.clone())))
             .collect();
         let cfg = selected_config(&web);
+        settings.insert("trusted".into(), json!(cfg.trusted));
         settings.insert("model".into(), json!(cfg.model));
+        settings.entry("session_titles").or_insert(json!("auto"));
         settings.insert("reasoning_effort".into(), json!(cfg.reasoning_effort));
         Ok(Value::Object(settings))
     })())
+}
+
+#[derive(Deserialize)]
+pub(super) struct Trust {
+    trusted: bool,
+}
+
+pub(super) async fn trust(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<Trust>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result(
+        config::set_project_trust(&web.home, &web.cwd, input.trusted).map(|()| json!({"ok":true})),
+    )
 }
 
 #[derive(Deserialize)]
@@ -546,6 +609,10 @@ pub(super) async fn set_setting(
                 Some("none" | "low" | "medium" | "high" | "xhigh" | "max")
             ),
             "reasoning_summary" => matches!(value.as_str(), Some("auto" | "concise" | "detailed")),
+            "session_titles" => matches!(value.as_str(), Some("auto" | "off")),
+            "max_cost_usd" => value
+                .as_f64()
+                .is_some_and(|value| value.is_finite() && value >= 0.0),
             "service_tier" | "model" => value
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty() && s.len() <= 256),
@@ -562,6 +629,223 @@ pub(super) async fn set_setting(
         })?;
         Ok(json!({"ok":true}))
     })())
+}
+
+#[derive(Deserialize)]
+pub(super) struct UsageQuery {
+    days: Option<f64>,
+}
+
+pub(super) async fn usage(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result(crate::maintenance::stats(
+        &web.home,
+        &web.cwd,
+        false,
+        query.days.unwrap_or(7.0),
+        true,
+    ))
+}
+
+static PLAN_LIMITS: tokio::sync::Mutex<Option<(Instant, Value)>> =
+    tokio::sync::Mutex::const_new(None);
+static INSTALLING_LIMITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Deserialize)]
+pub(super) struct LimitQuery {
+    fresh: Option<bool>,
+}
+
+pub(super) async fn limits(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(query): Query<LimitQuery>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    let mut cache = PLAN_LIMITS.lock().await;
+    if let Some((stamp, value)) = cache.as_ref() {
+        if query.fresh != Some(true) && stamp.elapsed() < Duration::from_secs(60) {
+            return Json(value.clone()).into_response();
+        }
+    }
+    let mut value = crate::limits::read().await;
+    value["checked"] = json!(session::now());
+    *cache = Some((Instant::now(), value.clone()));
+    Json(value).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct InstallLimits {
+    confirmed: bool,
+}
+
+pub(super) async fn install_limits(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Json(input): Json<InstallLimits>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    if !input.confirmed {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "confirm the Codex CLI installation",
+        );
+    }
+    let Ok(_install) = INSTALLING_LIMITS.try_lock() else {
+        return error(StatusCode::CONFLICT, "Codex CLI is already being installed");
+    };
+    let value = crate::limits::install().await;
+    *PLAN_LIMITS.lock().await = None;
+    Json(value).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct CopyFiles {
+    destination: PathBuf,
+    paths: Vec<String>,
+}
+
+pub(super) async fn copy_files(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<CopyFiles>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result((|| {
+        let destination = input.destination.canonicalize()?;
+        anyhow::ensure!(
+            known_projects(&web)
+                .iter()
+                .any(|project| project.path == destination),
+            "open the destination project first"
+        );
+        let _workspace = web
+            .workspace
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("workspace is running"))?;
+        let target = web
+            .projects
+            .lock()
+            .unwrap()
+            .entry(destination.clone())
+            .or_default()
+            .workspace
+            .clone();
+        let _target = target
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("destination workspace is running"))?;
+        let copied = crate::workbench::copy_files(&web.cwd, &destination, &web.home, &input.paths)?;
+        Ok(json!({"copied":copied}))
+    })())
+}
+
+#[derive(Deserialize)]
+pub(super) struct Auxiliary {
+    session: String,
+    kind: Option<String>,
+}
+
+pub(super) async fn suggestion(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<Auxiliary>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result(
+        async {
+            let kind = input.kind.as_deref().unwrap_or("suggestion");
+            let config = config::document(&web.home)?;
+            let enabled = if kind == "title" {
+                config.get("session_titles").and_then(Value::as_str) != Some("off")
+            } else {
+                kind == "suggestion"
+                    && config.get("next_question").and_then(Value::as_bool) == Some(true)
+            };
+            if !enabled {
+                return Ok(json!({"text":null}));
+            }
+            let selected = find(&web, &input.session)?;
+            let calls = selected.calls;
+            if selected.status != "done" || (kind == "title" && selected.title_set_by_user) {
+                return Ok(json!({"text":null}));
+            }
+            let dir = web.home.join("rust-sessions").join(&input.session);
+            let path = dir.join(format!("{kind}.json"));
+            let guard = session::private_file(&dir.join(format!("{kind}.lock")), false)?;
+            if let Err(problem) = fs2::FileExt::try_lock_exclusive(&guard) {
+                if problem.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                    return Ok(json!({"pending":true}));
+                }
+                return Err(problem.into());
+            }
+            let cached: Value = fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            if cached["call"] == json!(calls) || (kind == "title" && cached["call"].is_number()) {
+                return Ok(cached);
+            }
+            let cfg: config::Config = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+            let history = crate::workbench::history(&web.home, &web.cwd, &input.session)?;
+            let rows = history["messages"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let history = freehand_rs::suggestion::prompt(rows, kind);
+            let answer = tokio::time::timeout(
+                Duration::from_secs(15),
+                freehand_rs::suggestion::complete(
+                    &web.home,
+                    cfg,
+                    &web.store,
+                    &web.http,
+                    kind,
+                    &history,
+                    &input.session,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|answer| !answer.is_empty());
+            let current = find(&web, &input.session)?;
+            if current.calls != calls || current.status != "done" {
+                return Ok(json!({"text":null}));
+            }
+            let record = json!({"call":calls,"text":answer});
+            if kind == "title" {
+                if let Some(title) = &answer {
+                    let initial_title = selected.title.as_deref().unwrap_or_default();
+                    if !current.title_set_by_user && current.title.as_deref() == Some(initial_title)
+                    {
+                        if let Ok(mut session) = Session::open(&web.home, current) {
+                            if !session.info.title_set_by_user && session.info.calls == calls {
+                                session.info.title = Some(title.clone());
+                                session.save()?;
+                            }
+                        }
+                    }
+                }
+            }
+            session::write_json(&path, &record)?;
+            Ok(record)
+        }
+        .await,
+    )
 }
 
 #[derive(Deserialize)]

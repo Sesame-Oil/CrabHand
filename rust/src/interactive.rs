@@ -52,10 +52,36 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                 let mut cfg = agent.session.config.clone();
                 cfg.model = arg.into();
                 cfg.context_window = models::context_window(&home, arg);
-                cfg.validate()?;
-                agent.session.config = cfg;
-                agent.session.save_config()?;
+                agent.session.switch_config(cfg)?;
                 format!("Model: {arg}")
+            }
+        }
+        "/connection" => {
+            if arg.is_empty() {
+                let connections = freehand_rs::connections::list(&home)?;
+                let rows = connections["connections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| {
+                        Some(format!(
+                            "{}\t{}",
+                            row["id"].as_str()?,
+                            row["name"].as_str()?
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("Use /connection ID to change the connection.\n{rows}")
+            } else {
+                let (mut cfg, _) =
+                    freehand_rs::connections::pick(&home, arg, agent.session.config.trusted)?;
+                if cfg.context_window.is_none() {
+                    cfg.context_window = models::context_window(&home, &cfg.model);
+                }
+                let model = cfg.model.clone();
+                agent.session.switch_config(cfg)?;
+                format!("Connection: {arg} · {model}")
             }
         }
         "/effort" => {
@@ -85,8 +111,7 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
         }))?,
         "/rename" => {
             ensure!(!arg.is_empty(), "use /rename TITLE");
-            agent.session.info.title = Some(arg.chars().take(100).collect());
-            agent.session.save()?;
+            agent.session.rename(arg)?;
             format!("Renamed to {arg}")
         }
         "/new" | "/clear" => {

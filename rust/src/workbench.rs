@@ -16,6 +16,47 @@ fn allowed(name: &str) -> bool {
     !name.starts_with('.') && !matches!(name, "node_modules" | "__pycache__" | "target")
 }
 
+pub fn file_matches(cwd: &Path, home: &Path, query: &str) -> Vec<String> {
+    let query: String = query.to_lowercase().chars().take(120).collect();
+    let home = home.canonicalize().ok();
+    let mut queue = std::collections::VecDeque::from([(cwd.to_owned(), 0)]);
+    let mut matches = Vec::new();
+    let mut checked = 0;
+    while let Some((path, depth)) = queue.pop_front() {
+        for file in fs::read_dir(path).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            if !name.to_str().is_some_and(allowed) {
+                continue;
+            }
+            checked += 1;
+            if checked > 4_000 || matches.len() >= 30 {
+                break;
+            }
+            let path = file.path();
+            if home.as_ref() == Some(&path) {
+                continue;
+            }
+            match file.file_type() {
+                Ok(kind) if kind.is_dir() && depth < 8 => queue.push_back((path, depth + 1)),
+                Ok(kind) if kind.is_file() => {
+                    if let Some(relative) = path.strip_prefix(cwd).ok().and_then(Path::to_str) {
+                        if relative.to_lowercase().contains(&query) {
+                            matches.push(relative.to_owned());
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        if checked > 4_000 || matches.len() >= 30 {
+            break;
+        }
+    }
+    matches.sort();
+    matches.truncate(12);
+    matches
+}
+
 fn inspect(cwd: &Path, home: &Path, requested: &str) -> Result<(PathBuf, PathBuf)> {
     let relative = Path::new(requested);
     let mut path = cwd.to_owned();
@@ -210,6 +251,71 @@ pub fn download(cwd: &Path, home: &Path, requested: &str) -> Result<Vec<u8>> {
         "file is too large to download here"
     );
     Ok(data)
+}
+
+pub fn copy_files(source: &Path, target: &Path, home: &Path, paths: &[String]) -> Result<usize> {
+    ensure!(
+        !paths.is_empty() && paths.len() <= 100,
+        "select between one and 100 files"
+    );
+    ensure!(source != target, "choose another project");
+    let mut planned = Vec::new();
+    let mut total = 0;
+    for requested in paths {
+        let (path, name) = inspect(source, home, requested)?;
+        let dest = target.join(&name);
+        ensure!(
+            !dest.exists() && !planned.iter().any(|(prior, _)| *prior == dest),
+            "a selected file already exists in the destination"
+        );
+        let parent = dest.parent().context("invalid destination path")?;
+        let relative = parent.strip_prefix(target)?;
+        let mut folder = target.to_owned();
+        for component in relative.components() {
+            folder.push(component);
+            match folder.symlink_metadata() {
+                Ok(meta) => ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "invalid destination folder"
+                ),
+                Err(io) if io.kind() == std::io::ErrorKind::NotFound => (),
+                Err(io) => return Err(io.into()),
+            }
+        }
+        let data = read_file(&path, 20_000_000)?;
+        ensure!(
+            data.len() <= 20_000_000,
+            "a selected file is larger than 20 MB"
+        );
+        total += data.len();
+        ensure!(total <= 80_000_000, "the selected files exceed 80 MB");
+        planned.push((dest, data));
+    }
+    let mut written = Vec::new();
+    let result = (|| -> Result<()> {
+        for (path, data) in planned {
+            let parent = path.parent().context("invalid destination path")?;
+            fs::create_dir_all(parent)?;
+            ensure!(
+                parent.canonicalize()?.starts_with(target),
+                "destination folder changed"
+            );
+            let tmp = parent.join(format!(".freehand-copy-{}", uuid::Uuid::new_v4().simple()));
+            freehand_rs::session::write_atomic(&tmp, &data)?;
+            let installed = fs::hard_link(&tmp, &path);
+            let _ = fs::remove_file(&tmp);
+            installed?;
+            written.push(path);
+        }
+        Ok(())
+    })();
+    if let Err(problem) = result {
+        for path in written {
+            let _ = fs::remove_file(path);
+        }
+        return Err(problem);
+    }
+    Ok(written.len())
 }
 
 pub async fn git(cwd: &Path) -> Result<Value> {

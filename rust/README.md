@@ -107,15 +107,12 @@ full-screen composer with scrollback, command history and Ctrl+C cancellation. U
 
 ## Compatibility boundaries
 
-The Rust edition is not a drop-in replacement for the Python edition:
-
-| Area | Still missing or different |
+| Area | Remaining differences |
 | --- | --- |
-| Terminal, web and desktop | Native workbench and optional Electron bundle; not all original panels or release features |
-| ACP | Unix-only editor-supplied MCP connections last for the active turn |
-| MCP and skills | CLI and explicit skill commands only; no automatic announcements in model context |
-| Git | Worktrees and advanced snapshot operations are CLI-only |
-| Context | Explicit trim and restore, not the Python edition’s automatic summarization |
+| Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
+| Desktop distribution | Rust bundles are available for local builds and manual CI artifacts |
+| Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
+| Vertex AI | The Google access token comes from `gcloud` |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running

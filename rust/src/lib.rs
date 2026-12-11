@@ -14,6 +14,7 @@ pub mod provider;
 pub mod services;
 pub mod session;
 pub mod snapshots;
+pub mod suggestion;
 mod tool;
 pub mod usage;
 pub mod vertex;

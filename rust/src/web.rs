@@ -35,6 +35,7 @@ struct Web {
     token: String,
     home: PathBuf,
     cwd: PathBuf,
+    primary_cwd: PathBuf,
     cfg: Config,
     store: Store,
     http: reqwest::Client,
@@ -156,19 +157,22 @@ pub async fn serve(
     let host = listener.local_addr()?.to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let url = format!("http://{host}/#{token}");
+    let primary = Project::default();
+    let projects = BTreeMap::from([(cwd.clone(), primary.clone())]);
     let web = Web {
         host,
         token,
         home,
+        primary_cwd: cwd.clone(),
         cwd,
         cfg,
         store,
         http,
-        job: Arc::default(),
-        workspace: Arc::default(),
-        projects: Arc::default(),
+        job: primary.job,
+        workspace: primary.workspace,
+        projects: Arc::new(Mutex::new(projects)),
         #[cfg(unix)]
-        terminals: crate::pty::Terminals::default(),
+        terminals: primary.terminals,
         activity: Arc::new(Mutex::new(Instant::now())),
         shutdown: Arc::default(),
         closing: Arc::default(),
@@ -213,6 +217,15 @@ pub async fn serve(
         )
         .route("/api/auth", get(state::auth_status).post(state::auth))
         .route("/api/tools", get(state::tools).post(state::tool_settings))
+        .route("/api/suggestion", post(state::suggestion))
+        .route("/api/completions", get(state::completions))
+        .route("/api/usage", get(state::usage))
+        .route(
+            "/api/limits",
+            get(state::limits).post(state::install_limits),
+        )
+        .route("/api/trust", post(state::trust))
+        .route("/api/workbench/copy-files", post(state::copy_files))
         .route(
             "/api/projects",
             get(state::projects).post(state::edit_project),
@@ -341,7 +354,7 @@ async fn page(State(web): State<Web>, headers: HeaderMap) -> Response {
     }
     ([
         ("cache-control", "no-store"), ("referrer-policy", "no-referrer"),
-        ("content-security-policy", "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+        ("content-security-policy", "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; frame-src http://127.0.0.1:* blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
     ], Html(include_str!("web.html"))).into_response()
 }
 

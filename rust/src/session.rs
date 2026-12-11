@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, Provider};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,8 @@ pub struct Info {
     pub status: String,
     pub calls: usize,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_set_by_user: bool,
     #[serde(default)]
     pub unfinished: bool,
     #[serde(default)]
@@ -98,6 +100,33 @@ pub struct Session {
     pub acp_mcp_names: Vec<String>,
     pub(crate) transcript_backup: Option<Vec<Value>>,
     _lock: File,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ConnectionChange {
+    config: Config,
+    info: Info,
+    items: Vec<Value>,
+    prompt: String,
+}
+
+impl ConnectionChange {
+    fn apply(&self, dir: &Path) -> Result<()> {
+        write_json(&dir.join("config.json"), &self.config)?;
+        write_atomic(&dir.join("prompt.md"), self.prompt.as_bytes())?;
+        write_json(&dir.join("transcript.json"), &json!({"items":self.items}))?;
+        write_json(&dir.join("session.json"), &self.info)?;
+        fs::remove_file(dir.join("connection-change.json"))?;
+        Ok(())
+    }
+}
+
+fn image_part(provider: Provider) -> &'static str {
+    match provider.transcript() {
+        Provider::Anthropic => "an image block",
+        Provider::OpenaiChat => "an image_url part",
+        _ => "an input_image part",
+    }
 }
 
 fn root(home: &Path) -> PathBuf {
@@ -172,17 +201,12 @@ impl Session {
         let dir = root(home).join(&id);
         private_dir(&dir)?;
         let lock = lock(&dir)?;
-        let image_part = match config.provider.transcript() {
-            crate::config::Provider::Anthropic => "an image block",
-            crate::config::Provider::OpenaiChat => "an image_url part",
-            _ => "an input_image part",
-        };
         let prompt = include_str!("../../src/freehand/prompt.md")
             .replace(
                 "{transcript_path}",
                 &dir.join("transcript.json").display().to_string(),
             )
-            .replace("{image_part}", image_part);
+            .replace("{image_part}", image_part(config.provider));
         let info = Info {
             id,
             cwd,
@@ -191,6 +215,7 @@ impl Session {
             status: "idle".into(),
             calls: 0,
             title: None,
+            title_set_by_user: false,
             unfinished: false,
             usage: crate::usage::Total::default(),
             pinned: false,
@@ -217,6 +242,14 @@ impl Session {
     pub fn open(home: &Path, selected: Info) -> Result<Self> {
         let dir = root(home).join(selected.id);
         let lock = lock(&dir)?;
+        match fs::read(dir.join("connection-change.json")) {
+            Ok(data) => {
+                let change: ConnectionChange = serde_json::from_slice(&data)?;
+                change.apply(&dir)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
         let info: Info = serde_json::from_slice(&fs::read(dir.join("session.json"))?)?;
         let config: Config = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
         config.validate()?;
@@ -259,6 +292,38 @@ impl Session {
         write_json(&self.dir.join("config.json"), &self.config)
     }
 
+    pub fn switch_config(&mut self, config: Config) -> Result<()> {
+        config.validate()?;
+        if config.provider.transcript() == self.config.provider.transcript() {
+            write_json(&self.dir.join("config.json"), &config)?;
+            self.config = config;
+            return Ok(());
+        }
+        let items = crate::provider::convert(&self.items, self.config.provider, config.provider)?;
+        let prompt = self.prompt.replace(
+            image_part(self.config.provider),
+            image_part(config.provider),
+        );
+        let mut info = self.info.clone();
+        info.updated = now();
+        info.transcript_hash = Some(fingerprint(&json!(items))?);
+        let change = ConnectionChange {
+            config,
+            info,
+            items,
+            prompt,
+        };
+        // Keep the converted state available if the process exits between file replacements.
+        write_json(&self.dir.join("connection-change.json"), &change)?;
+        change.apply(&self.dir)?;
+        self.config = change.config;
+        self.info = change.info;
+        self.items = change.items;
+        self.prompt = change.prompt;
+        self.transcript_backup = None;
+        Ok(())
+    }
+
     pub fn user_boundary(&self, turn: usize) -> Option<usize> {
         self.items
             .iter()
@@ -266,6 +331,14 @@ impl Session {
             .filter(|(_, item)| crate::context::user_start(item))
             .nth(turn)
             .map(|(index, _)| index)
+    }
+
+    pub fn rename(&mut self, title: &str) -> Result<()> {
+        let title = title.trim();
+        anyhow::ensure!(!title.is_empty(), "session title must not be empty");
+        self.info.title = Some(title.chars().take(100).collect());
+        self.info.title_set_by_user = true;
+        self.save()
     }
 
     pub fn home(&self) -> &Path {
@@ -288,6 +361,7 @@ impl Session {
                 .title
                 .as_ref()
                 .map(|title| format!("{title} (fork)"));
+            copy.info.title_set_by_user = copy.info.title.is_some();
             copy.info.status = "idle".into();
             copy.save()
         })();

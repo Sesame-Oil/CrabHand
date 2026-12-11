@@ -1,5 +1,8 @@
 mod chat;
+mod transcript;
 pub(crate) mod ws;
+
+pub use transcript::convert;
 
 use crate::{
     auth::Credential,
@@ -128,13 +131,30 @@ pub struct Reply {
     pub incomplete: bool,
 }
 
-pub fn user(provider: Provider, text: &str, paths: &[PathBuf]) -> Result<Value> {
+pub fn user(
+    provider: Provider,
+    text: &str,
+    paths: &[PathBuf],
+    limit: Option<usize>,
+) -> Result<Value> {
+    use std::io::Read;
+    let limit = limit.filter(|n| *n > 0).unwrap_or(4_000_000);
     let mut images = Vec::new();
     for path in paths {
-        if fs::metadata(path)?.len() > 4_000_000 {
-            bail!("image is larger than 4 MB: {}", path.display());
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            bail!("image is not a regular file: {}", path.display());
         }
-        let data = fs::read(path)?;
+        if metadata.len() > limit as u64 {
+            bail!("image exceeds {limit} bytes: {}", path.display());
+        }
+        let mut data = Vec::new();
+        fs::File::open(path)?
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut data)?;
+        if data.len() > limit {
+            bail!("image exceeds {limit} bytes: {}", path.display());
+        }
         let kind =
             image_mime(&data).with_context(|| format!("unsupported image: {}", path.display()))?;
         images.push((kind, data));
