@@ -6,12 +6,24 @@ whose instructions you intend to send to the model.
 
 ## Build and run
 
-Rust 1.85 or newer, a C compiler for the TLS dependency, and Bash for model tool calls:
+Rust 1.85 or newer, a C compiler for the TLS dependency, and Bash for model tool calls. From the repository root
+on Linux or macOS, build and install for your user (no `sudo` needed):
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml
+mkdir -p "$HOME/.local/bin"
 install -m 755 rust/target/release/freehand-rs "$HOME/.local/bin/freehand-rs"
+```
 
+If `cargo` is not on your `PATH` after installing it with rustup, run `export PATH="$HOME/.cargo/bin:$PATH"` first.
+If `freehand-rs` is not found after installation, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's startup
+file (such as `~/.bashrc` for interactive Bash) and open a new terminal.
+
+From any working directory, run `freehand-rs`. To update it, rebuild and run the `install` command again. The
+`freehand` command still runs the Python version.
+
+```sh
+freehand-rs
 freehand-rs --trust-project
 freehand-rs --trust-project -p 'Review this project and summarize the tests' --json
 freehand-rs -c -p 'Continue from the previous task'

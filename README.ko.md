@@ -284,6 +284,17 @@ ChatGPT 로그인으로 작업 중 사용 한도에 걸리면, Freehand가 리�
 기존 Python 버전과 세션을 분리합니다. 대화형·헤드리스 명령줄과 로컬 웹 화면을 지원하지만 아직 원본의 전체 기능을
 대체하지는 않습니다.
 
+저장소 루트에서 빌드하고 사용자 경로에 설치하면, 어느 폴더에서든 `freehand-rs`로 실행할 수 있습니다.
+
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml
+mkdir -p "$HOME/.local/bin"
+install -m 755 rust/target/release/freehand-rs "$HOME/.local/bin/freehand-rs"
+```
+
+설치 후 명령을 찾지 못하면 셸 설정 파일(Bash는 `~/.bashrc`)에 `export PATH="$HOME/.local/bin:$PATH"`를
+추가하고 새 터미널을 여세요. 업데이트할 때는 빌드와 `install`을 다시 실행하세요. 기존 `freehand`는 Python 버전입니다.
+
 ## 라이선스
 
 MIT 라이선스입니다. [LICENSE](LICENSE)를 참조하십시오.
