@@ -9,7 +9,10 @@ use crossterm::{
     style::{Attribute, Print, SetAttribute},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use freehand_rs::{agent::Agent, commands, snapshots};
+use freehand_rs::{
+    agent::{Agent, Steering},
+    commands, snapshots,
+};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -212,6 +215,7 @@ impl View {
             Some("tool_start") => self.status("Running Bash…"),
             Some("tool_end") => self.add(event["result"].as_str().unwrap_or_default()),
             Some("retry") => self.status(&format!("Retrying in {}s…", event["wait_s"])),
+            Some("transport_fallback") => self.add(event["reason"].as_str().unwrap_or_default()),
             Some("snapshot_error") => self.add(event["message"].as_str().unwrap_or_default()),
             _ => (),
         }
@@ -280,6 +284,7 @@ impl View {
 struct Active {
     handle: JoinHandle<(Agent, Result<String>)>,
     cancel: Option<oneshot::Sender<()>>,
+    steer: Option<mpsc::Sender<String>>,
 }
 
 impl Drop for Active {
@@ -295,14 +300,16 @@ fn begin(
     output: mpsc::Sender<Value>,
 ) -> Active {
     let (cancel, stop) = oneshot::channel();
+    let (steer, steering) = Steering::channel(&agent.session.config);
     let handle = tokio::spawn(async move {
         let result = agent
-            .run_with_cancel(
+            .run_steerable(
                 prompt.as_deref().map(|p| (p, images.as_slice())),
                 |event| {
                     let _ = output.try_send(event);
                 },
                 async { stop.await.context("terminal disconnected") },
+                steering,
             )
             .await;
         (agent, result)
@@ -310,6 +317,7 @@ fn begin(
     Active {
         handle,
         cancel: Some(cancel),
+        steer,
     }
 }
 
@@ -365,6 +373,17 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                     }
                     KeyCode::PageDown => { view.scroll = view.scroll.saturating_sub(10); view.dirty = true; }
                     KeyCode::Enter => {
+                        if let Some(job) = &active {
+                            if let Some(steer) = &job.steer {
+                                let text: String = view.input.chars.iter().collect();
+                                if !text.trim().is_empty() && steer.try_send(text.trim().to_owned()).is_ok() {
+                                    view.input.take();
+                                    view.add(&format!("You (steering): {}", text.trim()));
+                                    view.scroll = 0;
+                                }
+                            }
+                            continue;
+                        }
                         let Some(current) = agent.as_ref() else { continue; };
                         let input = view.input.take();
                         let text = input.trim();

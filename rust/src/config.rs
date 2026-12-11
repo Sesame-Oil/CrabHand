@@ -39,6 +39,23 @@ pub enum Auth {
     None,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SteeringSetting {
+    Set(bool),
+    Mode(SteeringMode),
+    #[default]
+    Unset,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SteeringMode {
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -51,6 +68,7 @@ pub struct Settings {
     pub auto_resume_usage_limit: Option<bool>,
     pub stream: Option<bool>,
     pub snapshots: Option<bool>,
+    pub mid_turn_steering: Option<SteeringSetting>,
     pub retry_budget_s: Option<f64>,
     pub bash_timeout_s: Option<u64>,
     pub max_turns: Option<usize>,
@@ -69,6 +87,8 @@ pub struct Config {
     pub stream: bool,
     #[serde(default)]
     pub snapshots: bool,
+    #[serde(default)]
+    pub mid_turn_steering: SteeringSetting,
     pub retry_budget_s: Option<f64>,
     pub bash_timeout_s: u64,
     pub max_turns: usize,
@@ -108,6 +128,10 @@ impl Config {
                 .unwrap_or(true),
             stream: overrides.stream.or(settings.stream).unwrap_or(true),
             snapshots: overrides.snapshots.or(settings.snapshots).unwrap_or(false),
+            mid_turn_steering: overrides
+                .mid_turn_steering
+                .or(settings.mid_turn_steering)
+                .unwrap_or_default(),
             retry_budget_s: settings.retry_budget_s,
             bash_timeout_s: settings.bash_timeout_s.unwrap_or(120).max(1),
             max_turns: settings.max_turns.unwrap_or(1000).max(1),
@@ -142,6 +166,32 @@ impl Config {
             bail!("retry_budget_s must be non-negative and finite");
         }
         Ok(())
+    }
+
+    pub fn can_steer(&self) -> bool {
+        if self.provider != Provider::OpenaiResponses || !self.stream {
+            return false;
+        }
+        match self.mid_turn_steering {
+            SteeringSetting::Set(v) => v,
+            SteeringSetting::Mode(SteeringMode::On) => true,
+            SteeringSetting::Mode(SteeringMode::Off) | SteeringSetting::Unset => false,
+            SteeringSetting::Mode(SteeringMode::Auto) => {
+                let model = self
+                    .model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let major = model
+                    .strip_prefix("gpt-")
+                    .and_then(|s| s.split(['-', '.']).next());
+                self.allows_plan_auth()
+                    && major
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|n| n >= 6)
+            }
+        }
     }
 
     pub fn allows_plan_auth(&self) -> bool {

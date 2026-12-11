@@ -74,6 +74,9 @@ struct Args {
     no_auto_resume: bool,
     #[arg(long)]
     no_stream: bool,
+    /// Enable WebSocket steering in the terminal or browser for OpenAI Responses.
+    #[arg(long)]
+    steer: bool,
     /// Attach an image to the first message; can be repeated.
     #[arg(long, value_name = "FILE")]
     image: Vec<PathBuf>,
@@ -252,6 +255,9 @@ fn find_config(home: &Path, cwd: &Path, args: &Args, mut overrides: Settings) ->
         if args.no_auto_resume {
             s.config.auto_resume_usage_limit = false;
         }
+        if args.steer {
+            s.config.mid_turn_steering = config::SteeringSetting::Set(true);
+        }
         if args.no_stream {
             s.config.stream = false;
         }
@@ -397,6 +403,7 @@ async fn run(args: Args) -> Result<ExitCode> {
         reasoning_effort: args.effort.clone(),
         stream: args.no_stream.then_some(false),
         snapshots: args.snapshots.then_some(true),
+        mid_turn_steering: args.steer.then_some(config::SteeringSetting::Set(true)),
         auto_resume_usage_limit: args.no_auto_resume.then_some(false),
         ..Settings::default()
     };

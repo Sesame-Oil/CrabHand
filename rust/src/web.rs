@@ -7,7 +7,7 @@ use axum::{
     routing::{get, post},
 };
 use freehand_rs::{
-    agent::Agent,
+    agent::{Agent, Steering},
     auth::{Store, open_browser},
     commands,
     config::Config,
@@ -41,6 +41,8 @@ struct Web {
 struct Job {
     busy: bool,
     stop: Option<oneshot::Sender<()>>,
+    steer: Option<tokio::sync::mpsc::Sender<String>>,
+    active_session: Option<String>,
     events: VecDeque<(u64, Value)>,
     seq: u64,
 }
@@ -86,6 +88,7 @@ pub async fn serve(
         .route("/api/status", get(status))
         .route("/api/run", post(run))
         .route("/api/stop", post(stop))
+        .route("/api/steer", post(steer))
         .route("/api/snapshots", get(snapshot_diff))
         .route("/api/snapshots/undo", post(snapshot_undo))
         .with_state(web);
@@ -166,7 +169,8 @@ async fn status(
         .filter(|(seq, _)| *seq > query.after)
         .map(|(_, event)| event)
         .collect();
-    Json(json!({"busy":job.busy, "events":events, "sessions":sessions})).into_response()
+    Json(json!({"busy":job.busy, "steerable":job.steer.is_some(), "active_session":job.active_session,
+        "events":events, "sessions":sessions})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -215,6 +219,10 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
     let text = commands::expand(&web.home, &session.info.cwd, session.config.trusted, &text)
         .unwrap_or(text);
     let (stop, cancel) = oneshot::channel();
+    let (send, steering) = Steering::channel(&session.config);
+    let steerable = send.is_some();
+    job.active_session = Some(id.clone());
+    job.steer = send;
     job.busy = true;
     job.stop = Some(stop);
     job.push(json!({"type":"user", "text":if input.retry { "(retry unfinished turn)" } else { text.trim() }}));
@@ -228,18 +236,66 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
         };
         let prompt = (!input.retry).then_some((text.trim(), &[][..]));
         let result = agent
-            .run_with_cancel(prompt, |e| shared.lock().unwrap().push(e), async {
-                cancel.await?;
-                Ok(())
-            })
+            .run_steerable(
+                prompt,
+                |e| shared.lock().unwrap().push(e),
+                async {
+                    cancel.await?;
+                    Ok(())
+                },
+                steering,
+            )
             .await;
         let mut job = shared.lock().unwrap();
         job.busy = false;
         job.stop = None;
+        job.steer = None;
+        job.active_session = None;
         let failure = result.err().map(|e| e.to_string());
         job.push(json!({"type":"result", "status":agent.session.info.status, "error":failure}));
     });
-    (StatusCode::ACCEPTED, Json(json!({"session":id}))).into_response()
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"session":id,"steerable":steerable})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct SteeringInput {
+    session: String,
+    text: String,
+}
+
+async fn steer(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Json(input): Json<SteeringInput>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "open the URL printed by Freehand");
+    }
+    let text = input.text.trim();
+    if text.is_empty() || text.len() > 64_000 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "enter a steering message of at most 64 KB",
+        );
+    }
+    let mut job = web.job.lock().unwrap();
+    if job.active_session.as_ref() != Some(&input.session)
+        || job
+            .steer
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(text.to_owned()).is_err())
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "this turn cannot accept another steering message",
+        );
+    }
+    job.push(json!({"type":"user", "text":text}));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]
@@ -324,7 +380,9 @@ async fn stop(State(web): State<Web>, headers: HeaderMap) -> Response {
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "open the URL printed by Freehand");
     }
-    if let Some(stop) = web.job.lock().unwrap().stop.take() {
+    let mut job = web.job.lock().unwrap();
+    job.steer = None;
+    if let Some(stop) = job.stop.take() {
         let _ = stop.send(());
     }
     StatusCode::NO_CONTENT.into_response()

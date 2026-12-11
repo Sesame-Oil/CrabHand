@@ -52,6 +52,9 @@ turn. This is not a clone of the Python TUI.
 - Vertex AI Gemini and Claude via Google Application Default Credentials. Run `gcloud auth application-default login`,
   then `freehand-rs login vertex --project PROJECT` or `freehand-rs login vertex-claude --project PROJECT`. Set a
   different model with `--model`. Rust uses `gcloud` to obtain the token; it does not store it in `auth.json`.
+- OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
+  the current response when supported; a message not accepted by the service is sent in a follow-up call.
+  The client falls back to HTTP if WebSocket transport is unavailable.
 - Bash execution with timeout and Unix process-group cancellation; editable transcripts and model request traces.
 - ChatGPT sign-in with browser OAuth/PKCE and token refresh; OpenAI/Anthropic API key storage and model listing.
 - Rust session list, continue, retry, export and trash; trace inspection, usage counts and an offline `doctor` command.
@@ -88,7 +91,7 @@ The Rust edition is not a drop-in replacement for the Python edition:
 | ACP | Unix-only editor-supplied MCP connections last for the active turn |
 | MCP and skills | CLI and explicit skill commands only; no automatic announcements in model context |
 | Git | Worktrees are CLI-only; snapshots do not support multi-turn rewind, force restore or per-file selection |
-| Agent and providers | Copilot, WebSocket steering, and advanced context management |
+| Agent and providers | Copilot and advanced context management |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running

@@ -16,6 +16,72 @@ pub struct Agent {
     pub http: Client,
 }
 
+#[derive(Default)]
+pub struct Steering {
+    rx: Option<tokio::sync::mpsc::Receiver<String>>,
+    pub(crate) queued: Vec<String>,
+    http_only: bool,
+}
+
+impl Steering {
+    pub fn channel(
+        config: &crate::config::Config,
+    ) -> (Option<tokio::sync::mpsc::Sender<String>>, Self) {
+        if config.can_steer() {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            (
+                Some(tx),
+                Self {
+                    rx: Some(rx),
+                    ..Self::default()
+                },
+            )
+        } else {
+            (None, Self::default())
+        }
+    }
+
+    pub(crate) async fn receive(&mut self) {
+        let Some(rx) = &mut self.rx else {
+            std::future::pending().await
+        };
+        if let Some(text) = rx.recv().await {
+            self.queued.push(text);
+        } else {
+            self.rx = None;
+        }
+    }
+
+    fn drain(&mut self) {
+        if let Some(rx) = &mut self.rx {
+            while let Ok(text) = rx.try_recv() {
+                self.queued.push(text);
+            }
+        }
+    }
+
+    pub(crate) fn consumed(&mut self, used: &[usize]) {
+        self.queued = std::mem::take(&mut self.queued)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, text)| (!used.contains(&index)).then_some(text))
+            .collect();
+    }
+
+    fn save(&mut self, session: &mut Session) -> Result<()> {
+        self.drain();
+        if !self.queued.is_empty() {
+            session.items.extend(
+                self.queued
+                    .drain(..)
+                    .map(|text| provider::user_body(session.config.provider, &text, &[])),
+            );
+            session.save()?;
+        }
+        Ok(())
+    }
+}
+
 impl Agent {
     pub async fn run(
         &mut self,
@@ -34,6 +100,17 @@ impl Agent {
         event: impl FnMut(Value),
         cancelled: impl std::future::Future<Output = Result<()>>,
     ) -> Result<String> {
+        self.run_steerable(input, event, cancelled, Steering::default())
+            .await
+    }
+
+    pub async fn run_steerable(
+        &mut self,
+        input: Option<(&str, &[PathBuf])>,
+        event: impl FnMut(Value),
+        cancelled: impl std::future::Future<Output = Result<()>>,
+        steering: Steering,
+    ) -> Result<String> {
         let input = if let Some((text, images)) = input {
             Some((
                 text,
@@ -42,14 +119,26 @@ impl Agent {
         } else {
             None
         };
-        self.run_item(input, event, cancelled).await
+        self.run_item_with_steering(input, event, cancelled, steering)
+            .await
     }
 
     pub async fn run_item(
         &mut self,
         input: Option<(&str, Value)>,
+        event: impl FnMut(Value),
+        cancelled: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<String> {
+        self.run_item_with_steering(input, event, cancelled, Steering::default())
+            .await
+    }
+
+    async fn run_item_with_steering(
+        &mut self,
+        input: Option<(&str, Value)>,
         mut event: impl FnMut(Value),
         cancelled: impl std::future::Future<Output = Result<()>>,
+        mut steering: Steering,
     ) -> Result<String> {
         let cfg = self.session.config.clone();
         self.session.reload_items()?;
@@ -68,7 +157,7 @@ impl Agent {
         event(json!({"type":"session", "id":self.session.info.id}));
         let mut snapshot = None;
         let result = tokio::select! {
-            result = self.turn(&mut event, &mut snapshot) => result,
+            result = self.turn(&mut event, &mut snapshot, &mut steering) => result,
             interrupted = cancelled => match interrupted {
                 Ok(()) => Err(anyhow::anyhow!("interrupted by user")),
                 Err(error) => Err(error),
@@ -98,8 +187,9 @@ impl Agent {
             "error"
         }
         .into();
-        self.session.info.unfinished = result.is_err();
         provider::repair(cfg.provider, &mut self.session.items);
+        steering.save(&mut self.session)?;
+        self.session.info.unfinished = result.is_err();
         self.session.save()?;
         result
     }
@@ -108,6 +198,7 @@ impl Agent {
         &mut self,
         event: &mut impl FnMut(Value),
         snapshot: &mut Option<Pending>,
+        steering: &mut Steering,
     ) -> Result<String> {
         let mut checked_snapshot = false;
         let cfg = self.session.config.clone();
@@ -117,7 +208,7 @@ impl Agent {
             self.session.reload_items()?;
             self.session.info.calls += 1;
             let turn = self.session.info.calls;
-            let reply = self.model_call(turn, event).await?;
+            let reply = self.model_call(turn, event, steering).await?;
             self.session.trace(
                 &json!({"type":"response", "call":turn, "output":reply.items, "usage":reply.usage}),
             )?;
@@ -164,13 +255,21 @@ impl Agent {
                 event(json!({"type":"tool_end", "name":call.name, "result":result}));
             }
             if reply.calls.is_empty() && !reply.incomplete {
-                return Ok(text);
+                steering.drain();
+                if steering.queued.is_empty() {
+                    return Ok(text);
+                }
             }
         }
         bail!("max_turns={} reached", cfg.max_turns)
     }
 
-    async fn model_call(&mut self, turn: usize, event: &mut impl FnMut(Value)) -> Result<Reply> {
+    async fn model_call(
+        &mut self,
+        turn: usize,
+        event: &mut impl FnMut(Value),
+        steering: &mut Steering,
+    ) -> Result<Reply> {
         let cfg = self.session.config.clone();
         let mut refreshed = false;
         let mut force_refresh = false;
@@ -180,6 +279,7 @@ impl Agent {
         let mut usage_retries = 0;
         let mut initial_auth = None;
         loop {
+            steering.save(&mut self.session)?;
             let credential = self.store.credential(&cfg, force_refresh).await?;
             force_refresh = false;
             let identity = (credential.kind, credential.subject.as_deref());
@@ -200,7 +300,21 @@ impl Agent {
             self.session
                 .trace(&json!({"type":"request", "call":turn, "body":body}))?;
             event(json!({"type":"model_call", "turn":turn}));
-            let error = match provider::send(&self.http, &cfg, &credential, &body).await {
+            let transport = if !steering.http_only && steering.rx.is_some() {
+                match provider::ws::send(&cfg, &credential, &body, steering).await {
+                    Err(error) if error.downcast_ref::<ApiError>().is_none() => {
+                        steering.http_only = true;
+                        event(
+                            json!({"type":"transport_fallback","reason":"WebSocket unavailable; continuing over HTTP"}),
+                        );
+                        continue;
+                    }
+                    result => result,
+                }
+            } else {
+                provider::send(&self.http, &cfg, &credential, &body).await
+            };
+            let error = match transport {
                 Ok(reply) => return Ok(reply),
                 Err(error) => error,
             };

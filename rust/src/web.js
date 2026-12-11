@@ -11,6 +11,8 @@ const diff = document.querySelector('#diff');
 const undo = document.querySelector('#undo');
 let after = 0;
 let busy = false;
+let steerable = false;
+let activeSession = null;
 let wait = 0;
 let snapshotBusy = false;
 let wanted = '';
@@ -30,7 +32,8 @@ function add(text) {
   if (log.children.length > 256) log.firstElementChild.remove();
 }
 function controls() {
-  send.disabled = busy || snapshotBusy;
+  send.disabled = (busy && !steerable) || snapshotBusy;
+  send.textContent = busy && steerable ? "Send steering message" : "Run";
   diff.disabled = undo.disabled = busy || snapshotBusy || !sessions.value;
   stop.disabled = !busy;
   retry.disabled = snapshotBusy || busy || !sessions.value || !sessions.selectedOptions[0]?.dataset.pending;
@@ -40,6 +43,8 @@ async function poll() {
   try {
     const next = await api(`/api/status?after=${after}`);
     busy = next.busy;
+    steerable = next.steerable;
+    activeSession = next.active_session;
     const old = wanted;
     sessions.replaceChildren(new Option('New session', ''));
     for (const s of next.sessions) {
@@ -53,6 +58,7 @@ async function poll() {
       after = e.sequence;
       if (e.type === 'user') add(`You: ${e.text}`);
       if (e.type === 'text') add(e.text);
+      if (e.type === 'transport_fallback') add(e.reason);
       if (e.type === 'snapshot_error') add(e.message);
       if (e.type === 'tool_start') add(`Running ${e.name}`);
       if (e.type === 'retry') { wait = e.retry_at; add(`${e.reason}. Retrying in ${Math.ceil(e.wait_s)}s.`); }
@@ -66,8 +72,14 @@ async function poll() {
 }
 async function submit(pending) {
   try {
+    if (busy && steerable && !pending) {
+      await api('/api/steer', 'POST', { session: activeSession, text: task.value });
+      task.value = '';
+      return;
+    }
     const result = await api('/api/run', 'POST', { text: task.value, session: sessions.value || null, retry: pending });
-    wanted = result.session;
+    wanted = activeSession = result.session;
+    steerable = result.steerable;
     if (!pending) task.value = '';
     busy = true;
     controls();

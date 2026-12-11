@@ -1,3 +1,5 @@
+pub(crate) mod ws;
+
 use crate::{
     auth::Credential,
     config::{Auth, Config, Provider},
