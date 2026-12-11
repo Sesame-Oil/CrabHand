@@ -1039,6 +1039,14 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         view().await["active_sessions"].as_object().unwrap().len(),
         2
     );
+    assert_eq!(
+        send("shutdown", Some(json!({})))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
     let [first, second] = sessions.as_slice() else {
         unreachable!()
     };

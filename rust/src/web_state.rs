@@ -1237,6 +1237,11 @@ pub(super) async fn terminal(
         let cols = input.cols.unwrap_or(100);
         let rows = input.rows.unwrap_or(30);
         if input.action == "start" {
+            let _gate = web.lifecycle.lock().unwrap();
+            anyhow::ensure!(
+                !web.closing.load(std::sync::atomic::Ordering::Acquire),
+                "the service is restarting"
+            );
             return Ok(json!({"id":web.terminals.start(&web.cwd, cols, rows)?}));
         }
         let id = input

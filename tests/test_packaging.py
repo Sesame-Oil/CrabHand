@@ -189,3 +189,31 @@ def test_install_sh_can_install_the_rust_crate_from_a_local_checkout(tmp_path):
     result = subprocess.run(["/bin/sh", str(script), "--rust"], check=True, capture_output=True, text=True,
                             env={**os.environ, "HOME": str(tmp_path / "home"), "FREEHAND_RUST_PATH": str(source)})
     assert result.stdout.splitlines()[:5] == ["install", "--locked", "--force", "--path", str(source)]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="desktop bundles use a POSIX shell")
+@pytest.mark.parametrize("backend,wanted", [
+    ("python", {"freehand": "python"}),
+    ("rust", {"backend": "rust", "freehand": "rust"}),
+    ("both", {"freehand": "python", "freehand-rs": "rust"}),
+])
+def test_desktop_bundle_keeps_the_backends_separately_selectable(tmp_path, backend, wanted):
+    import subprocess
+
+    scripts = tmp_path / "desktop" / "scripts"
+    scripts.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[1] / "desktop" / "scripts" / "bundle-cli.sh"
+    bundled = scripts / source.name
+    bundled.write_bytes(source.read_bytes())
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, path, version in [("uv", "desktop/runtime/freehand/freehand", "python"),
+                                ("cargo", "rust/target/release/freehand-rs", "rust")]:
+        fake = tools / name
+        fake.write_text(f'#!/bin/sh\nmkdir -p "$(dirname "{path}")"\n'
+                        f'printf "#!/bin/sh\\necho {version}\\n" > "{path}"\nchmod 755 "{path}"\n')
+        fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "FREEHAND_DESKTOP_BACKEND": backend}
+    done = subprocess.run(["/bin/sh", str(bundled)], check=True, capture_output=True, text=True, env=env)
+    assert done.stdout.splitlines() == [version for name, version in wanted.items() if name != "backend"]
+    assert {path.name for path in (tmp_path / "desktop/runtime/freehand").iterdir()} == wanted.keys()

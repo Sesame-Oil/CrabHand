@@ -46,6 +46,7 @@ struct Web {
     terminals: crate::pty::Terminals,
     activity: Arc<Mutex<Instant>>,
     shutdown: Arc<tokio::sync::Notify>,
+    lifecycle: Arc<Mutex<()>>,
     closing: Arc<std::sync::atomic::AtomicBool>,
     background: bool,
 }
@@ -141,6 +142,7 @@ impl Job {
     fn push(&mut self, session: &str, mut value: Value) {
         self.seq += 1;
         value["sequence"] = json!(self.seq);
+        value["at"] = json!(session::now());
         if value.get("session").is_none() {
             value["session"] = json!(session);
         }
@@ -188,6 +190,7 @@ pub async fn serve(
         terminals: primary.terminals,
         activity: Arc::new(Mutex::new(Instant::now())),
         shutdown: Arc::default(),
+        lifecycle: Arc::default(),
         closing: Arc::default(),
         background: options.daemon,
     };
@@ -277,7 +280,7 @@ pub async fn serve(
                 if !idle.background { std::future::pending::<()>().await; }
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
-                    if !busy(&idle) && idle.activity.lock().unwrap().elapsed() > Duration::from_secs(600) {
+                    if idle.activity.lock().unwrap().elapsed() > Duration::from_secs(600) && mark_closing(&idle) {
                         break;
                     }
                 }
@@ -296,6 +299,16 @@ pub async fn serve(
     }
     result?;
     Ok(())
+}
+
+fn mark_closing(web: &Web) -> bool {
+    let _gate = web.lifecycle.lock().unwrap();
+    if busy(web) {
+        return false;
+    }
+    web.closing
+        .store(true, std::sync::atomic::Ordering::Release);
+    true
 }
 
 fn error(code: StatusCode, message: &str) -> Response {
@@ -354,7 +367,7 @@ async fn shutdown(State(web): State<Web>, headers: HeaderMap) -> Response {
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
-    if busy(&web) {
+    if !mark_closing(&web) {
         return error(StatusCode::CONFLICT, "workspace is still in use");
     }
     web.shutdown.notify_one();
@@ -503,6 +516,10 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
         Ok(images) => images,
         Err(error_message) => return error(StatusCode::BAD_REQUEST, &error_message.to_string()),
     };
+    let _gate = web.lifecycle.lock().unwrap();
+    if web.closing.load(std::sync::atomic::Ordering::Acquire) {
+        return error(StatusCode::CONFLICT, "the service is restarting");
+    }
     if input.queue {
         let mut job = web.job.lock().unwrap();
         if let Some(selected) = input

@@ -1,10 +1,12 @@
 const $ = id => document.getElementById(id);
 const fromUrl = new URLSearchParams(location.search).get('token')
   || (/^#[0-9a-f]{64}$/.test(location.hash) ? location.hash.slice(1) : '');
+const initialView = new URLSearchParams(location.hash.slice(1));
 const token = fromUrl || sessionStorage.getItem('freehand-rs-token');
 if (fromUrl) {
   sessionStorage.setItem('freehand-rs-token', fromUrl);
-  history.replaceState(null, '', location.pathname);
+  history.replaceState(null, '', location.pathname + (initialView.has('session') || initialView.has('workspace')
+    ? location.hash : ''));
 }
 const sessions = $('sessions');
 const task = $('task');
@@ -36,6 +38,7 @@ let deferredEvents = [];
 let suggestionEnabled = false;
 let titleEnabled = false;
 let completionVersion = 0;
+const pageOpenedAt = Date.now() / 1000;
 
 const pathQuery = value => encodeURIComponent(value || '');
 async function request(path, method = 'GET', data, place = workspace) {
@@ -94,6 +97,21 @@ function controls() {
 }
 function draftData(session = selected) {
   return { session: session || null, text: task.value, images: pictures.slice() };
+}
+window.freehandCaptureDraft = () => ({ workspace, draft: draftData() });
+window.freehandSaveDrafts = async () => {
+  clearTimeout(draftTimer);
+  await (changingSession ? writeDraft : remember(draftData()));
+};
+window.freehandServiceUpdate = () => {
+  status.textContent = 'The service will update when running tasks finish.';
+};
+function saveView() {
+  const view = new URLSearchParams();
+  if (workspace) view.set('workspace', workspace);
+  if (selected) view.set('session', selected);
+  const hash = view.toString() ? '#' + view.toString() : '';
+  if (location.hash !== hash) history.replaceState(null, '', location.pathname + hash);
 }
 function remember(data, place = workspace) {
   writeDraft = writeDraft.catch(() => {}).then(() => api('/api/draft', 'POST', data, place));
@@ -156,6 +174,7 @@ async function switchSession(id, save = true) {
   $('completion').hidden = true;
   completionVersion += 1;
   selected = id;
+  saveView();
   waitUntil = 0;
   sessions.value = id;
   task.disabled = true;
@@ -187,6 +206,14 @@ function onEvent(e) {
     return;
   }
   after = e.sequence;
+  if (e.type === 'result' && e.at >= pageOpenedAt && !document.hasFocus() && window.freehandDesktop) {
+    const title = rows.find(row => row.id === e.session)?.title || 'Freehand';
+    const done = e.status === 'done';
+    window.freehandDesktop.attention();
+    window.freehandDesktop.notify(title, done ? 'Session completed' : e.error || 'Session stopped', e.session, {
+      ok: done, dark: document.documentElement.dataset.theme === 'dark', lang: document.documentElement.lang,
+    });
+  }
   if (!selected || e.session !== selected || changingSession) return;
   if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
     waitUntil = 0;
@@ -288,6 +315,7 @@ async function submit(pending, queued = false) {
         text: task.value, session: selected || null, retry: pending, queue: queued, images: pending ? [] : pictures,
       });
       selected = result.session;
+      saveView();
       activeSessions[selected] = { steerable: result.steerable ?? steerable };
     }
     if (!pending) {
@@ -481,15 +509,16 @@ async function projects() {
       + (row.busy ? ' · Running' : ''), row.path === data.cwd ? '' : row.path
   )));
   picker.value = workspace;
+  return data;
 }
-async function openWorkspace(path) {
+async function openWorkspace(path, save = true) {
   if (switchingProject || sending || path === workspace) return;
   const old = workspace;
   switchingProject = true;
   controls();
   try {
     clearTimeout(draftTimer);
-    await remember(draftData(), old);
+    if (save) await remember(draftData(), old);
     workspace = path;
     selected = '';
     activeSessions = {};
@@ -498,7 +527,9 @@ async function openWorkspace(path) {
     panel.hidden = true;
     sessions.replaceChildren(new Option('New session', ''));
     await switchSession('', false);
-    await projects();
+    const available = await projects();
+    const current = available.projects.find(row => row.path === (workspace || available.cwd));
+    if (current) window.freehandDesktop?.rememberFolder(current.standalone ? null : current.path);
   } finally { switchingProject = false; controls(); }
 }
 function editProject(action, path) {
@@ -976,6 +1007,7 @@ for (const key of [
 window.freehandDesktop?.onCommand((command, value) => {
   if (command === 'workbench') workbench(value);
   else if (command === 'new') switchSession('').then(() => task.focus());
+  else if (command === 'session' && value) switchSession(value).catch(e => { status.textContent = e.message; });
   else if (command === 'find' || command === 'settings') workbench(command);
   else if (command === 'folder' && value) {
     editProject('open', value).then(done => openWorkspace(done.path)).catch(e => { status.textContent = e.message; });
@@ -991,7 +1023,16 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); workbench('search');
   }
 });
-projects().catch(e => { status.textContent = e.message; });
-switchSession('', false).catch(e => { status.textContent = e.message; });
+async function restoreView() {
+  const catalog = await projects();
+  let folder = initialView.get('workspace');
+  if (!folder && !initialView.has('session')) folder = await window.freehandDesktop?.lastFolder();
+  if (folder && catalog.projects.some(row => row.path === folder) && folder !== catalog.cwd) {
+    await openWorkspace(folder, false);
+  }
+  try { await switchSession(initialView.get('session') || '', false); }
+  catch (_) { await switchSession('', false); }
+}
+restoreView().catch(e => { status.textContent = e.message; });
 poll();
 stream();

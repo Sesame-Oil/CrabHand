@@ -58,7 +58,7 @@ full-screen composer with scrollback, command history and Ctrl+C cancellation. U
 - Rust CLI, terminal interaction, headless execution and JSONL events. The local browser and Electron workbench
   provide multiple projects, standalone workspaces, per-session drafts, image attachments, search, session actions,
   Git controls, file previews, integrated Unix terminals, connection profiles, MCP settings and skill editing.
-  The Electron shell can [bundle the Rust backend](../desktop/README.md#bundle-the-rust-backend-local-builds).
+  The Electron shell can [bundle the Rust backend](../desktop/README.md#use-the-rust-backend).
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   live response deltas, provider-specific reasoning settings, image attachments, and tool call results.
 - GitHub Copilot via the optional official SDK adapter. Install the [Copilot extra](../docs/copilot.md), point
@@ -110,7 +110,7 @@ full-screen composer with scrollback, command history and Ctrl+C cancellation. U
 | Area | Remaining differences |
 | --- | --- |
 | Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
-| Desktop distribution | Rust bundles are available for local builds and manual CI artifacts |
+| Desktop distribution | The desktop release workflow bundles both runtimes on macOS and Linux |
 | Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
 | Vertex AI | The Google access token comes from `gcloud` |
 
