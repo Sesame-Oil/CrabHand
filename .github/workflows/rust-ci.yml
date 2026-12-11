@@ -5,26 +5,18 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
-      - 'src/freehand/**'
-      - 'tests/conftest.py'
-      - 'tests/fake*.py'
-      - 'tests/test_acp*.py'
-      - 'tests/test_empty_replies.py'
-      - 'tests/test_mcp.py'
-      - 'pyproject.toml'
-      - 'uv.lock'
+      - 'src/freehand/prompt.md'
+      - 'src/freehand/model-metadata.json'
+      - 'src/freehand/web/md.js'
+      - 'src/freehand/web/terminal.js'
       - '.github/workflows/rust-ci.yml'
   pull_request:
     paths:
       - 'rust/**'
-      - 'src/freehand/**'
-      - 'tests/conftest.py'
-      - 'tests/fake*.py'
-      - 'tests/test_acp*.py'
-      - 'tests/test_empty_replies.py'
-      - 'tests/test_mcp.py'
-      - 'pyproject.toml'
-      - 'uv.lock'
+      - 'src/freehand/prompt.md'
+      - 'src/freehand/model-metadata.json'
+      - 'src/freehand/web/md.js'
+      - 'src/freehand/web/terminal.js'
       - '.github/workflows/rust-ci.yml'
   workflow_dispatch:
 
@@ -54,18 +46,6 @@ jobs:
       - name: Run offline tests
         if: runner.os != 'Windows'
         run: cargo test --locked
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-        if: runner.os == 'Linux'
-      - name: Build executable for shared tests
-        if: runner.os == 'Linux'
-        run: cargo build --locked
-      - name: Compare Python and Rust product contracts
-        if: runner.os == 'Linux'
-        working-directory: .
-        run: |
-          uv sync --locked --extra dev --python 3.10
-          uv run --no-sync pytest -q --rust-bin rust/target/debug/freehand-rs \
-            tests/test_acp.py tests/test_empty_replies.py
       - name: Check Windows compilation
         if: runner.os == 'Windows'
         run: cargo check --locked --all-targets

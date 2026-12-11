@@ -160,19 +160,3 @@ locally, but not API credentials. Protect the Freehand home and do not share tra
 cargo test --locked --manifest-path rust/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
 ```
-
-### Shared Python/Rust regression tests
-
-With no extra flags, pytest runs the Python cases as usual. Pass `--rust-bin` to run the same product contracts
-against both executables; subprocesses use isolated home directories and scripted loopback model servers.
-From the repository root:
-
-```sh
-uv sync --locked --extra dev
-cargo build --locked --manifest-path rust/Cargo.toml
-uv run --no-sync pytest -q --rust-bin rust/target/debug/freehand-rs tests/test_acp.py tests/test_empty_replies.py
-```
-
-The shared cases currently cover ACP and headless empty-response handling. Python-only tests still run in these
-files; passing this command is not a claim that the rest of the Python suite has a Rust equivalent, or that the
-executables can read one another's session files.

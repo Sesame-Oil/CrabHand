@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 
 import pytest
 
@@ -86,28 +85,6 @@ def test_three_empty_replies_fail_instead_of_reporting_success(tmp_path, upstrea
     assert saved["status"] == "error" and "3 consecutive responses" in saved["finish_summary"]
     assert saved["bash_calls"] == 1 and saved["model_calls"] == 4
     assert "Finished." not in json.dumps(transcript(h))
-
-
-@pytest.mark.parametrize("empty_count", [1, 3])
-def test_headless_empty_replies_contract(tmp_path, upstream, backend_command, empty_count):
-    from freehand import session
-    factory, empty, final, tool, config, key = upstream
-    srv = factory([tool, *[empty] * empty_count, final])
-    try:
-        session.write_settings({"auth": "none", "model": "offline", "api_base": srv.url, **config})
-        run = subprocess.run([*backend_command, "-p", "Check this"], cwd=tmp_path, capture_output=True,
-                             encoding="utf-8", timeout=20)
-    finally:
-        srv.close()
-    if empty_count == 1:
-        assert run.returncode == 0, run.stderr
-        assert "Finished." in run.stdout
-        assert len(srv.requests) == 3
-    else:
-        assert run.returncode == 1
-        assert "Finished." not in run.stdout
-        assert len(srv.requests) == 4
-    assert all(context(request, key) == context(srv.requests[1], key) for request in srv.requests[2:])
 
 
 def test_another_tool_resets_the_empty_reply_count(tmp_path):

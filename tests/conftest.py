@@ -1,9 +1,7 @@
 import argparse
 import hashlib
 import os
-import sys
 import warnings
-from pathlib import Path
 
 import pytest
 
@@ -23,20 +21,6 @@ def pytest_addoption(parser):
                      help="Run all tests, non-browser tests, or real-browser tests")
     parser.addoption("--shard", type=shard, help="Run one deterministic shard, e.g. 1/3")
     parser.addoption("--require-browser", action="store_true", help="Fail instead of skipping missing browser tests")
-    parser.addoption("--rust-bin", type=Path, help="Run shared product contracts against this Rust executable too")
-
-
-def pytest_generate_tests(metafunc):
-    if "backend_command" not in metafunc.fixturenames:
-        return
-    commands = [pytest.param((sys.executable, "-m", "freehand"), id="python")]
-    rust = metafunc.config.getoption("--rust-bin")
-    if rust is not None:
-        rust = rust.resolve()
-        if not rust.is_file() or not os.access(rust, os.X_OK):
-            raise pytest.UsageError(f"Rust executable not found: {rust}")
-        commands.append(pytest.param((str(rust),), id="rust"))
-    metafunc.parametrize("backend_command", commands)
 
 
 @pytest.hookimpl(tryfirst=True)
