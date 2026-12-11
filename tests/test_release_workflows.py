@@ -87,7 +87,7 @@ def test_desktop_build_node_requirement_matches_the_toolchain_and_docs():
     for name in ("README.md", "README.zh-CN.md", "desktop/README.md"):
         source = (ROOT / name).read_text()
         assert "Node 22.12" in source
-        assert "coming soon" in source and "Linux" in source
+        assert "Linux" in source
 
 
 def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actions():
@@ -112,7 +112,7 @@ def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_c
     package = job(source, "package")
     job_env = re.search(r"(?ms)^    env:\n(.*?)^    steps:", package).group(1)
     assert "secrets." not in job_env                            # not to uv sync, npm ci or the tests
-    build = re.search(r"(?ms)^      - name: Build self-contained CLI and installers\n(.*?)(?=^      - )", package)
+    build = re.search(r"(?ms)^      - name: Build self-contained installers\n(.*?)(?=^      - )", package)
     assert build
     for name in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"):
         assert f"runner.os == 'macOS' && secrets.{name}" in build.group(1)
@@ -163,7 +163,9 @@ def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_inst
     for command in ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
         assert command in package
     bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.sh").read_text()
-    assert 'FREEHAND_HOME="$(mktemp -d)" desktop/runtime/freehand/freehand --version' in bundle
+    assert 'bundle_home=$(mktemp -d)' in bundle
+    for binary in ("freehand", "crabhand"):
+        assert f'FREEHAND_HOME="$bundle_home" desktop/runtime/freehand/{binary} --version' in bundle
 
 
 def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload():

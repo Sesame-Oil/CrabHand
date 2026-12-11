@@ -1,0 +1,41 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Freehand Rust</title><style>
+body{font:16px system-ui;max-width:60rem;padding:1rem;margin:auto;color:#18181b;background:#fafafa;color-scheme:light}
+header, .buttons{display:flex;gap:.7rem;align-items:center;flex-wrap:wrap}h1{margin-right:auto}button,select,textarea{font:inherit}textarea{display:block;width:100%;box-sizing:border-box;margin:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:1rem;border:1px solid #ddd;border-radius:.5rem}small{color:#555}
+html[data-theme=dark] body{color:#e8e8ec;background:#17181c;color-scheme:dark}
+html[data-theme=dark] pre{background:#22232b;border-color:#40424b}
+html[data-theme=dark] small{color:#b2b2bb}
+article{padding:.35rem .8rem;border-left:2px solid #8688a7;margin-block:.8rem}
+article img,#workbench img{display:block;max-width:100%;max-height:30rem;object-fit:contain}
+#events [data-found]{outline:2px solid #8476e8;outline-offset:3px}
+details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse}th,td{border:1px solid #777;padding:.3rem}
+#workbench{border-top:1px solid #777;margin-top:1rem;padding-top:1rem}
+.terminal{background:#16171a;color:#e7e8eb;font:14px/1.4 monospace;height:min(50vh,34rem);overflow:auto;padding:.7rem;white-space:pre}
+</style><body><main id="app"><header><h1>Freehand Rust</h1>
+<label>Project <select id="projects"></select></label><button id="open-project" type="button">Open folder</button>
+<button id="no-project" type="button">No project</button>
+<label>Session <select id="sessions"><option value="">New session</option></select></label></header>
+<p><small>Local agent. Commands run with the current user's permissions, not in a sandbox.</small></p>
+<form id="run"><label for="task">Task</label><textarea id="task" rows="5"></textarea><div class="buttons">
+<button id="send" type="submit">Run</button><button id="retry" type="button">Retry unfinished turn</button>
+<button id="queue" type="button" hidden>Queue</button>
+<button id="stop" type="button" disabled>Stop</button>
+<button id="diff" type="button" disabled>Preview file changes</button>
+<button id="undo" type="button" disabled>Undo last file changes</button><span id="status" role="status"></span></div>
+<p><label>Attach images or text <input id="attachment" type="file" multiple></label></p>
+<div id="attachments" class="buttons"></div><div id="queued" class="buttons"></div>
+<div id="completion" class="buttons" hidden></div><button id="suggestion" type="button" hidden></button>
+</form>
+<div class="buttons" aria-label="Workbench">
+<button id="files" type="button">Files</button><button id="git" type="button">Git status</button>
+<button id="history" type="button">Session history</button><button id="health" type="button">Service health</button>
+<button id="tasks" type="button">Inbox</button>
+<button id="search" type="button">Search</button><button id="manage" type="button">Session actions</button>
+<button id="settings" type="button">Settings</button><button id="trash" type="button">Trash</button>
+<button id="terminal" type="button">Terminal</button>
+<button id="tools" type="button">Tools</button>
+<button id="usage" type="button">Usage</button><button id="preview" type="button">Web preview</button>
+</div><section id="workbench" aria-live="polite" hidden></section>
+<section id="events" aria-live="polite"></section><pre id="live" hidden></pre></main>
+<script src="/markdown.js" defer></script><script src="/terminal.js" defer></script>
+<script src="/app.js" defer></script></html>

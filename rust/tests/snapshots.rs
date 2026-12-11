@@ -1,0 +1,148 @@
+#![cfg(unix)]
+use freehand_rs::{
+    config::{Config, Settings},
+    session::Session,
+    snapshots::{self, Pending},
+};
+use std::{fs, path::Path};
+
+#[tokio::test]
+async fn rewind_is_atomic_file_selection_is_consumed_and_force_is_recoverable() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("repo");
+    fs::create_dir(&cwd).unwrap();
+    let ctx = Session::create(
+        &temp.path().join("state"),
+        cwd.clone(),
+        Config::new(Settings::default(), Settings::default(), false).unwrap(),
+    )
+    .unwrap();
+    fs::write(cwd.join("one"), "one before\n").unwrap();
+    fs::write(cwd.join("two"), "two before\n").unwrap();
+    let first = Pending::start(&ctx, "first").await.unwrap();
+    fs::write(cwd.join("one"), "one after\n").unwrap();
+    let first = first.finish(&ctx).await.unwrap().unwrap();
+    let second = Pending::start(&ctx, "second").await.unwrap();
+    fs::write(cwd.join("two"), "two after\n").unwrap();
+    fs::write(cwd.join("new"), "new\n").unwrap();
+    second.finish(&ctx).await.unwrap().unwrap();
+    fs::write(cwd.join("one"), "overlap\n").unwrap();
+    let latest = snapshots::working_diff(&ctx, false, Path::new("two"))
+        .await
+        .unwrap();
+    assert!(latest.contains("-two before\n+two after"));
+    assert!(!latest.contains("diff --git a/one"));
+    let entire = snapshots::working_diff(&ctx, true, Path::new(""))
+        .await
+        .unwrap();
+    assert!(entire.contains("-one before\n+overlap"));
+    assert!(entire.contains("-two before\n+two after"));
+    assert!(
+        snapshots::working_diff(&ctx, true, Path::new("../other"))
+            .await
+            .is_err()
+    );
+    assert!(
+        snapshots::restore(&ctx, Some(&first), &[], false)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(cwd.join("two")).unwrap(), "two after\n");
+    assert!(cwd.join("new").exists());
+    snapshots::restore(&ctx, Some(&first), &["two".into()], false)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(cwd.join("two")).unwrap(), "two before\n");
+    assert!(cwd.join("new").exists());
+    assert!(
+        snapshots::restore(&ctx, Some(&first), &["two".into()], false)
+            .await
+            .is_err()
+    );
+    snapshots::restore(&ctx, Some(&first), &[], true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(cwd.join("one")).unwrap(), "one before\n");
+    assert!(!cwd.join("new").exists());
+    assert_eq!(snapshots::list(&ctx).unwrap().len(), 1);
+    snapshots::undo(&ctx).await.unwrap();
+    assert_eq!(fs::read_to_string(cwd.join("one")).unwrap(), "overlap\n");
+    assert_eq!(fs::read_to_string(cwd.join("two")).unwrap(), "two before\n");
+    assert!(cwd.join("new").exists());
+}
+
+#[tokio::test]
+async fn preview_identifies_only_the_conflicting_file_and_fork_keeps_earlier_checkpoints() {
+    use freehand_rs::{context, provider};
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    fs::create_dir(&cwd).unwrap();
+    let mut ctx = Session::create(
+        &temp.path().join("home"),
+        cwd.clone(),
+        Config::new(Settings::default(), Settings::default(), false).unwrap(),
+    )
+    .unwrap();
+    let user =
+        |label| provider::user_body(freehand_rs::config::Provider::OpenaiResponses, label, &[]);
+    let middle = "padding\n".repeat(20);
+    fs::write(cwd.join("a"), "base\n").unwrap();
+    fs::write(cwd.join("b"), format!("base\n{middle}end\n")).unwrap();
+    ctx.items.push(user("first"));
+    ctx.save().unwrap();
+    let first = Pending::start(&ctx, "first").await.unwrap();
+    fs::write(cwd.join("a"), "agent\n").unwrap();
+    fs::write(cwd.join("b"), format!("agent\n{middle}end\n")).unwrap();
+    let first = first.finish(&ctx).await.unwrap().unwrap();
+    ctx.items.push(user("second"));
+    ctx.save().unwrap();
+    let second = Pending::start(&ctx, "second").await.unwrap();
+    fs::write(cwd.join("c"), "second\n").unwrap();
+    second.finish(&ctx).await.unwrap();
+    context::trim(&mut ctx, 1).unwrap();
+    let fork = ctx.fork_after_turn(0).unwrap();
+    assert_eq!(fork.history_items().unwrap(), vec![user("first")]);
+    assert_eq!(
+        snapshots::list(&fork)
+            .unwrap()
+            .iter()
+            .map(|e| &e.id)
+            .collect::<Vec<_>>(),
+        vec![&first]
+    );
+    assert_eq!(snapshots::list(&ctx).unwrap().len(), 2);
+    assert!(cwd.join("c").is_file());
+
+    fs::write(cwd.join("a"), "person overlaps\n").unwrap();
+    fs::write(cwd.join("b"), format!("agent\n{middle}person keeps\n")).unwrap();
+    let preview =
+        serde_json::to_value(snapshots::preview_restore(&ctx, &first).await.unwrap()).unwrap();
+    assert_eq!(
+        preview[0],
+        json!({"path":"a","conflict":true,"keeps_edits":false,"blocked":false})
+    );
+    assert_eq!(
+        preview[1],
+        json!({"path":"b","conflict":false,"keeps_edits":true,"blocked":false})
+    );
+    snapshots::restore_selected(
+        &ctx,
+        Some(&first),
+        &["a".into(), "b".into()],
+        false,
+        &["a".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(cwd.join("a")).unwrap(), "base\n");
+    assert_eq!(
+        fs::read_to_string(cwd.join("b")).unwrap(),
+        format!("base\n{middle}person keeps\n")
+    );
+    snapshots::put_back(&ctx).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(cwd.join("a")).unwrap(),
+        "person overlaps\n"
+    );
+}

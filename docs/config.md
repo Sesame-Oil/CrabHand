@@ -39,6 +39,7 @@ replaced by defaults and never written over.
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
 | `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data |
+| `auto_resume_usage_limit` | boolean | `true` | keep a task pending when the ChatGPT plan reaches its usage limit |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
@@ -171,8 +172,16 @@ Authentication differences (official documentation checked 2026-12-03; no live i
 
 Requests use exponential backoff starting at 200 ms with ±10% jitter. Server `Retry-After` seconds or HTTP dates
 are respected without shortening a long delay. After HTTP retries, only server advice permits another batch of
-5xx requests. Typed rate limits and interrupted streams use the stream retry count; quota, authentication and
-invalid-request errors stop. An expired ChatGPT access token is refreshed once.
+5xx requests. Typed rate limits and interrupted streams use the stream retry count. API-key quota, authentication
+and invalid-request errors stop. An expired ChatGPT access token is refreshed once.
+
+On ChatGPT sign-in only, `auto_resume_usage_limit` keeps a blocked model request pending and automatically
+retries it when the plan says usage resets. Without a reset time, it checks every minute. It waits up to
+five hours plus five minutes per blocked request (or the remaining `retry_budget_s`, if lower); a reset reported
+beyond the remaining budget stops the turn. Previously completed tools are not rerun. Stop cancels the wait.
+The Freehand process must remain running: closing it or rebooting does not schedule a restart. Set
+`auto_resume_usage_limit` to `false` in your global config for new sessions or a session's own `config.json`
+for that session before starting Freehand to disable this behavior.
 
 When a remote connection cannot be established, the default is to keep the turn alive: after request retries,
 wait 5, 10, 20, 40, then 60 seconds between new batches. Stop interrupts the wait immediately. Set

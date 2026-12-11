@@ -1,0 +1,510 @@
+use axum::{Json, Router, http::StatusCode, routing::get};
+use freehand_rs::{config, session::Session};
+use reqwest::{Client, RequestBuilder, header::HeaderMap};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+fn command(path: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crabhand"));
+    command
+        .current_dir(path)
+        .env("FREEHAND_HOME", path.join("home"))
+        .env("NO_PROXY", "127.0.0.1");
+    command
+}
+
+struct Web {
+    child: Child,
+    url: String,
+    http: Client,
+}
+
+impl Web {
+    fn start(path: &Path) -> Self {
+        let mut web = Self {
+            child: command(path)
+                .args(["web", "--no-browser"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            url: String::new(),
+            http: Client::new(),
+        };
+        let mut line = String::new();
+        BufReader::new(web.child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let (url, token) = line
+            .trim()
+            .strip_prefix("Freehand Rust browser UI: ")
+            .unwrap()
+            .split_once('#')
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-freehand-token", token.parse().unwrap());
+        web.url = url.to_owned();
+        web.http = Client::builder()
+            .default_headers(headers)
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        web
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.http.get(format!("{}{path}", self.url))
+    }
+
+    fn change(&self, body: Value) -> RequestBuilder {
+        self.http
+            .post(format!("{}api/connections", self.url))
+            .json(&body)
+    }
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn reply(request: RequestBuilder, status: u16) -> Value {
+    let response = request.send().await.unwrap();
+    let actual = response.status().as_u16();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(actual, status, "{body}");
+    body
+}
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+fn profile(base: &str, id: Option<&str>, default: bool) -> Value {
+    json!({"operation":"save","id":id,"name":"Local","default":default,
+        "config":{"provider":"openai-chat","auth":"none","api_base":base,"model":"local"}})
+}
+
+#[tokio::test]
+async fn saved_models_follow_connection_identity_and_live_refresh_bypasses_the_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests = hits.clone();
+    let base = serve(Router::new().route(
+        "/v1/models",
+        get(move || async move {
+            requests.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"data":[{"id":"from-provider"}]}))
+        }),
+    ))
+    .await;
+    let endpoint = format!("{base}/v1");
+    let web = Web::start(&root);
+    let first = reply(web.change(profile(&endpoint, None, true)), 200).await;
+    let cid = first["id"].as_str().unwrap();
+    let other = reply(web.change(profile(&endpoint, None, false)), 200).await;
+    let other_id = other["id"].as_str().unwrap();
+    for (id, names) in [
+        (cid, json!([" z ", "local", "z", ""])),
+        (other_id, json!(["other-only"])),
+    ] {
+        reply(
+            web.change(json!({"operation":"models","id":id,"models":names})),
+            200,
+        )
+        .await;
+    }
+
+    let cfg = config::Config::new(
+        config::settings(&home).unwrap(),
+        config::Settings::default(),
+        false,
+    )
+    .unwrap();
+    let session = Session::create(&home, root.clone(), cfg).unwrap();
+    let stored = std::fs::read_to_string(session.dir.join("config.json")).unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored["connection_id"], cid);
+    assert!(stored.get("models").is_none());
+    let saved = json!([{"slug":"z"},{"slug":"local"}]);
+    let session_path = format!("api/models?session={}", session.info.id);
+    let active = reply(web.get("api/models"), 200).await;
+    assert_eq!(active["models"], saved);
+    assert_eq!(active["current"], "local");
+    assert_eq!(reply(web.get(&session_path), 200).await["models"], saved);
+    assert_eq!(
+        reply(web.get(&format!("api/models?connection={other_id}")), 200).await["models"],
+        json!([{"slug":"other-only"}]),
+    );
+
+    let terminal = tokio::task::spawn_blocking({
+        let root = root.clone();
+        move || {
+            let mut cli = command(&root)
+                .arg("--line")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            cli.stdin.take().unwrap().write_all(b"/model\n").unwrap();
+            cli.wait_with_output().unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(terminal.status.success());
+    assert!(
+        String::from_utf8(terminal.stdout)
+            .unwrap()
+            .contains("z\nlocal")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let live = reply(
+        web.get(&format!("api/models?connection={cid}&live=true")),
+        200,
+    )
+    .await;
+    assert_eq!(live["models"][0]["slug"], "from-provider");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    reply(
+        web.change(json!({"operation":"models","id":cid,"models":["new-pinned"]})),
+        200,
+    )
+    .await;
+    assert_eq!(
+        reply(web.get("api/models"), 200).await["models_scope"],
+        active["models_scope"]
+    );
+    reply(
+        web.change(profile(&format!("{base}/moved/v1"), Some(cid), false)),
+        200,
+    )
+    .await;
+    let changed = reply(web.get("api/models"), 200).await;
+    assert_eq!(changed["models"], json!([{"slug":"new-pinned"}]));
+    assert_ne!(changed["models_scope"], active["models_scope"]);
+    let old_session = reply(web.get(&session_path), 200).await;
+    assert_eq!(old_session["models"][0]["slug"], "from-provider");
+    assert_eq!(old_session["models_scope"], active["models_scope"]);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn model_list_validation_and_discovery_errors_match_python_contracts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let base = serve(Router::new().route(
+        "/v1/models",
+        get(|| async { (StatusCode::NOT_FOUND, "fixture-private-response") }),
+    ))
+    .await;
+    let web = Web::start(&root);
+    let created = reply(web.change(profile(&format!("{base}/v1"), None, true)), 200).await;
+    let cid = created["id"].as_str().unwrap();
+    let save = |models| web.change(json!({"operation":"models","id":cid,"models":models}));
+    for (input, expected) in [
+        (json!([42]), "list of model IDs"),
+        (json!(["m".repeat(1001)]), "got 1001"),
+        (json!(["bad\nid"]), "without control characters"),
+        (
+            json!(
+                (0..1000)
+                    .map(|n| format!("{n:03}{}", "x".repeat(97)))
+                    .collect::<Vec<_>>()
+            ),
+            "100000",
+        ),
+    ] {
+        let error = reply(save(input), 400).await;
+        assert!(
+            error["error"].as_str().unwrap().contains(expected),
+            "{error}"
+        );
+    }
+    reply(
+        web.change(json!({"operation":"models","id":"missing","models":["x"]})),
+        404,
+    )
+    .await;
+    reply(save(json!(["valid"])), 200).await;
+    reply(save(json!([])), 200).await;
+    assert!(
+        config::document(&home).unwrap()["connections"][cid]
+            .get("models")
+            .is_none()
+    );
+    config::edit_document(&home, |document| {
+        document.get_mut("connections").unwrap()[cid]["models"] = json!("hand-edited");
+        Ok(())
+    })
+    .unwrap();
+    let overview = reply(web.get("api/connections"), 200).await;
+    let selected = overview["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == cid)
+        .unwrap();
+    assert!(selected["models"].is_null());
+    reply(
+        web.change(profile(&format!("{base}/v1"), Some(cid), false)),
+        200,
+    )
+    .await;
+    assert!(
+        config::document(&home).unwrap()["connections"][cid]
+            .get("models")
+            .is_none()
+    );
+    let error = reply(web.get("api/models"), 502).await;
+    assert_eq!(error["code"], "discovery_unsupported");
+    assert!(!error.to_string().contains("fixture-private-response"));
+    let cli = tokio::task::spawn_blocking(move || command(&root).arg("models").output().unwrap())
+        .await
+        .unwrap();
+    assert!(!cli.status.success());
+    assert!(cli.stdout.is_empty());
+    let stderr = String::from_utf8(cli.stderr).unwrap();
+    assert_eq!(stderr.trim(), error["error"].as_str().unwrap());
+    assert!(!stderr.contains("fixture-private-response"));
+
+    let variable = format!("MISSING_MODEL_KEY_{}", uuid::Uuid::new_v4().simple());
+    reply(
+        web.change(json!({"operation":"save","name":"Anthropic","default":true,
+        "config":{"provider":"anthropic","auth":"api_key","api_key_env":variable}})),
+        200,
+    )
+    .await;
+    let error = reply(web.get("api/models"), 502).await;
+    assert_eq!(error["code"], "discovery_credentials");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("crabhand login anthropic")
+    );
+    assert!(error["error"].as_str().unwrap().contains(&variable));
+}
+
+#[tokio::test]
+async fn a_gateway_profile_keeps_its_saved_list_across_provider_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let web = Web::start(&root);
+    let base = serve(Router::new().route(
+        "/v1/models",
+        get(|| async { Json(json!({"data":[{"id":"live-gateway"}]})) }),
+    ))
+    .await;
+    let profile = reply(web.change(json!({"operation":"save","name":"Gateway","default":true,
+        "config":{"provider":"openai-responses","model":"claude-test","gateway":{"api_base":format!("{base}/v1")}}})), 200).await;
+    let cid = profile["id"].as_str().unwrap();
+    reply(
+        web.change(json!({"operation":"models","id":cid,"models":["claude-test","gpt-test"]})),
+        200,
+    )
+    .await;
+    let home = root.join("home");
+    let cfg = config::Config::new(
+        config::settings(&home).unwrap(),
+        config::Settings::default(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(cfg.provider, config::Provider::Anthropic);
+    let session = Session::create(&home, root, cfg).unwrap();
+    let picker = reply(
+        web.get(&format!("api/models?session={}", session.info.id)),
+        200,
+    )
+    .await;
+    assert_eq!(
+        picker["models"],
+        json!([{"slug":"claude-test"},{"slug":"gpt-test"}])
+    );
+    let info = session.info.clone();
+    drop(session);
+    let request = web
+        .http
+        .post(format!("{}api/sessions", web.url))
+        .json(&json!({"session":info.id,"action":"model","model":"gpt-test"}));
+    assert_eq!(reply(request, 200).await["model"], "gpt-test");
+    let config = config::Config::new(
+        config::settings(&home).unwrap(),
+        config::Settings::default(),
+        false,
+    )
+    .unwrap();
+    let switched = freehand_rs::session::read_config(&home, &info).unwrap();
+    assert_eq!(switched.provider, config::Provider::OpenaiResponses);
+    assert_eq!(switched.api_base, format!("{base}/v1"));
+    let current = reply(web.get(&format!("api/models?session={}", info.id)), 200).await;
+    assert_eq!(current["models_scope"], picker["models_scope"]);
+    assert_eq!(current["current"], "gpt-test");
+    assert_eq!(config.provider, config::Provider::Anthropic);
+}
+
+#[tokio::test]
+async fn offered_efforts_follow_the_connection_and_fit_when_switching_models() {
+    use axum::routing::post;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let endpoint = serve(Router::new().route("/v1/chat/completions", post(|| async {
+        Json(json!({"choices":[{"message":{"role":"assistant","content":"Ready"},"finish_reason":"stop"}]}))
+    }))).await;
+    let web = Web::start(&root);
+    let created = reply(
+        web.change(json!({
+            "operation":"save","name":"Fixture","default":true,
+            "config":{"provider":"openai-chat","auth":"none","api_base":format!("{endpoint}/v1"),
+                     "model":"fixture-first","reasoning_effort":"medium"}
+        })),
+        200,
+    )
+    .await;
+    let cid = created["id"].as_str().unwrap();
+    std::fs::write(
+        home.join("models.json"),
+        json!({"efforts":{"127.0.0.1":{
+            "fixture-first":"low high max","fixture-toggle":"none high","fixture-fixed":""
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    reply(web.change(json!({
+        "operation":"models","id":cid,"models":["fixture-first","fixture-toggle","fixture-fixed"]
+    })), 200).await;
+    let settings = reply(web.get("api/settings"), 200).await;
+    assert_eq!(settings["efforts"], json!(["low", "high", "max"]));
+    assert_eq!(settings["reasoning_effort"], "high");
+    let list = reply(web.get("api/models"), 200).await;
+    assert_eq!(list["efforts"]["fixture-fixed"], json!([]));
+    let invalid = web
+        .http
+        .post(format!("{}api/settings", web.url))
+        .json(&json!({"key":"reasoning_effort","value":"medium"}));
+    reply(invalid, 409).await;
+
+    let cli_root = root.clone();
+    let rejected = tokio::task::spawn_blocking(move || {
+        command(&cli_root)
+            .args(["--effort", "medium", "-p", "Check this"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("low, high, max")
+    );
+    assert!(!home.join("rust-sessions").exists());
+
+    let mut cfg = config::Config::new(
+        config::settings(&home).unwrap(),
+        config::Settings::default(),
+        false,
+    )
+    .unwrap();
+    freehand_rs::models::fit_effort(&home, &mut cfg);
+    let session = Session::create(&home, root, cfg).unwrap();
+    let sid = session.info.id.clone();
+    drop(session);
+    let action = |value| {
+        web.http
+            .post(format!("{}api/sessions", web.url))
+            .json(&value)
+    };
+    reply(
+        action(json!({"session":sid,"action":"model","effort":"max"})),
+        200,
+    )
+    .await;
+    let changed = reply(
+        action(json!({"session":sid,"action":"model","model":"fixture-toggle"})),
+        200,
+    )
+    .await;
+    assert_eq!(changed["reasoning_effort"], "high");
+    let settings = reply(web.get(&format!("api/settings?session={sid}")), 200).await;
+    assert_eq!(settings["efforts"], json!(["none", "high"]));
+    assert_eq!(settings["model"], "fixture-toggle");
+}
+
+#[tokio::test]
+async fn synced_efforts_survive_a_live_model_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let app = Router::new()
+        .route("/catalog", get(|| async {
+            Json(json!({"fixture":{"api":"https://svc.example/v1","models":{"m":{
+                "limit":{"context":1000,"output":100},"reasoning_options":[{"type":"toggle"}]
+            }}}}))
+        }))
+        .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"m"}]})) }));
+    let app = app.route(
+        "/catalog-without-efforts",
+        get(|| async {
+            Json(
+                json!({"fixture":{"api":"https://svc.example/v1","models":{"m":{
+                    "limit":{"context":1000,"output":100}
+                }}}}),
+            )
+        }),
+    );
+    let endpoint = serve(app).await;
+    let home = temp.path();
+    assert_eq!(
+        freehand_rs::models::sync(home, &http, Some(&format!("{endpoint}/catalog")))
+            .await
+            .unwrap(),
+        1
+    );
+    let settings: config::Settings = serde_json::from_value(json!({
+        "provider":"openai-chat","auth":"none","api_base":"https://svc.example/v1","model":"m"
+    }))
+    .unwrap();
+    let cfg = config::Config::new(settings, config::Settings::default(), false).unwrap();
+    assert_eq!(freehand_rs::models::efforts(home, &cfg), ["none", "high"]);
+    freehand_rs::models::sync(
+        home,
+        &http,
+        Some(&format!("{endpoint}/catalog-without-efforts")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(freehand_rs::models::efforts(home, &cfg), ["none", "high"]);
+    let mut local = cfg.clone();
+    local.api_base = format!("{endpoint}/v1");
+    let store = freehand_rs::auth::Store::new(home, http.clone());
+    freehand_rs::models::discover(home, &http, &store, &local)
+        .await
+        .unwrap();
+    assert_eq!(freehand_rs::models::efforts(home, &cfg), ["none", "high"]);
+    assert_eq!(
+        freehand_rs::models::efforts(home, &local),
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+}

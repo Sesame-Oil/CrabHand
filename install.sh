@@ -2,10 +2,27 @@
 # Install Freehand with uv, which also provides the Python it runs on; nothing else needs to be installed first.
 #
 #   curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
+#   curl -LsSf https://raw.githubusercontent.com/Sesame-Oil/CrabHand/main/install.sh | sh -s -- --rust
 #
 # Freehand is built from its source on GitHub; it is not published on PyPI yet. FREEHAND_INSTALL_SPEC picks something
 # else to install, for example a local checkout. Run it again, or `freehand update`, to upgrade.
 set -eu
+
+if [ "${1:-}" = "--rust" ]; then
+    PATH="$HOME/.cargo/bin:$PATH"
+    export PATH
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "error: --rust requires Cargo and a C compiler" >&2
+        exit 1
+    fi
+    if [ -n "${FREEHAND_RUST_PATH:-}" ]; then
+        cargo install --locked --force --path "$FREEHAND_RUST_PATH"
+    else
+        cargo install --locked --force --git "${FREEHAND_RUST_GIT:-https://github.com/Sesame-Oil/CrabHand}" crabhand
+    fi
+    echo "Run crabhand from your project directory."
+    exit 0
+fi
 
 spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/microsoft/FreeHand}"
 caller_path="$PATH"     # the PATH of the shell that ran this, which is where `freehand` is typed next

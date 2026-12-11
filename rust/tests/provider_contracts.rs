@@ -1,0 +1,246 @@
+use freehand_rs::{
+    config::{Config, Provider, Settings},
+    provider,
+};
+use serde_json::{Value, json};
+
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn config(provider: Provider, api_base: &str, model: &str, effort: Option<&str>) -> Config {
+    let settings = Settings {
+        provider: Some(provider),
+        api_base: Some(api_base.into()),
+        model: Some(model.into()),
+        ..Settings::default()
+    };
+    let mut config = Config::new(settings, Settings::default(), false).unwrap();
+    config.reasoning_effort = effort.map(str::to_owned);
+    config
+}
+
+fn body(config: &Config, items: &[Value]) -> Value {
+    provider::request(
+        config,
+        items,
+        "Test instructions",
+        "00000000000040008000000000000001",
+        false,
+    )
+}
+
+#[test]
+fn wire_requests_preserve_the_selected_effort_for_each_provider() {
+    for effort in EFFORTS {
+        for model in ["gpt-5.6-sol", "gpt-6-astra", "gw-gpt-6-astra"] {
+            let cfg = config(
+                Provider::OpenaiResponses,
+                "https://api.openai.com/v1",
+                model,
+                Some(effort),
+            );
+            assert_eq!(body(&cfg, &[])["reasoning"]["effort"], effort, "{model}");
+        }
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "gw-claude-opus-5-5",
+        ] {
+            let cfg = config(
+                Provider::Anthropic,
+                "https://api.anthropic.com",
+                model,
+                Some(effort),
+            );
+            assert_eq!(
+                body(&cfg, &[])["output_config"]["effort"],
+                effort,
+                "{model}"
+            );
+        }
+        for (base, model) in [
+            ("https://openrouter.ai/api/v1", "anthropic/claude-opus-5-5"),
+            ("https://api.deepseek.com/v1", "deepseek-v4-pro"),
+            ("https://api.moonshot.ai/v1", "kimi-k3.1-pro"),
+            ("https://api.z.ai/api/paas/v4", "glm-5.3"),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen3.8-max",
+            ),
+            ("https://api.mistral.ai/v1", "mistral-large-4"),
+            ("https://api.mistral.ai/v1", "mistral-medium-3"),
+            ("https://api.groq.com/openai/v1", "gpt-oss-120b"),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-4-carbon",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-4-neon",
+            ),
+            ("https://gateway.invalid/v1", "gpt-6-astra"),
+            ("https://gateway.invalid/v1", "gemini-3-pro"),
+        ] {
+            let cfg = config(Provider::OpenaiChat, base, model, Some(effort));
+            let request = body(&cfg, &[]);
+            let actual = if base.contains("openrouter.ai") {
+                &request["reasoning"]["effort"]
+            } else {
+                &request["reasoning_effort"]
+            };
+            assert_eq!(actual, effort, "{model} at {base}");
+        }
+    }
+}
+
+#[test]
+fn minimax_uses_effort_only_on_supported_hosts_and_levels() {
+    for model in ["MiniMax-M4", "MiniMax-M3.1-Flash"] {
+        for host in ["api.minimax.io", "api.minimax.cn", "api.minimaxi.com"] {
+            for effort in EFFORTS
+                .into_iter()
+                .map(Some)
+                .chain([Some("off"), Some("none"), None])
+            {
+                let cfg = config(
+                    Provider::OpenaiChat,
+                    &format!("https://{host}/v1"),
+                    model,
+                    effort,
+                );
+                let request = body(&cfg, &[]);
+                assert_eq!(
+                    request["reasoning_effort"].as_str(),
+                    effort.filter(|e| EFFORTS.contains(e)),
+                    "{model} at {host}",
+                );
+                assert!(request.get("thinking").is_none());
+            }
+        }
+    }
+    let mut cfg = config(
+        Provider::OpenaiChat,
+        "https://api.minimax.io/v1",
+        "MiniMax-M4",
+        Some("xhigh"),
+    );
+    cfg.request
+        .request_extra
+        .insert("reasoning_effort".into(), json!("low"));
+    assert_eq!(body(&cfg, &[])["reasoning_effort"], "low");
+    cfg.set_model("minimax/minimax-m4".into());
+    cfg.request.request_extra.clear();
+    cfg.api_base = "https://openrouter.ai/api/v1".into();
+    assert_eq!(body(&cfg, &[])["reasoning"], json!({"effort":"xhigh"}));
+    cfg.api_base = "https://proxy.example/v1".into();
+    assert!(body(&cfg, &[]).get("reasoning_effort").is_none());
+}
+
+#[test]
+fn hosted_deepseek_uses_the_hosts_reasoning_protocol() {
+    let model = "deepseek-v4-1-flash-1017";
+    for effort in ["none", "off", "low", "high", "max"] {
+        let mut cfg = config(
+            Provider::OpenaiChat,
+            "https://api.mistral.ai/v1",
+            model,
+            Some(effort),
+        );
+        let request = body(&cfg, &[]);
+        assert!(request.get("thinking").is_none());
+        assert_eq!(
+            request["reasoning_effort"],
+            if effort == "off" { "none" } else { effort }
+        );
+        cfg.request
+            .request_extra
+            .insert("reasoning_effort".into(), json!("high"));
+        assert_eq!(body(&cfg, &[])["reasoning_effort"], "high");
+    }
+    for effort in ["none", "low", "high"] {
+        for base in ["https://api.deepseek.com/v1", "https://gateway.example/v1"] {
+            let cfg = config(Provider::OpenaiChat, base, model, Some(effort));
+            let request = body(&cfg, &[]);
+            let disabled = effort == "none";
+            assert_eq!(
+                request["thinking"]["type"],
+                if disabled { "disabled" } else { "enabled" }
+            );
+            assert_eq!(
+                request["reasoning_effort"].as_str(),
+                (!disabled).then_some(effort)
+            );
+        }
+        let cfg = config(
+            Provider::OpenaiChat,
+            "https://openrouter.ai/api/v1",
+            model,
+            Some(effort),
+        );
+        let request = body(&cfg, &[]);
+        assert_eq!(request["reasoning"]["effort"], effort);
+        assert!(request.get("thinking").is_none() && request.get("reasoning_effort").is_none());
+    }
+}
+
+#[test]
+fn interleaved_reasoning_survives_through_a_generic_gateway_for_new_model_generations() {
+    let turns =
+        [json!({"role":"assistant","content": "Answer", "reasoning_content": "Prior reasoning"})];
+    for model in [
+        "deepseek-v5-pro",
+        "kimi-k4",
+        "glm-6",
+        "qwen5-max",
+        "minimax-m4",
+    ] {
+        let cfg = config(
+            Provider::OpenaiChat,
+            "https://proxy.example/v1",
+            model,
+            Some("high"),
+        );
+        assert_eq!(
+            body(&cfg, &turns)["messages"][1]["reasoning_content"],
+            "Prior reasoning",
+            "{model}"
+        );
+    }
+    let cfg = config(
+        Provider::OpenaiChat,
+        "https://proxy.example/v1",
+        "ordinary-chat",
+        Some("high"),
+    );
+    assert!(
+        body(&cfg, &turns)["messages"][1]
+            .get("reasoning_content")
+            .is_none()
+    );
+}
+
+#[test]
+fn mistral_uses_matching_tool_ids_and_bridges_tool_to_user_turns() {
+    let long = "call_very_long_responses_id|with|pipes_123456";
+    let turns = [
+        json!({"role":"user","content":"hi"}),
+        json!({"role":"assistant","content":"","tool_calls":[{"id":long,"type":"function",
+            "function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]}),
+        json!({"role":"tool","tool_call_id":long,"content":"ok"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let cfg = config(
+        Provider::OpenaiChat,
+        "https://api.mistral.ai/v1",
+        "mistral-large-4",
+        Some("high"),
+    );
+    let request = body(&cfg, &turns);
+    let messages = request["messages"].as_array().unwrap();
+    let id = messages[2]["tool_calls"][0]["id"].as_str().unwrap();
+    assert_eq!(id.len(), 9);
+    assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert_eq!(messages[3]["tool_call_id"], id);
+    assert_eq!(messages[4], json!({"role":"assistant","content":"Done."}));
+    assert_eq!(messages[5]["role"], "user");
+}

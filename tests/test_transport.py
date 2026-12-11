@@ -1,6 +1,7 @@
 """Streaming, prompt caching, plan-usage errors and credentials, against fake servers."""
 from __future__ import annotations
 
+import json
 import uuid
 from http.server import BaseHTTPRequestHandler
 
@@ -64,6 +65,47 @@ def test_usage_limit_stops_without_retrying(tmp_path):
     assert len(hits) == 1
     m = meta(h)
     assert m["status"] == "stopped_usage_limit" and "chatgpt.com/settings/usage" in m["finish_summary"]
+
+
+@pytest.mark.parametrize("stream_error", [False, True])
+def test_chatgpt_usage_reset_resumes_blocked_request_without_repeating_tools(tmp_path, isolated_home, stream_error):
+    signed_in_store(isolated_home, access="plan-token")
+    requests, waits, events = [], [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(requests) == 1:
+                response = {**finish_response(), "output": [call("bash", 1, command="echo once >> count.txt")]}
+                send_sse(self, stream_events(response))
+            elif len(requests) == 2:
+                if stream_error:
+                    error = {"type": "usage_limit_reached", "resets_in_seconds": 120}
+                    send_sse(self, [{"type": "response.failed", "response": {"error": error}}])
+                else:
+                    error = {"code": "subscription_sharing_usage_limit_exceeded"}
+                    send_json(self, 429, {"error": error}, {"Retry-After": "120"})
+            else:
+                send_sse(self, stream_events(finish_response(1)))
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, auth="chatgpt", stream_max_retries=0)
+        agent = load_runtime(h).Agent(h)
+        agent._sleep = waits.append
+        agent.observer = lambda kind, data: events.append(data) if kind == "retry" else None
+        assert agent.run() == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert waits == [120] and len(requests) == 3
+    assert events[0]["layer"] == "usage_limit" and events[0]["retry_at"] > 0
+    assert requests[1]["input"] == requests[2]["input"]
+    assert (tmp_path / "work" / "count.txt").read_text().splitlines() == ["once"]
+    assert meta(h)["status"] == "done" and meta(h)["tool_calls"] == 1
 
 
 @pytest.mark.parametrize("code, retried", [("subscription_sharing_usage_unavailable", True),

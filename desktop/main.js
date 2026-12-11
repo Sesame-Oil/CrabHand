@@ -19,16 +19,43 @@ const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, re
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
 const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
+const RUST_BIN = process.platform === "win32" ? "crabhand.exe" : "crabhand";
 let win = null;
 let unseenTurns = 0;
-let serviceBin = null, restarting = null, serviceStale = false;
+let serviceBin = null, restarting = null, serviceStale = false, serviceRust = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
+
+function executable(file) {
+  try { fs.accessSync(file, fs.constants.X_OK); return file; } catch { return null; }
+}
+
+function bundledRust() {
+  return executable(path.join(process.resourcesPath || __dirname, "freehand", RUST_BIN));
+}
+
+function rustOnlyBundle() {
+  const dir = path.join(process.resourcesPath || __dirname, "freehand");
+  try {
+    return fs.readFileSync(path.join(dir, "backend"), "utf8").trim() === "rust"
+      ? executable(path.join(dir, RUST_BIN)) : null;
+  } catch { return null; }
+}
 
 // An app started from the Finder or a launcher does not get the shell's PATH, so the usual install locations are
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
   if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  const rustOnly = rustOnlyBundle();
+  if (rustOnly) return rustOnly;
+  const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
+                "/opt/homebrew/bin", "/usr/local/bin"];
+  if ((process.env.FREEHAND_DESKTOP_BACKEND || readState().runtime) === "rust") {
+    const built = path.join(__dirname, "..", "rust", "target", "release", RUST_BIN);
+    const cargoBin = path.join(process.env.CARGO_HOME || path.join(os.homedir(), ".cargo"), "bin");
+    return bundledRust() || (!app.isPackaged && executable(built))
+      || [...dirs, cargoBin].map(dir => executable(path.join(dir, RUST_BIN))).find(Boolean) || null;
+  }
   if (!app.isPackaged) {
     const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
       process.platform === "win32" ? "freehand.exe" : "freehand");
@@ -38,8 +65,6 @@ function findFreehand() {
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
-  const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
-                "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
     const candidate = path.join(dir, "freehand");
     try {
@@ -104,7 +129,7 @@ function startServer(bin) {
         const url = new URL(server.url);
         if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.searchParams.get("token"))
           throw new Error("The CLI returned an invalid local service address.");
-        resolve({ url: url.href, stale: server.stale === true });
+        resolve({ url: url.href, stale: server.stale === true, rust: server.backend === "rust" });
       } catch {
         reject(new Error(err.trim() || `freehand web --background exited with status ${code}`));
       }
@@ -144,6 +169,10 @@ function keepServer(bin) {
 
 function showServiceUpdate() {
   if (!win || !serviceStale) return;
+  if (serviceRust) {
+    win.webContents.executeJavaScript("window.freehandServiceUpdate?.()").catch(() => {});
+    return;
+  }
   win.webContents.executeJavaScript("notice(document.documentElement.lang === 'zh-CN' ? " +
     "'应用已更新，本地服务将在当前任务结束后自动切换到新版。' : " +
     "'The app was updated. The local service will switch to the new version when running tasks finish.');")
@@ -161,11 +190,36 @@ async function pickFolder() {
   return picked.filePaths[0];
 }
 
+async function flushDrafts() {
+  if (!win || win.isDestroyed()) throw new Error("No window to save");
+  const save = serviceRust ? "window.freehandSaveDrafts()"
+    : "keepDraft(); saveDrafts(); window.freehandStorage?.flush()";
+  await win.webContents.executeJavaScript(save);
+}
+
+async function chooseBackend(runtime) {
+  if (runtime === (serviceRust ? "rust" : "python")) return;
+  try {
+    await flushDrafts();
+    remember({ runtime });
+    app.relaunch();
+    app.quit();
+  } catch (failure) {
+    dialog.showErrorBox("Could not switch Freehand backend", failure.message);
+  }
+}
+
 function buildMenu() {
   const mac = process.platform === "darwin";
   const shortcuts = readState().shortcuts || {};
   const accelerator = (name, fallback) => (shortcuts[name] || fallback).replace("Mod", "CmdOrCtrl");
   const settings = { label: "Settings…", accelerator: accelerator("settings", "Mod+,"), click: () => tell("settings") };
+  const runtimes = bundledRust() && !rustOnlyBundle() && !process.env.FREEHAND_BIN && !process.env.FREEHAND_DESKTOP_BACKEND
+    ? [{ label: "Backend", submenu: ["python", "rust"].map((runtime) => ({
+      label: runtime === "rust" ? "Rust" : "Python", type: "radio",
+      checked: (readState().runtime || "python") === runtime, click: () => chooseBackend(runtime),
+    })) }]
+    : [];
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(mac ? [{ role: "appMenu", submenu: [{ role: "about" }, { type: "separator" }, settings,
                                              { type: "separator" }, { role: "hide" }, { role: "hideOthers" },
@@ -173,8 +227,12 @@ function buildMenu() {
     { label: "File", submenu: [
       { label: "New Session", accelerator: accelerator("new", "Mod+N"), click: () => tell("new") },
       { label: "Open Folder…", accelerator: "CmdOrCtrl+O",
-        click: async () => { const folder = await pickFolder(); if (folder) tell("folder", folder); } },
+        click: async () => {
+          const folder = await pickFolder();
+          if (folder) tell("folder", folder);
+        } },
       { label: "Go Anywhere…", accelerator: accelerator("switcher", "Mod+K"), click: () => tell("find") },
+      ...runtimes,
       ...(mac ? [] : [{ type: "separator" }, settings, { type: "separator" }, { role: "quit" }]),
     ] },
     { label: "Edit", submenu: [
@@ -221,7 +279,7 @@ function createWindow(url) {
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
                       sandbox: true },
   });
-  if (!app.isPackaged) {
+  if (!app.isPackaged && !serviceRust) {
     require("./development").install(win.webContents.session,
       path.join(__dirname, "..", "src", "freehand", "web"), () => allowedOrigin);
   }
@@ -247,6 +305,16 @@ function createWindow(url) {
   });
   if (SMOKE) {
     win.webContents.once("did-finish-load", async () => {
+      if (serviceRust) {
+        const report = await win.webContents.executeJavaScript("new Promise(resolve => {const until = Date.now() + 10000; " +
+          "const check = () => document.body.dataset.ready || Date.now() > until ? resolve({ title: document.title, " +
+          "page: Boolean(document.getElementById('app')), ready: document.body.dataset.ready === 'true', " +
+          "bridge: typeof window.freehandDesktop?.pickFolder, signedIn: !location.search.includes('token=') " +
+          "}) : setTimeout(check, 100); check(); })");
+        console.log(JSON.stringify(report));
+        app.exit(report.page && report.ready && report.bridge === "function" ? 0 : 1);
+        return;
+      }
       await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
         "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
         "? resolve() : setTimeout(check, 100); check();})");
@@ -281,7 +349,7 @@ function createWindow(url) {
   win.webContents.on("did-navigate-in-page", (_event, target, isMainFrame) => {
     if (isMainFrame) {
       const url = new URL(target);
-      if (url.origin === allowedOrigin) remember({ session: url.hash });
+      if (url.origin === allowedOrigin) remember(serviceRust ? { rustSession: url.hash } : { session: url.hash });
     }
   });
   win.on("closed", () => { win = null; notices.close(); });
@@ -344,10 +412,11 @@ function trusted(event) {
 function assertTrusted(event) {
   if (!trusted(event)) throw new Error("Untrusted window");
 }
-async function callService(route, body, url = address) {
+async function callService(route, body, url = address, workspace) {
   const base = new URL(url);
   const result = await fetch(base.origin + route, { method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json",
+      ...(workspace ? { "X-Freehand-Workspace": encodeURIComponent(workspace) } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
   const data = await result.json();
   if (!result.ok) throw new Error(data.error || "The local service refused this operation.");
@@ -363,8 +432,16 @@ async function replayRecovery() {
 async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
   restarting = (async () => {
-    const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
-    if (win) await win.webContents.executeJavaScript(
+    const state = readState();
+    const hash = win ? new URL(win.webContents.getURL()).hash : (serviceRust ? state.rustSession : state.session) || "";
+    let rustDraft;
+    if (win && serviceRust) {
+      await flushDrafts().catch(async () => {
+        rustDraft = await win.webContents.executeJavaScript("window.freehandCaptureDraft?.()").catch(() => null);
+      });
+      await win.webContents.executeJavaScript("document.body.inert = true").catch(() => {});
+    }
+    if (win && !serviceRust) await win.webContents.executeJavaScript(
       "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…'); " +
       "window.freehandStorage?.flush()");
     if (stop && address) {
@@ -373,13 +450,15 @@ async function restartService(stop = true, bin = serviceBin) {
     }
     const server = await startServer(bin);
     serviceStale = server.stale;
+    serviceRust = server.rust;
     if (server.stale && server.url === address) {
       showServiceUpdate();
       return;                                         // it became busy again: leave its page and stream in place
     }
     address = server.url;
     allowedOrigin = new URL(address).origin;
-    await replayRecovery();
+    if (!serviceRust) await replayRecovery();
+    if (serviceRust && rustDraft) await callService("/api/draft", rustDraft.draft, address, rustDraft.workspace);
     if (win) await win.loadURL(address + hash);
   })();
   try { await restarting; } finally {
@@ -396,8 +475,10 @@ async function launchWithRecovery() {
         const server = await startServer(serviceBin);
         address = server.url;
         serviceStale = server.stale;
-        await replayRecovery();
-        createWindow(address + (readState().session || ""));
+        serviceRust = server.rust;
+        if (!serviceRust) await replayRecovery();
+        const state = readState();
+        createWindow(address + ((serviceRust ? state.rustSession : state.session) || ""));
         keepServer(serviceBin);
         if (!DEVELOPMENT && !SMOKE) setTimeout(() => checkUpdates(), 15000);
         return;
@@ -451,6 +532,7 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 let installedUpdates = null;
 async function checkUpdates() {
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
+  if (serviceRust && !bundledRust()) return { message: "Rebuild this local Rust package to update it." };
   if (!installedUpdates) {
     const metadata = require("./package.json");
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
@@ -465,10 +547,7 @@ async function checkUpdates() {
       getUpdater: () => require("electron-updater").autoUpdater,
       showDialog: (options) => dialog.showMessageBox(win, options), openExternal: (url) => shell.openExternal(url),
       callService, prepareInstall: () => prepareMacInstall(require("electron").autoUpdater),
-      recoverService: () => restartService(false), saveDrafts: async () => {
-        if (!win || win.isDestroyed()) throw new Error("No window to save");
-        await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.flush()");
-      },
+      recoverService: () => restartService(false), saveDrafts: flushDrafts,
     });
   }
   return installedUpdates();
