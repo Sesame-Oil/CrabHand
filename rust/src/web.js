@@ -511,11 +511,15 @@ async function manage() {
 
 async function rewindPanel() {
   if (!selected || busy) throw Error('Choose an idle session');
-  const [info, catalog] = await Promise.all([sessionAction('snapshots'), projects()]);
-  const session = selected;
+  const session = selected, place = workspace;
+  const current = () => session === selected && place === workspace && !busy;
+  const action = (action, data = {}) => api('/api/sessions', 'POST', { session, action, ...data }, place);
+  const info = await action('snapshots');
+  if (!current()) return;
   const turn = document.createElement('select');
   turn.setAttribute('aria-label', 'Conversation turn');
-  turn.replaceChildren(...info.turns.filter(row => !row.archived).map(row => new Option(row.text || 'Image', row.turn)));
+  turn.replaceChildren(...info.turns.map(row =>
+    new Option((row.archived ? 'Archived · ' : '') + (row.text || 'Image'), row.turn)));
   const snapshot = document.createElement('select');
   snapshot.setAttribute('aria-label', 'File snapshot');
   snapshot.replaceChildren(new Option('Select a file snapshot', ''), ...info.snapshots.map(row =>
@@ -527,8 +531,8 @@ async function rewindPanel() {
     files.replaceChildren();
     const id = snapshot.value;
     if (!id) return;
-    const { paths } = await sessionAction('snapshot-paths', { title: id });
-    if (id !== snapshot.value || session !== selected) return;
+    const { paths } = await action('snapshot-paths', { title: id });
+    if (id !== snapshot.value || !current()) return;
     for (const path of paths) {
       const row = document.createElement('label');
       const check = document.createElement('input');
@@ -547,21 +551,23 @@ async function rewindPanel() {
     snapshot.onchange();
   };
   async function refresh() {
+    if (!current()) return;
     await switchSession(session, false);
     await rewindPanel();
   }
   async function restore(what) {
-    if (session !== selected || busy) return;
+    if (!current()) return;
     if (what !== 'code' && turn.value === '') throw Error('Choose a conversation turn');
     if (what !== 'conversation' && (!snapshot.value || !chosen.size)) throw Error('Choose at least one file');
     if (!window.confirm('Rewind the selected changes?')) return;
     await window.freehandSaveDrafts();
-    await sessionAction('rewind', { what, turn: Number(turn.value), title: snapshot.value || null, paths: [...chosen] });
+    if (!current()) return;
+    await action('rewind', { what, turn: Number(turn.value), title: snapshot.value || null, paths: [...chosen] });
     await refresh();
   }
   panel.replaceChildren(turn, snapshot, files, button('Preview selected snapshot', async () => {
     if (!snapshot.value) throw Error('Choose a file snapshot');
-    const result = await sessionAction('diff', { title: snapshot.value });
+    const result = await action('diff', { title: snapshot.value });
     const detail = document.createElement('div');
     detail.innerHTML = diffHtml(result.patch);
     files.append(detail);
@@ -569,10 +575,12 @@ async function rewindPanel() {
     .map(([label, what]) => button(label, () => restore(what))));
   if (info.recover_conversation) panel.append(button('Put conversation back', async () => {
     await window.freehandSaveDrafts();
-    await sessionAction('put-back', { what: 'conversation' }); await refresh();
+    if (!current()) return;
+    await action('put-back', { what: 'conversation' }); await refresh();
   }));
   if (info.recover_files) panel.append(button('Put files back', async () => {
-    await sessionAction('put-back', { what: 'code' }); await refresh();
+    if (!current()) return;
+    await action('put-back', { what: 'code' }); await refresh();
   }));
   if (turn.options.length) turn.onchange();
 }
@@ -803,18 +811,97 @@ async function toolsPanel() {
       await action('skill-remove', skillName.input.value, { confirm: true }); await toolsPanel();
     }));
 }
+function reviewFeedback(path, source, place) {
+  const action = button('Add feedback to draft', () => {
+    const selection = window.getSelection();
+    const quote = source?.contains(selection?.anchorNode) && source.contains(selection?.focusNode)
+      ? selection.toString().slice(0, 4000) : '';
+    const note = window.prompt('Review feedback (adds to your draft without sending)');
+    if (!note?.trim() || place !== workspace) return;
+    const quoted = quote ? quote.split('\n').map(line => '> ' + line).join('\n') + '\n' : '';
+    const reference = 'Review: ' + path + '\n' + quoted;
+    task.setRangeText((task.value ? '\n\n' : '') + reference + note, task.value.length, task.value.length, 'end');
+    editedDraft();
+    task.focus();
+  });
+  action.onmousedown = event => event.preventDefault();
+  return action;
+}
+
+async function gitReview(view, place) {
+  const call = (action, fields) => api('/api/workbench/git', 'POST', { action, ...fields }, place);
+  const previous = view.firstChild;
+  const { files, truncated } = await call('changes');
+  if (place !== workspace || !view.isConnected || view.firstChild !== previous) return;
+  const list = document.createElement('ul');
+  const detail = document.createElement('section');
+  const actions = document.createElement('div');
+  actions.className = 'buttons';
+  let revision = 0, saving = false;
+  const chosen = new Set();
+  const batch = (label, action) => button(label, async () => {
+    if (saving || place !== workspace || !view.isConnected) return;
+    const paths = [...new Set([...chosen].flatMap(file => action === 'unstage' && file.from && file.index === 'R'
+      ? [file.path, file.from] : [file.path]))];
+    if (!paths.length) throw Error('Choose changed files first');
+    if (action === 'discard' && !window.confirm('Discard unstaged changes?\n\n' + paths.join('\n'))) return;
+    saving = true;
+    try {
+      await call(action, { paths, confirm: action === 'discard' });
+      if (view.isConnected && place === workspace) await gitReview(view, place);
+    } finally { saving = false; }
+  });
+  for (const file of files) {
+    const row = document.createElement('li');
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.setAttribute('aria-label', 'Select ' + file.path);
+    check.onchange = () => { if (check.checked) chosen.add(file); else chosen.delete(file); };
+    const untracked = file.index === '?';
+    const show = async staged => {
+      const current = ++revision;
+      const fields = staged && file.from ? { paths: [file.path, file.from] } : { path: file.path };
+      const result = await call('diff', { ...fields, staged, untracked });
+      if (current !== revision || place !== workspace || !detail.isConnected) return;
+      const patch = document.createElement('div');
+      if (result.status) patch.innerHTML = diffHtml(result.status);
+      else patch.textContent = 'No textual difference.';
+      const title = document.createElement('h3');
+      title.textContent = (staged ? 'Staged · ' : 'Working tree · ') + file.path;
+      detail.replaceChildren(title, button('Preview file', () => workbench('file', file.path)),
+        reviewFeedback(file.path, patch, place), patch);
+      if (result.truncated) detail.append(pre('Diff truncated.'));
+    };
+    const code = (file.index + file.worktree).trim();
+    const name = file.from ? file.from + ' → ' + file.path : file.path;
+    row.append(check, button(code + ' · ' + name, () => show(file.worktree === ' ' && file.index !== ' ')));
+    if (!untracked && file.index !== ' ' && file.worktree !== ' ') row.append(button('Staged diff', () => show(true)));
+    list.append(row);
+  }
+  if (!files.length) list.append(pre('Working tree clean.'));
+  else actions.append(batch('Stage selected', 'stage'), batch('Unstage selected', 'unstage'),
+    batch('Discard unstaged…', 'discard'));
+  view.replaceChildren(list, actions, detail);
+  if (truncated) view.append(pre('Changed file list truncated.'));
+}
+
 async function gitPanel() {
-  const output = pre((await api('/api/workbench/git')).status);
+  const place = workspace;
+  const endpoint = '/api/workbench/git';
+  const output = document.createElement('section');
+  const initial = await api(endpoint, 'GET', undefined, place);
+  if (place !== workspace) return;
+  output.append(pre(initial.status));
   const controls = document.createElement('div');
   controls.className = 'buttons';
   const git = async (action, fields = {}) => {
-    const reply = await api('/api/workbench/git', 'POST', { action, ...fields });
+    const reply = await api(endpoint, 'POST', { action, ...fields }, place);
     if (['diff', 'show'].includes(action)) {
       const diff = document.createElement('div');
       diff.innerHTML = diffHtml(reply.status);
       output.replaceChildren(diff);
     } else {
-      output.textContent = reply.status || (await api('/api/workbench/git')).status;
+      output.replaceChildren(pre(reply.status || (await api(endpoint, 'GET', undefined, place)).status));
     }
   };
   const withValue = (label, action, field, promptText) => button(label, () => {
@@ -826,22 +913,41 @@ async function gitPanel() {
     ['Diff', 'diff'], ['Stashes', 'stash-list'], ['Stash', 'stash'], ['Pop stash', 'stash-pop'],
     ['Fetch', 'fetch'], ['Fast-forward pull', 'pull'],
   ]) controls.append(button(label, () => git(key)));
-  const pullRequest = async action => {
-    const reply = await api('/api/workbench/git', 'POST', { action });
+  const pullRequest = async (action, fields = {}) => {
+    const reply = await api(endpoint, 'POST', { action, ...fields }, place);
     const url = new URL(reply.url);
     if (url.protocol !== 'https:') throw Error('The pull request address is invalid');
     const link = document.createElement('a');
     link.href = url.href;
     link.target = '_blank';
     link.rel = 'noreferrer';
-    link.textContent = action === 'pr' ? 'Open GitHub compare page' : 'Open pull request';
+    link.textContent = reply.created === true ? 'Open created pull request' : reply.created === false
+      ? 'Open GitHub compare page' : 'Open pull request';
     output.replaceChildren(link);
+  };
+  const prForm = () => {
+    const title = field('Title (blank to use commit details)');
+    title.input.maxLength = 300;
+    const description = document.createElement('textarea');
+    description.setAttribute('aria-label', 'Pull request description');
+    description.placeholder = 'Pull request description';
+    description.maxLength = 20000;
+    const create = button('Create on GitHub', async () => {
+      if (place !== workspace || !window.confirm('Create a pull request and push this branch if needed?')) return;
+      create.disabled = true;
+      try {
+        await pullRequest('create-pr', { title: title.input.value, body: description.value, confirm: true });
+      } finally { create.disabled = false; }
+    });
+    output.replaceChildren(title.wrap, description, create);
+    title.input.focus();
   };
   const setRemote = async action => {
     const name = window.prompt('Git remote name');
     const url = name && window.prompt('Git remote URL');
     if (url) await git(action, { name, url });
   };
+  controls.prepend(button('Review changes', () => gitReview(output, place)));
   controls.append(button('Staged diff', () => git('diff', { staged: true })),
     withValue('Stage file', 'stage', 'path', 'File relative to this folder'),
     withValue('Unstage file', 'unstage', 'path', 'File relative to this folder'),
@@ -852,6 +958,7 @@ async function gitPanel() {
     withValue('Merge branch', 'merge', 'name', 'Branch to merge'),
     withValue('Delete merged branch', 'delete-branch', 'name', 'Merged branch to delete'),
     button('Push', () => { if (window.confirm('Push the current branch?')) return git('push', { confirm: true }); }),
+    button('Create pull request…', prForm),
     button('Prepare pull request', () => pullRequest('pr')),
     button('View pull request', () => pullRequest('view-pr')),
     button('Add remote', () => setRemote('remote-add')),
@@ -874,6 +981,7 @@ async function gitPanel() {
       await git('worktrees');
     }));
   panel.replaceChildren(controls, output);
+  await gitReview(output, place);
 }
 function previewFile(result, path) {
   if (result.kind === 'image') {

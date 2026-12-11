@@ -51,8 +51,9 @@ freehand-rs worktree new feature/example --base main
 ```
 
 The browser URL grants access to the agent. An interactive terminal opens an editable full-screen composer with
-scrollback, command history, Tab completion and Ctrl+C cancellation. Use `--line` for the line prompt and `/help`
-to list commands.
+scrollback, command history, Tab completion and Ctrl+C cancellation. Press Ctrl+G to edit your draft in `$VISUAL`
+(or `$EDITOR`) without sending it. Up and Down browse history and return to your unsent draft. Use `--line` for
+the line prompt and `/help` to list commands.
 
 ## What is implemented
 
@@ -93,14 +94,21 @@ to list commands.
 - Git worktrees: `worktree new BRANCH [--base REF]` prints the created path; run `worktree merge-back` from a linked
   worktree to merge its branch into the branch checked out in the main worktree. It refuses dirty tracked files
   or an ongoing Git operation. `worktree remove PATH --yes` removes a clean linked worktree with no saved sessions.
-  The web Git panel can also prepare a GitHub compare link for the current branch.
+  In the web Git panel, review staged, unstaged or untracked files individually, stage or unstage selections and
+  discard tracked working-tree changes without changing the index. Review feedback goes into the unsent draft.
+  **Create pull request** uses the current GitHub branch and a signed-in GitHub CLI (`gh`). After confirmation it
+  pushes the branch if needed, without force, and opens a new PR using your title and body (or commit details).
+  Without `gh` it returns a compare link instead. **Prepare pull request** only builds a compare link for an
+  already pushed branch.
 - Opt-in file snapshots: `--snapshots` or `"snapshots": true` in config records changes around turns that run Bash.
   Preview or undo the last recorded files with `/diff` and `/undo`, `snapshots diff` and `snapshots undo`, or the
   local web UI. Undo does not rewind the conversation or change the project's Git index. It refuses to apply if
   the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
   to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude
   ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
-  The web rewind panel can take back selected files and conversation turns still in context, then put them back.
+  The web rewind panel can take back selected files or conversation turns, including archived turns. Rewinding
+  into an archive removes later turns and their summaries from the model context. **Put conversation back**
+  restores the original conversation and archive chain if the conversation has not changed since the rewind.
 - Manual context management: `context info` estimates the input size, `context trim --keep-turns N` archives older
   messages at safe turn boundaries, and `context restore ARCHIVE` restores that archive if no new messages were added.
   Set `"compaction": {"enabled": true, "threshold_tokens": N}` to request summaries at a fixed threshold. The runtime
@@ -116,7 +124,6 @@ to list commands.
 | Area | Remaining differences |
 | --- | --- |
 | Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
-| GitHub | The web workbench opens the compare page to prepare pull requests |
 | Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
 | Vertex AI | Federated credential files use `gcloud` |
 

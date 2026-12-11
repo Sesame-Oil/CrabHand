@@ -165,11 +165,11 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 ["conversation", "code", "both"].contains(&what),
                 "choose what to rewind"
             );
-            let cut = if what != "code" {
+            let conversation = if what != "code" {
                 let turn = action
                     .turn
                     .ok_or_else(|| anyhow::anyhow!("choose a message"))?;
-                Some(target.rewind_cut(turn)?)
+                Some(target.plan_rewind(turn)?)
             } else {
                 None
             };
@@ -182,8 +182,8 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 )
                 .await?;
             }
-            if let Some(cut) = cut {
-                target.rewind_conversation(cut)?;
+            if let Some(plan) = conversation {
+                target.rewind_conversation(plan)?;
             }
             return Ok(json!({"id":target.info.id}));
         }

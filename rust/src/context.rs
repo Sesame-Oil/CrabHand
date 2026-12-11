@@ -306,6 +306,47 @@ pub fn history(dir: &Path, info: &session::Info, current: Vec<Value>) -> Result<
     Ok(items)
 }
 
+/// Find the original context at a turn before a later trim or summary could incorporate that turn.
+pub(crate) fn rewind_prefix(
+    session: &Session,
+    mut turn: usize,
+) -> Result<(Vec<Value>, Vec<String>)> {
+    let mut previous = Vec::new();
+    let mut boundary = |items: &[Value], provider: Provider| -> Result<Option<usize>> {
+        let mut pending = HashSet::new();
+        for (index, item) in items.iter().enumerate() {
+            if user_start(item) {
+                if turn == 0 {
+                    ensure!(
+                        pending.is_empty(),
+                        "cannot rewind in the middle of a tool round trip"
+                    );
+                    return Ok(Some(index));
+                }
+                turn -= 1;
+            }
+            update(provider, item, &mut pending);
+        }
+        Ok(None)
+    };
+    let target = session.config.provider;
+    for id in &session.info.context_archives {
+        let archive = read_archive(&session.dir, id)?;
+        let source = archive.provider.unwrap_or(target);
+        let removed = archive
+            .items
+            .get(..archive.cut.unwrap_or_default())
+            .context("invalid context archive boundary")?;
+        if let Some(cut) = boundary(removed, source)? {
+            let items = crate::provider::convert(&removed[..cut], source, target)?;
+            return Ok((items, previous));
+        }
+        previous.push(id.clone());
+    }
+    let cut = boundary(&session.items, target)?.context("choose a conversation turn")?;
+    Ok((session.items[..cut].to_vec(), previous))
+}
+
 fn fingerprint(items: &[Value]) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(items)?)))
 }

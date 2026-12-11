@@ -448,6 +448,20 @@ fn optional_compaction_archives_old_context_without_adding_tools_to_summary() {
         items.last().unwrap()["content"][0]["text"],
         "keep this request"
     );
+    let info =
+        freehand_rs::session::find(&home, &temp.path().canonicalize().unwrap(), None).unwrap();
+    let mut saved = freehand_rs::session::Session::open(&home, info).unwrap();
+    let compacted = saved.items.clone();
+    let history = saved.history_items().unwrap();
+    assert_eq!(saved.rewind_points().unwrap()[0]["archived"], true);
+    saved
+        .rewind_conversation(saved.plan_rewind(0).unwrap())
+        .unwrap();
+    assert!(saved.items.is_empty());
+    assert!(saved.history_items().unwrap().is_empty());
+    saved.put_conversation_back().unwrap();
+    assert_eq!(saved.items, compacted);
+    assert_eq!(saved.history_items().unwrap(), history);
 }
 
 #[test]
@@ -1180,6 +1194,190 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
 
 #[tokio::test]
 #[cfg(unix)]
+async fn browser_creates_github_pr_via_cli_and_falls_back_when_unavailable() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let bare = root.join("remote.git");
+    let bin = root.join("bin");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&bin).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-b", "trunk"]);
+    git(&["init", "--bare", bare.to_str().unwrap()]);
+    git(&["config", "user.email", "test@example.test"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["commit", "--allow-empty", "-m", "Base"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/project.git",
+    ]);
+    git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        bare.to_str().unwrap(),
+    ]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk",
+    ]);
+    let git_path = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(git_path.status.success());
+    symlink(
+        String::from_utf8(git_path.stdout).unwrap().trim(),
+        bin.join("git"),
+    )
+    .unwrap();
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+[ "$GH_PROMPT_DISABLED" = 1 ] || exit 20
+printf '%s\n' "$@" > "$GH_TEST_ARGS"
+printf '%s\n' 'https://github.com/owner/project/pull/42'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let arguments = root.join("arguments");
+    let mut child = cmd(&project)
+        .env("PATH", &bin)
+        .env("GH_TEST_ARGS", &arguments)
+        .args(["--auth", "none", "web", "--no-open"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let stderr = child.stderr.take().unwrap();
+    let _child = Kill(child);
+    let line = BufReader::new(stderr).lines().next().unwrap().unwrap();
+    let (url, token) = line
+        .strip_prefix("Freehand Rust browser UI: ")
+        .unwrap()
+        .split_once('#')
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let create = |fields: Value| {
+        client
+            .post(format!("{url}api/workbench/git"))
+            .header("x-freehand-token", token)
+            .json(&fields)
+            .send()
+    };
+    assert_eq!(
+        create(json!({"action":"create-pr","confirm":true}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    git(&["switch", "-c", "feature/part"]);
+    git(&["commit", "--allow-empty", "-m", "Feature"]);
+    assert_eq!(
+        create(json!({"action":"create-pr"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(!arguments.exists());
+    assert!(git(&["ls-remote", bare.to_str().unwrap()]).is_empty());
+    let reply: Value = create(
+        json!({"action":"create-pr","confirm":true,"title":"My title","body":"Line one\nLine two"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        reply,
+        json!({"url":"https://github.com/owner/project/pull/42","created":true})
+    );
+    assert_eq!(
+        fs::read_to_string(&arguments).unwrap(),
+        concat!(
+            "pr\ncreate\n--repo\ngithub.com/owner/project\n",
+            "--head\nfeature/part\n--base\ntrunk\n--title\nMy title\n--body\nLine one\nLine two\n"
+        )
+    );
+    let remote_ref = || {
+        git(&[
+            "ls-remote",
+            bare.to_str().unwrap(),
+            "refs/heads/feature/part",
+        ])
+    };
+    assert!(remote_ref().starts_with(git(&["rev-parse", "HEAD"]).trim()));
+    git(&["commit", "--allow-empty", "-m", "More"]);
+    create(json!({"action":"create-pr","confirm":true}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(remote_ref().starts_with(git(&["rev-parse", "HEAD"]).trim()));
+    assert!(
+        fs::read_to_string(&arguments)
+            .unwrap()
+            .ends_with("--fill\n")
+    );
+    fs::remove_file(gh).unwrap();
+    let fallback: Value = create(json!({"action":"create-pr","confirm":true}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback,
+        json!({"url":"https://github.com/owner/project/compare/trunk...feature%2Fpart?expand=1",
+        "created":false})
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -1569,6 +1767,7 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
         -1
     );
     let mut child = cmd(root.path())
+        .env("VISUAL", r#"sh -c 'printf "from editor\n" >> "$1"' --"#)
         .env("TERM", "xterm")
         .args(["--api-base", &mock.url, "--auth", "none"])
         .stdin(slave.try_clone().unwrap())
@@ -1597,6 +1796,12 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     let mut rendered = Vec::new();
     let started = screen(&mut master, &mut rendered, b"Freehand Rust");
     let answered = started
+        && master.write_all(b"/help\r").is_ok()
+        && screen(&mut master, &mut rendered, b"Ctrl+G edits draft")
+        && master
+            .write_all(b"\x1b[200~from draft\n\x1b[201~\x1b[A\x1b[B\x07")
+            .is_ok()
+        && screen(&mut master, &mut rendered, b"Draft updated")
         && master
             .write_all(b"\x1b[200~from terminal\nwith image \x1b[201~@sam\t\r")
             .is_ok()
@@ -1617,7 +1822,7 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     let text = calls[0]["input"][0]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         freehand_rs::instructions::user_text(text),
-        "from terminal\nwith image @'sample image.png'"
+        "from draft\nfrom editor\nfrom terminal\nwith image @'sample image.png'"
     );
     assert_eq!(calls[0]["input"][0]["content"][1]["type"], "input_image");
     assert!(

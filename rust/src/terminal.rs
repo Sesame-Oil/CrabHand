@@ -16,7 +16,7 @@ use freehand_rs::{
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -40,6 +40,15 @@ impl Screen {
         let mut screen = Self(io::stdout());
         execute!(screen.0, EnterAlternateScreen, EnableBracketedPaste, Show)?;
         Ok(screen)
+    }
+
+    fn with_terminal<T>(&mut self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        execute!(self.0, DisableBracketedPaste, Show, LeaveAlternateScreen)?;
+        terminal::disable_raw_mode()?;
+        let result = action();
+        terminal::enable_raw_mode()?;
+        execute!(self.0, EnterAlternateScreen, EnableBracketedPaste, Show)?;
+        result
     }
 }
 impl Drop for Screen {
@@ -183,6 +192,37 @@ impl Composer {
         self.chars.drain(start..end);
         self.cursor = start;
     }
+}
+
+fn edit_draft(draft: &str, cwd: &Path) -> Result<String> {
+    let spec = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let parts = shlex::split(&spec).context("invalid VISUAL or EDITOR command")?;
+    let (editor, args) = parts.split_first().context("configure VISUAL or EDITOR")?;
+    let mut file = tempfile::Builder::new().suffix(".txt").tempfile()?;
+    file.write_all(draft.as_bytes())?;
+    file.flush()?;
+    let status = std::process::Command::new(editor)
+        .current_dir(cwd)
+        .args(args)
+        .arg(file.path())
+        .status()?;
+    ensure!(status.success(), "editor exited with {status}; draft kept");
+    let mut text = String::new();
+    std::fs::File::open(file.path())?
+        .take((4 * INPUT_LIMIT + 1) as u64)
+        .read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= 4 * INPUT_LIMIT,
+        "edited draft is too long; draft kept"
+    );
+    let text = clean(&text.replace("\r\n", "\n"));
+    ensure!(
+        text.chars().count() <= INPUT_LIMIT,
+        "edited draft is too long; draft kept"
+    );
+    Ok(text)
 }
 
 struct Completion {
@@ -547,6 +587,7 @@ pub async fn run(
         }
     }
     let mut history_at = 0;
+    let mut history_draft = String::new();
     let mut vim = settings(&home)["editor_mode"] == "vim";
     let mut insert = !vim;
     let mut queued = VecDeque::<String>::new();
@@ -617,6 +658,16 @@ pub async fn run(
                     KeyCode::Char('f') if alt => { view.input.cursor = view.input.next_word(); view.dirty = true; }
                     KeyCode::Char('a') if ctrl => { view.dirty |= view.input.edit(KeyCode::Home); }
                     KeyCode::Char('e') if ctrl => { view.dirty |= view.input.edit(KeyCode::End); }
+                    KeyCode::Char('g') if ctrl && active.is_none() => {
+                        if let Some(current) = agent.as_ref() {
+                            let text: String = view.input.chars.iter().collect();
+                            let cwd = &current.session.info.cwd;
+                            match screen.with_terminal(|| edit_draft(&text, cwd)) {
+                                Ok(edited) => { view.input.set(&edited); view.status("Draft updated"); }
+                                Err(error) => view.status(&error.to_string()),
+                            }
+                        }
+                    }
                     KeyCode::Char('w') if ctrl => {
                         view.input.remove(view.input.previous_word(), view.input.cursor); view.dirty = true;
                     }
@@ -642,10 +693,14 @@ pub async fn run(
                     KeyCode::Up | KeyCode::Down if active.is_none() => {
                         if let Some(current) = agent.as_ref() {
                             let history = history_read(&command_history(&home, &current.session.info.cwd));
-                            if code == KeyCode::Up { history_at = (history_at + 1).min(history.len()); }
-                            else { history_at = history_at.saturating_sub(1); }
+                            if code == KeyCode::Up && !history.is_empty() {
+                                if history_at == 0 { history_draft = view.input.chars.iter().collect(); }
+                                history_at = (history_at + 1).min(history.len());
+                            } else if code == KeyCode::Down && history_at > 0 {
+                                history_at -= 1;
+                            } else { continue; }
                             let text = history.iter().rev().nth(history_at.saturating_sub(1))
-                                .filter(|_| history_at > 0).map(String::as_str).unwrap_or_default();
+                                .filter(|_| history_at > 0).map(String::as_str).unwrap_or(&history_draft);
                             view.input.set(text);
                             view.dirty = true;
                         }
@@ -695,7 +750,8 @@ pub async fn run(
                             "/help" => {
                                 view.add("/model · /effort · /resume · /rename · /fork · /new · /context · /usage\n\
                                     /mcp · /thinking · /theme · /copy · /export · /vim · /diff · /undo · /skills\n\
-                                    /retry · /quit · Ctrl+Enter queues · Ctrl+U withdraws · Ctrl+C cancels");
+                                    /retry · /quit · Ctrl+G edits draft · Ctrl+Enter queues · Ctrl+U withdraws · \
+                                    Ctrl+C cancels");
                             }
                             "/vim" => {
                                 vim = !vim; insert = !vim;

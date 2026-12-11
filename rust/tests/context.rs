@@ -65,6 +65,92 @@ fn trim_can_be_restored_after_switching_a_native_session_provider() {
 }
 
 #[test]
+fn rewind_into_an_archive_keeps_only_earlier_history_and_puts_the_archive_chain_back() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = Config::new(Settings::default(), Settings::default(), false).unwrap();
+    let mut session = Session::create(root.path(), root.path().to_owned(), cfg).unwrap();
+    let source = session.config.provider;
+    let user = |text| freehand_rs::provider::user_body(source, text, &[]);
+    let first = vec![
+        user("same question"),
+        json!({"type":"function_call","call_id":"call","name":"bash","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"call","output":"finished"}),
+    ];
+    let mut history = first.clone();
+    history.extend([
+        user("second"),
+        user("same question"),
+        user("fourth"),
+        user("fifth"),
+    ]);
+    session.items = history[..5].to_vec();
+    session.save().unwrap();
+    context::trim(&mut session, 1).unwrap();
+    session.items.extend(history[5..].iter().cloned());
+    session.save().unwrap();
+    context::trim(&mut session, 1).unwrap();
+    let changed = session
+        .config
+        .with_overrides(Settings {
+            provider: Some(Provider::Anthropic),
+            ..Settings::default()
+        })
+        .unwrap();
+    session.switch_config(changed).unwrap();
+    let current = session.items.clone();
+    let display = session.history_items().unwrap();
+    assert_eq!(
+        session
+            .rewind_points()
+            .unwrap()
+            .iter()
+            .map(|row| row["archived"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!(true),
+            json!(true),
+            json!(true),
+            json!(true),
+            json!(false)
+        ]
+    );
+
+    assert!(session.plan_rewind(5).is_err());
+    session
+        .rewind_conversation(session.plan_rewind(3).unwrap())
+        .unwrap();
+    let rewound = session.history_items().unwrap();
+    assert_eq!(&rewound[..4], &display[..4]);
+    assert_eq!(&rewound[4..], session.items);
+    assert_eq!(
+        session.items,
+        freehand_rs::provider::convert(&[user("same question")], source, Provider::Anthropic)
+            .unwrap()
+    );
+    let selected = session.info.clone();
+    drop(session);
+    let mut session = Session::open(root.path(), selected).unwrap();
+    session.put_conversation_back().unwrap();
+    assert_eq!(session.items, current);
+    assert_eq!(session.history_items().unwrap(), display);
+
+    session
+        .rewind_conversation(session.plan_rewind(1).unwrap())
+        .unwrap();
+    assert_eq!(
+        session.items,
+        freehand_rs::provider::convert(&first, source, Provider::Anthropic).unwrap()
+    );
+    session.items.push(freehand_rs::provider::user_body(
+        Provider::Anthropic,
+        "new branch",
+        &[],
+    ));
+    session.save().unwrap();
+    assert!(session.put_conversation_back().is_err());
+}
+
+#[test]
 fn context_errors_are_distinguished_from_rate_limits() {
     let body = json!({"error":{"code":"context_length_exceeded"}});
     let err = |status: u16, body: Value| ApiError {

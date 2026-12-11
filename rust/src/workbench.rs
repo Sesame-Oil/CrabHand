@@ -437,28 +437,85 @@ pub async fn git(cwd: &Path) -> Result<Value> {
 pub struct GitInput {
     pub action: String,
     path: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
     name: Option<String>,
     message: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
     staged: Option<bool>,
+    #[serde(default)]
+    untracked: bool,
     url: Option<String>,
     #[serde(default)]
     confirm: bool,
 }
 
+fn git_path(name: &str) -> Result<&str> {
+    ensure!(!name.is_empty() && !name.contains('\0'), "choose a file");
+    ensure!(
+        Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "invalid relative Git path"
+    );
+    Ok(name)
+}
+
+async fn git_changes(cwd: &Path) -> Result<Value> {
+    let prefix = git_command(cwd, "git", &["rev-parse", "--show-prefix"]).await?;
+    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
+    let status = git_output(
+        cwd,
+        "git",
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=all",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
+        false,
+    )
+    .await?;
+    let mut fields = status.split(|byte| *byte == 0);
+    let mut files = Vec::new();
+    for _ in 0..600 {
+        let Some(row) = fields.next().filter(|row| row.len() >= 4) else {
+            break;
+        };
+        let (index, worktree) = (row[0] as char, row[1] as char);
+        let from = if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
+            fields
+                .next()
+                .and_then(|path| std::str::from_utf8(path).ok())
+                .and_then(|path| path.strip_prefix(prefix))
+        } else {
+            None
+        };
+        if let Some(path) = std::str::from_utf8(&row[3..])
+            .ok()
+            .and_then(|path| path.strip_prefix(prefix))
+        {
+            files.push(json!({"index":index,"worktree":worktree,"path":path,"from":from}));
+        }
+    }
+    Ok(json!({"files":files,"truncated":fields.next().is_some_and(|row| !row.is_empty())}))
+}
+
 pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
-    let path = || -> Result<&str> {
-        let name = input
-            .path
-            .as_deref()
-            .filter(|path| !path.is_empty())
-            .context("choose a file")?;
+    let path = || git_path(input.path.as_deref().unwrap_or_default());
+    let paths = || -> Result<Vec<&str>> {
+        if input.paths.is_empty() {
+            return Ok(vec![path()?]);
+        }
         ensure!(
-            Path::new(name)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-            "invalid relative Git path"
+            input.paths.len() <= 600 && input.path.is_none(),
+            "choose up to 600 files"
         );
-        Ok(name)
+        input.paths.iter().map(|name| git_path(name)).collect()
     };
     let name = || -> Result<&str> {
         let value = input
@@ -480,9 +537,16 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
             .filter(|message| !message.trim().is_empty() && message.len() <= 10_000)
             .context("enter a Git message")
     };
-    if matches!(input.action.as_str(), "pr" | "view-pr" | "push") {
+    if matches!(
+        input.action.as_str(),
+        "pr" | "create-pr" | "view-pr" | "push"
+    ) {
         return branch_action(cwd, &input).await;
     }
+    if input.action == "changes" {
+        return git_changes(cwd).await;
+    }
+    let mut differences_only = false;
     let args = match input.action.as_str() {
         "status" => vec![
             "status",
@@ -526,12 +590,33 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
         "worktrees" => vec!["worktree", "list", "--porcelain"],
         "diff" => {
             let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-            if input.staged.unwrap_or(false) {
-                args.push("--cached");
-            }
-            args.push("--");
-            if input.path.is_some() {
-                args.push(path()?);
+            if input.untracked {
+                let path = path()?;
+                let file = cwd.join(path);
+                ensure!(
+                    file.symlink_metadata()?.is_file() && file.canonicalize()?.starts_with(cwd),
+                    "choose a regular workspace file"
+                );
+                ensure!(
+                    file.metadata()?.len() <= 1_000_000,
+                    "the untracked file is too large to diff"
+                );
+                ensure!(
+                    git_command(cwd, "git", &["ls-files", "--", path])
+                        .await?
+                        .is_empty(),
+                    "choose an untracked file"
+                );
+                differences_only = true;
+                args.extend(["--no-index", "--", "/dev/null", path]);
+            } else {
+                if input.staged.unwrap_or(false) {
+                    args.push("--cached");
+                }
+                args.push("--");
+                if input.path.is_some() || !input.paths.is_empty() {
+                    args.extend(paths()?);
+                }
             }
             args
         }
@@ -543,8 +628,35 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
             name()?,
             "--",
         ],
-        "stage" => vec!["add", "--", path()?],
-        "unstage" => vec!["restore", "--staged", "--", path()?],
+        "stage" => [vec!["add", "--"], paths()?].concat(),
+        "unstage" => {
+            let paths = paths()?;
+            let unborn = git_command(cwd, "git", &["rev-parse", "--verify", "HEAD"])
+                .await
+                .is_err();
+            let args = if unborn {
+                vec!["rm", "--cached", "--"]
+            } else {
+                vec!["restore", "--staged", "--"]
+            };
+            [args, paths].concat()
+        }
+        "discard" => {
+            ensure!(input.confirm, "confirm discarding unstaged changes");
+            let paths = paths()?;
+            let tracked = git_command(
+                cwd,
+                "git",
+                &[vec!["ls-files", "-z", "--"], paths.clone()].concat(),
+            )
+            .await?;
+            let tracked: std::collections::HashSet<_> = tracked.split('\0').collect();
+            ensure!(
+                paths.iter().all(|path| tracked.contains(path)),
+                "only tracked files can be discarded"
+            );
+            [vec!["restore", "--worktree", "--"], paths].concat()
+        }
         "commit" => vec!["commit", "-m", message()?],
         "switch" => vec!["switch", "--no-guess", "--", name()?],
         "branch" => vec!["switch", "-c", name()?],
@@ -557,8 +669,10 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
         "stash-pop" => vec!["stash", "pop"],
         _ => anyhow::bail!("unknown Git action"),
     };
-    let output = git_command(cwd, "git", &args).await?;
-    Ok(json!({"status":output.chars().take(PREVIEW_LIMIT).collect::<String>()}))
+    let output = git_output(cwd, "git", &args, differences_only).await?;
+    let truncated = output.len() > PREVIEW_LIMIT;
+    let text = String::from_utf8_lossy(&output[..output.len().min(PREVIEW_LIMIT)]);
+    Ok(json!({"status":text,"truncated":truncated}))
 }
 
 fn remote_url_allowed(url: &str) -> bool {
@@ -608,6 +722,12 @@ fn repository_url(raw: &str) -> Option<String> {
 }
 
 async fn branch_action(cwd: &Path, input: &GitInput) -> Result<Value> {
+    if input.action == "create-pr" {
+        ensure!(
+            input.confirm,
+            "confirm creating a pull request and pushing if needed"
+        );
+    }
     let branch = git_command(cwd, "git", &["branch", "--show-current"]).await?;
     let branch = branch.trim();
     ensure!(!branch.is_empty(), "switch to a branch first");
@@ -629,6 +749,9 @@ async fn branch_action(cwd: &Path, input: &GitInput) -> Result<Value> {
             "invalid pull request URL"
         );
         return Ok(json!({"url":url}));
+    }
+    if input.action == "create-pr" {
+        return create_pr(cwd, input, branch, remote).await;
     }
     let upstream = git_command(cwd, "git", &["rev-parse", "--abbrev-ref", "@{upstream}"])
         .await
@@ -656,13 +779,160 @@ async fn branch_action(cwd: &Path, input: &GitInput) -> Result<Value> {
     let remote_url = git_command(cwd, "git", &["remote", "get-url", remote]).await?;
     let repo = repository_url(remote_url.trim())
         .context("a GitHub remote is required to open the compare page")?;
+    Ok(compare_page(&repo, base, branch))
+}
+
+fn compare_page(repo: &str, base: &str, branch: &str) -> Value {
     let encode = |part: &str| {
         percent_encoding::utf8_percent_encode(part, percent_encoding::NON_ALPHANUMERIC).to_string()
     };
-    Ok(json!({"url":format!("{repo}/compare/{}...{}?expand=1", encode(base), encode(branch))}))
+    json!({"url":format!("{repo}/compare/{}...{}?expand=1", encode(base), encode(branch)),"created":false})
+}
+
+async fn create_pr(
+    cwd: &Path,
+    input: &GitInput,
+    branch: &str,
+    default_remote: &str,
+) -> Result<Value> {
+    let title = input.title.as_deref().unwrap_or_default().trim();
+    let body = input.body.as_deref().unwrap_or_default();
+    ensure!(
+        title.chars().count() <= 300 && body.chars().count() <= 20_000,
+        "PR title or body is too long"
+    );
+    ensure!(
+        body.trim().is_empty() || !title.is_empty(),
+        "enter a title to use a custom PR body"
+    );
+    let head = format!("refs/heads/{branch}");
+    let upstream = git_command(
+        cwd,
+        "git",
+        &[
+            "for-each-ref",
+            "--format=%(upstream:remotename) %(upstream:remoteref)",
+            &head,
+        ],
+    )
+    .await?;
+    let tracking = upstream.trim().split_once(' ');
+    let remote = tracking.map_or(default_remote, |(remote, _)| remote);
+    ensure!(!remote.starts_with('-'), "invalid remote name");
+    let remote_url = git_command(cwd, "git", &["remote", "get-url", remote]).await?;
+    let repo = repository_url(remote_url.trim())
+        .context("configure a GitHub remote for this branch first")?;
+    let gh_repo = repo.trim_start_matches("https://");
+    let gh = match git_command(cwd, "gh", &["--version"]).await {
+        Ok(_) => true,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            false
+        }
+        Err(error) => return Err(error),
+    };
+    let remote_prefix = format!("refs/remotes/{remote}/");
+    let remote_head = format!("{remote_prefix}HEAD");
+    let local_default = git_command(cwd, "git", &["symbolic-ref", "--quiet", &remote_head])
+        .await
+        .unwrap_or_default();
+    let base = if let Some(base) = local_default.trim().strip_prefix(&remote_prefix) {
+        base.to_owned()
+    } else if gh {
+        git_command(
+            cwd,
+            "gh",
+            &[
+                "repo",
+                "view",
+                gh_repo,
+                "--json",
+                "defaultBranchRef",
+                "--jq",
+                ".defaultBranchRef.name",
+            ],
+        )
+        .await?
+        .trim()
+        .to_owned()
+    } else {
+        let branches = git_command(
+            cwd,
+            "git",
+            &["branch", "--list", "--format=%(refname:short)"],
+        )
+        .await?;
+        ["main", "master", "trunk"]
+            .into_iter()
+            .find(|name| branches.lines().any(|branch| branch == *name))
+            .context("set the default remote branch or install the GitHub CLI")?
+            .to_owned()
+    };
+    ensure!(
+        !base.is_empty() && branch != base,
+        "switch to a feature branch to create a pull request"
+    );
+    ensure!(
+        tracking.is_none_or(|(_, reference)| reference == head),
+        "the upstream branch must have the same name"
+    );
+    let ahead = if tracking.is_some() {
+        git_command(cwd, "git", &["rev-list", "--count", "@{upstream}..HEAD"])
+            .await?
+            .trim()
+            .parse::<u64>()?
+            > 0
+    } else {
+        true
+    };
+    if ahead {
+        let refspec = format!("{head}:{head}");
+        git_command(
+            cwd,
+            "git",
+            &["push", "--set-upstream", "--", remote, &refspec],
+        )
+        .await?;
+    }
+    if !gh {
+        return Ok(compare_page(&repo, &base, branch));
+    }
+    let mut args = vec![
+        "pr", "create", "--repo", gh_repo, "--head", branch, "--base", &base,
+    ];
+    if title.is_empty() {
+        args.push("--fill");
+    } else {
+        args.extend(["--title", title, "--body", body]);
+    }
+    let output = git_command(cwd, "gh", &args).await?;
+    let prefix = format!("{repo}/pull/");
+    let url = output
+        .split_whitespace()
+        .rev()
+        .find(|url| {
+            url.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
+                && !url[prefix.len()..].is_empty()
+                && url[prefix.len()..].bytes().all(|c| c.is_ascii_digit())
+        })
+        .context("GitHub CLI did not return a pull request URL")?;
+    Ok(json!({"url":url,"created":true}))
 }
 
 async fn git_command(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_output(cwd, program, args, false).await?).into_owned())
+}
+
+async fn git_output(
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    differences_only: bool,
+) -> Result<Vec<u8>> {
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
         .args(if program == "git" {
@@ -684,11 +954,12 @@ async fn git_command(cwd: &Path, program: &str, args: &[&str]) -> Result<String>
     {
         cmd.env_remove(name);
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1");
     let out = timeout(Duration::from_secs(60), cmd.output())
         .await
         .context("Git command timed out")??;
-    if !out.status.success() {
+    if !(out.status.success() || differences_only && out.status.code() == Some(1)) {
         let text: String = String::from_utf8_lossy(&out.stderr)
             .trim()
             .chars()
@@ -696,7 +967,7 @@ async fn git_command(cwd: &Path, program: &str, args: &[&str]) -> Result<String>
             .collect();
         anyhow::bail!("Git command failed: {text}");
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
@@ -813,6 +1084,92 @@ mod tests {
         assert!(!remote_url_allowed("ext::any-transport"));
         assert!(!remote_url_allowed("https://user:secret@example.test/repo"));
         assert!(remote_url_allowed("git@github.com:owner/repository.git"));
+    }
+
+    #[tokio::test]
+    async fn review_lists_workspace_changes_and_discards_only_unstaged_tracked_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("sub");
+        fs::create_dir(&cwd).unwrap();
+        let git = async |args: &[&str]| git_command(&root, "git", args).await.unwrap();
+        git(&["init", "-b", "main"]).await;
+        git(&["config", "user.email", "test@example.test"]).await;
+        git(&["config", "user.name", "Test"]).await;
+        git(&["config", "commit.gpgsign", "false"]).await;
+        fs::write(root.join("outside.txt"), "base\n").unwrap();
+        fs::write(cwd.join("one file.txt"), "base\n").unwrap();
+        fs::write(cwd.join("two.txt"), "base\n").unwrap();
+        git(&["add", "."]).await;
+        git(&["commit", "-m", "base"]).await;
+        fs::write(root.join("outside.txt"), "outside change\n").unwrap();
+        fs::write(cwd.join("one file.txt"), "staged\n").unwrap();
+        fs::write(cwd.join("two.txt"), "also staged\n").unwrap();
+        let call = |value| git_action(&cwd, serde_json::from_value(value).unwrap());
+        let tracked = json!(["one file.txt", "two.txt"]);
+        call(json!({"action":"stage","paths":tracked}))
+            .await
+            .unwrap();
+        fs::write(cwd.join("one file.txt"), "worktree\n").unwrap();
+        fs::write(cwd.join("-new.txt"), "new text\n").unwrap();
+        let changes = call(json!({"action":"changes"})).await.unwrap();
+        assert_eq!(
+            changes["files"],
+            json!([
+                {"index":"M","worktree":"M","path":"one file.txt","from":null},
+                {"index":"M","worktree":" ","path":"two.txt","from":null},
+                {"index":"?","worktree":"?","path":"-new.txt","from":null},
+            ])
+        );
+        for (path, staged, untracked, addition) in [
+            ("one file.txt", true, false, "+staged"),
+            ("one file.txt", false, false, "+worktree"),
+            ("-new.txt", false, true, "+new text"),
+        ] {
+            let diff =
+                call(json!({"action":"diff","path":path,"staged":staged,"untracked":untracked}))
+                    .await
+                    .unwrap();
+            assert!(
+                diff["status"].as_str().unwrap().contains(addition),
+                "{diff}"
+            );
+        }
+        assert!(
+            call(json!({"action":"discard","paths":tracked}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call(json!({"action":"discard","confirm":true,"paths":["one file.txt","-new.txt"]}))
+                .await
+                .is_err()
+        );
+        assert!(
+            call(json!({"action":"discard","confirm":true,"paths":["../outside.txt"]}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(cwd.join("one file.txt")).unwrap(),
+            "worktree\n"
+        );
+        call(json!({"action":"discard","confirm":true,"paths":tracked}))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(cwd.join("one file.txt")).unwrap(),
+            "staged\n"
+        );
+        assert_eq!(git(&["show", ":sub/one file.txt"]).await, "staged\n");
+        call(json!({"action":"unstage","paths":tracked}))
+            .await
+            .unwrap();
+        assert_eq!(git(&["show", ":sub/one file.txt"]).await, "base\n");
+        assert_eq!(
+            fs::read_to_string(cwd.join("one file.txt")).unwrap(),
+            "staged\n"
+        );
     }
 
     #[test]

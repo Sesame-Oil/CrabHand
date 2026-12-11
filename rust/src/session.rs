@@ -127,6 +127,13 @@ struct ConversationBackup {
     info: Info,
     provider: Provider,
     retained: String,
+    #[serde(default)]
+    retained_archives: Option<Vec<String>>,
+}
+
+pub struct ConversationRewind {
+    items: Vec<Value>,
+    archives: Vec<String>,
 }
 
 impl ConnectionChange {
@@ -371,31 +378,26 @@ impl Session {
             .collect())
     }
 
-    pub fn rewind_cut(&self, turn: usize) -> Result<usize> {
-        let archived = self
-            .rewind_points()?
-            .iter()
-            .take_while(|row| row["archived"] == true)
-            .count();
-        turn.checked_sub(archived)
-            .and_then(|turn| self.user_boundary(turn))
-            .context("choose a turn within the current model context")
+    pub fn plan_rewind(&self, turn: usize) -> Result<ConversationRewind> {
+        let (items, archives) = crate::context::rewind_prefix(self, turn)?;
+        Ok(ConversationRewind { items, archives })
     }
 
     pub fn has_rewind_backup(&self) -> bool {
         self.dir.join("conversation-before-rewind.json").is_file()
     }
 
-    pub fn rewind_conversation(&mut self, cut: usize) -> Result<()> {
-        let retained = self.items.get(..cut).context("invalid rewind point")?;
+    pub fn rewind_conversation(&mut self, plan: ConversationRewind) -> Result<()> {
         let backup = ConversationBackup {
             items: self.items.clone(),
             info: self.info.clone(),
             provider: self.config.provider,
-            retained: fingerprint(&json!(retained))?,
+            retained: fingerprint(&json!(plan.items))?,
+            retained_archives: Some(plan.archives.clone()),
         };
         write_json(&self.dir.join("conversation-before-rewind.json"), &backup)?;
-        self.items.truncate(cut);
+        self.items = plan.items;
+        self.info.context_archives = plan.archives;
         self.info.unfinished = false;
         self.info.status = "idle".into();
         self.save()
@@ -408,10 +410,16 @@ impl Session {
         anyhow::ensure!(
             self.config.provider.transcript() == backup.provider.transcript()
                 && self.info.calls == backup.info.calls
-                && backup.retained == fingerprint(&json!(self.items))?,
+                && backup.retained == fingerprint(&json!(self.items))?
+                && backup
+                    .retained_archives
+                    .as_ref()
+                    .unwrap_or(&backup.info.context_archives)
+                    == &self.info.context_archives,
             "the conversation changed after the rewind"
         );
         self.items = backup.items;
+        self.info.context_archives = backup.info.context_archives;
         self.info.status = backup.info.status;
         self.info.unfinished = backup.info.unfinished;
         self.save()?;
