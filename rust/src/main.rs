@@ -161,8 +161,25 @@ enum Action {
 #[derive(Subcommand)]
 enum SnapshotAction {
     List,
-    Diff { id: Option<String> },
-    Undo,
+    Diff {
+        id: Option<String>,
+    },
+    Undo {
+        /// Restore only this relative path; repeat for additional files.
+        #[arg(long)]
+        path: Vec<String>,
+        /// Replace selected files with their earlier versions and keep a recovery snapshot.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Undo file changes from this snapshot through the latest one.
+    Rewind {
+        id: String,
+        #[arg(long)]
+        path: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -574,9 +591,13 @@ async fn run(args: Args) -> Result<ExitCode> {
                 SnapshotAction::Diff { id } => {
                     print!("{}", snapshots::diff(&target, id.as_deref()).await?)
                 }
-                SnapshotAction::Undo => println!(
+                SnapshotAction::Undo { path, force } => println!(
                     "Undid file changes in snapshot {}.",
-                    snapshots::undo(&target).await?
+                    snapshots::restore(&target, None, &path, force).await?
+                ),
+                SnapshotAction::Rewind { id, path, force } => println!(
+                    "Rewound files through snapshot {}.",
+                    snapshots::restore(&target, Some(&id), &path, force).await?
                 ),
             }
         }

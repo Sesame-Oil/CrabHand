@@ -74,7 +74,8 @@ turn. This is not a clone of the Python TUI.
 - Opt-in file snapshots: `--snapshots` or `"snapshots": true` in config records changes around turns that run Bash.
   Preview or undo the last recorded files with `/diff` and `/undo`, `snapshots diff` and `snapshots undo`, or the
   local web UI. Undo does not rewind the conversation or change the project's Git index. It refuses to apply if
-  the reverse patch overlaps current edits. Snapshots exclude ignored files, nested Git repositories, files over
+  the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
+  to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude ignored files, nested Git repositories, files over
   1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
 - ChatGPT plan reset: after a recognized plan-limit error, wait for the reported reset or poll every 60 seconds if no
   reset was reported. Wait at most 5 hours 5 minutes (or `retry_budget_s`, if lower). Only the blocked request is
@@ -90,7 +91,7 @@ The Rust edition is not a drop-in replacement for the Python edition:
 | Terminal, web and desktop | Native terminal and minimal web UI; no original workbench or desktop packaging |
 | ACP | Unix-only editor-supplied MCP connections last for the active turn |
 | MCP and skills | CLI and explicit skill commands only; no automatic announcements in model context |
-| Git | Worktrees are CLI-only; snapshots do not support multi-turn rewind, force restore or per-file selection |
+| Git | Worktrees and advanced snapshot operations are CLI-only |
 | Agent and providers | Copilot and advanced context management |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live

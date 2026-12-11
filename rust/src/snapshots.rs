@@ -33,6 +33,8 @@ pub struct Entry {
     pub label: String,
     before: Boundary,
     after: Boundary,
+    #[serde(default)]
+    restored: BTreeSet<String>,
 }
 
 struct Store {
@@ -229,48 +231,112 @@ impl Store {
         Ok(Boundary { tree, skipped })
     }
 
-    async fn patch(&self, entry: &Entry) -> Result<Vec<u8>> {
-        let before = &entry.before.tree;
-        let after = &entry.after.tree;
+    async fn changed(&self, before: &str, after: &str) -> Result<Vec<String>> {
         ensure!(oid(before) && oid(after), "invalid snapshot tree ID");
-        let args = ["diff", "--no-renames", "--no-ext-diff", "--no-textconv"];
         let names = self
             .checked(
-                &[&args[..], &["--name-only", "-z", before, after]].concat(),
+                &[
+                    "diff",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "-z",
+                    before,
+                    after,
+                ],
                 None,
             )
             .await?;
-        let mut paths = Vec::new();
-        for raw in names.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let path = std::str::from_utf8(raw)?;
+        names
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| Ok(std::str::from_utf8(p)?.to_owned()))
+            .collect()
+    }
+
+    async fn selected(&self, entry: &Entry, only: &[String]) -> Result<Vec<String>> {
+        let mut paths = self.changed(&entry.before.tree, &entry.after.tree).await?;
+        paths.retain(|path| {
             let relative = Path::new(path);
-            if entry
-                .before
-                .skipped
-                .iter()
-                .chain(&entry.after.skipped)
-                .any(|p| relative.starts_with(p))
-            {
-                continue;
-            }
-            paths.push(path);
-        }
+            (only.is_empty() || only.iter().any(|p| p == path))
+                && !entry.restored.contains(path)
+                && !entry
+                    .before
+                    .skipped
+                    .iter()
+                    .chain(&entry.after.skipped)
+                    .any(|p| relative.starts_with(p))
+        });
+        Ok(paths)
+    }
+
+    async fn patch(&self, before: &str, after: &str, paths: &[String]) -> Result<Vec<u8>> {
         let mut patch = Vec::new();
         for chunk in paths.chunks(100) {
-            let changed = self
-                .checked(
-                    &[
-                        &args[..],
-                        &["--binary", "--full-index", before, after, "--"],
-                        chunk,
-                    ]
-                    .concat(),
-                    None,
-                )
-                .await?;
-            patch.extend(changed);
+            let mut args = vec![
+                "diff",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "--full-index",
+                before,
+                after,
+                "--",
+            ];
+            args.extend(chunk.iter().map(String::as_str));
+            patch.extend(self.checked(&args, None).await?);
         }
         Ok(patch)
+    }
+
+    async fn force_paths(&self, before: &str, paths: &[String]) -> Result<()> {
+        let mut changes = Vec::new();
+        for path in paths {
+            let entry = self
+                .checked(&["ls-tree", "-r", "-z", before, "--", path], None)
+                .await?;
+            let row = entry
+                .split(|b| *b == 0)
+                .find(|row| row.splitn(2, |b| *b == b'\t').nth(1) == Some(path.as_bytes()));
+            if let Some(row) = row {
+                changes.extend(row);
+            } else {
+                changes.extend(format!("0 {}\t{path}", "0".repeat(before.len())).as_bytes());
+            }
+            changes.push(0);
+        }
+        self.checked(&["update-index", "-z", "--index-info"], Some(&changes))
+            .await?;
+        Ok(())
+    }
+
+    fn check_paths(&self, paths: &[String]) -> Result<()> {
+        for path in paths {
+            let relative = Path::new(path);
+            for path in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                let target = git_path(&self.cwd, path)?;
+                if target.is_symlink() {
+                    ensure!(
+                        path == relative,
+                        "snapshot path is below a symbolic link: {}",
+                        path.display()
+                    );
+                    break;
+                }
+                match target.join(OsStr::new(".git")).symlink_metadata() {
+                    Ok(_) => bail!("snapshot path is in a nested Git repository"),
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        ()
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -312,6 +378,7 @@ impl Pending {
             label: self.label,
             before: self.before,
             after,
+            restored: BTreeSet::new(),
         });
         session::write_json(&index(session), &entries)?;
         Ok(Some(id))
@@ -339,55 +406,122 @@ pub async fn diff(session: &Session, id: Option<&str>) -> Result<String> {
     }
     .context("no matching turn snapshot")?;
     let store = Store::open(session)?;
-    Ok(String::from_utf8_lossy(&store.patch(entry).await?).into_owned())
+    let paths = store.selected(entry, &[]).await?;
+    Ok(String::from_utf8_lossy(
+        &store
+            .patch(&entry.before.tree, &entry.after.tree, &paths)
+            .await?,
+    )
+    .into_owned())
 }
 
 pub async fn undo(session: &Session) -> Result<String> {
+    restore(session, None, &[], false).await
+}
+
+pub async fn restore(
+    session: &Session,
+    id: Option<&str>,
+    only: &[String],
+    force: bool,
+) -> Result<String> {
     let mut entries = list(session)?;
-    let entry = entries.pop().context("no turn snapshot to undo")?;
+    let at = match id {
+        Some(id) => entries.iter().position(|entry| entry.id == id),
+        None => entries.len().checked_sub(1),
+    }
+    .context("no matching turn snapshot")?;
+    let id = entries[at].id.clone();
     let store = Store::open(session)?;
-    let patch = store.patch(&entry).await?;
-    if !patch.is_empty() {
-        let summary = store
-            .checked(&["apply", "--reverse", "--numstat", "-z"], Some(&patch))
-            .await?;
-        for row in summary.split(|b| *b == 0).filter(|row| !row.is_empty()) {
-            let path = std::str::from_utf8(
-                row.splitn(3, |b| *b == b'\t')
-                    .nth(2)
-                    .context("invalid patch path")?,
-            )?;
-            let relative = Path::new(path);
-            for path in relative.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-                let target = git_path(&store.cwd, path)?;
-                if target.is_symlink() {
-                    ensure!(
-                        path == relative,
-                        "snapshot path is below a symbolic link: {}",
-                        path.display()
-                    );
-                    break;
-                }
+    store.initialize().await?;
+    let current = store.capture().await?;
+    let mut changed = false;
+    for entry in entries[at..].iter_mut().rev() {
+        let paths = store.selected(entry, only).await?;
+        if paths.is_empty() {
+            continue;
+        }
+        store.check_paths(&paths)?;
+        ensure!(
+            !paths.iter().any(|p| current
+                .skipped
+                .iter()
+                .any(|skip| Path::new(p).starts_with(skip))),
+            "a selected path now contains an excluded file or repository"
+        );
+        if force {
+            store.force_paths(&entry.before.tree, &paths).await?;
+        } else {
+            let patch = store
+                .patch(&entry.before.tree, &entry.after.tree, &paths)
+                .await?;
+            let reverse = ["apply", "--cached", "--reverse", "--whitespace=nowarn"];
+            let clean = store.git(&reverse, Some(&patch)).await?.status.success();
+            if !clean {
+                let merged = store
+                    .git(&[&reverse[..], &["--3way"]].concat(), Some(&patch))
+                    .await?;
                 ensure!(
-                    !target.join(OsStr::new(".git")).exists(),
-                    "snapshot path is in a nested Git repository"
+                    merged.status.success(),
+                    "a turn's patch overlaps current edits; no files were changed"
                 );
             }
         }
+        entry.restored.extend(paths);
+        changed = true;
+    }
+    ensure!(
+        only.is_empty() || changed,
+        "no selected file changes to restore"
+    );
+    let target = String::from_utf8(store.checked(&["write-tree"], None).await?)?
+        .trim_end()
+        .to_owned();
+    let paths = store.changed(&current.tree, &target).await?;
+    store.check_paths(&paths)?;
+    let patch = store.patch(&current.tree, &target, &paths).await?;
+    let mut recovery = None;
+    if !patch.is_empty() {
         let check = store
-            .git(
-                &["apply", "--reverse", "--check", "--whitespace=nowarn"],
-                Some(&patch),
-            )
+            .git(&["apply", "--check", "--whitespace=nowarn"], Some(&patch))
             .await?;
         ensure!(
             check.status.success(),
-            "the turn's patch overlaps current edits; no files were changed"
+            "files changed during restore; no files were changed by Freehand"
         );
+        if force {
+            store
+                .checked(
+                    &["update-ref", &format!("refs/freehand/{target}"), &target],
+                    None,
+                )
+                .await?;
+            let entry = Entry {
+                id: Uuid::new_v4().simple().to_string(),
+                time: session::now(),
+                label: "Recovery from forced restore".into(),
+                before: current,
+                after: Boundary {
+                    tree: target,
+                    skipped: BTreeSet::new(),
+                },
+                restored: BTreeSet::new(),
+            };
+            // Keep the old index if Git fails, but retain the tree IDs of the attempted restore.
+            session::write_json(&session.dir.join("force-recovery.json"), &entry)?;
+            recovery = Some(entry);
+        }
         store
-            .checked(&["apply", "--reverse", "--whitespace=nowarn"], Some(&patch))
+            .checked(&["apply", "--whitespace=nowarn"], Some(&patch))
             .await?;
     }
+    if only.is_empty() {
+        entries.truncate(at);
+    }
+    entries.extend(recovery);
     session::write_json(&index(session), &entries)?;
-    Ok(entry.id)
+    if force {
+        let _ = fs::remove_file(session.dir.join("force-recovery.json"));
+    }
+    Ok(id)
 }
