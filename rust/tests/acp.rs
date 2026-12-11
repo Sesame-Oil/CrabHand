@@ -81,11 +81,14 @@ async fn acp_create_prompt_cancel_and_replay() {
             let called = called.clone();
             async move {
                 let user = payload["input"].as_array().unwrap().last().unwrap();
-                if user["content"][0]["text"] == "wait" {
+                let text = freehand_rs::instructions::user_text(
+                    user["content"][0]["text"].as_str().unwrap(),
+                );
+                if text == "wait" {
                     called.notify_one();
                     std::future::pending::<()>().await;
                 }
-                assert_eq!(user["content"][0]["text"], "question\n\nfile: example.txt");
+                assert_eq!(text, "question\n\nfile: example.txt");
                 assert_eq!(
                     user["content"][1]["image_url"],
                     "data:image/png;base64,iVBORw0KGgo="
@@ -193,12 +196,14 @@ async fn editor_mcp_configuration_is_turn_scoped_and_not_saved() {
     let app = Router::new().route("/v1/responses", post(move |Json(data): Json<Value>| {
         let command = format!("'{exe}' mcp call editor-work hello");
         async move {
-            let input = data["input"].as_array().unwrap().last().unwrap();
+            let input = data["input"].as_array().unwrap().iter().rev()
+                .find(|item| item["role"] != "developer").unwrap();
             if input["type"] == "function_call_output" {
                 assert!(input["output"].as_str().unwrap().contains("scoped result"));
                 return Json(json!({"status":"completed","output":[{"type":"message","role":"assistant",
                     "content":[{"type":"output_text","text":"done"}]}]}));
             }
+            assert!(data["input"][0]["content"][0]["text"].as_str().unwrap().contains("editor-work"));
             Json(json!({"status":"completed","output":[{"type":"function_call","call_id":"f1","name":"bash",
                 "arguments":json!({"command":command}).to_string()}]}))
         }
@@ -250,12 +255,23 @@ async fn editor_mcp_configuration_is_turn_scoped_and_not_saved() {
             json!({"sessionId":sid,"prompt":[{"type":"text","text":"hello"}]}),
         )
         .await;
-    for kind in ["tool_call", "tool_call_update", "agent_message_chunk"] {
-        assert_eq!(
-            editor.next().await["params"]["update"]["sessionUpdate"],
-            kind
-        );
+    assert_eq!(
+        editor.next().await["params"]["update"]["sessionUpdate"],
+        "tool_call"
+    );
+    loop {
+        let next = editor.next().await;
+        let update = &next["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "tool_call_update");
+        if update["status"] == "completed" {
+            break;
+        }
+        assert_eq!(update["status"], "in_progress");
     }
+    assert_eq!(
+        editor.next().await["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
     assert_eq!(editor.next().await["result"]["stopReason"], "end_turn");
     editor.close().await;
     let mut replay = Editor::start(&cwd, &format!("{url}/v1"));

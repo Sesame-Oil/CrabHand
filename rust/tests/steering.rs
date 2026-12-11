@@ -45,7 +45,7 @@ async fn accepted_steer_is_recorded_in_order_and_rejected_steer_sent_on_followup
                 assert!(request.get("stream").is_none());
                 let input = request["input"].as_array().unwrap();
                 if input.len() > 1 {
-                    assert_eq!(input[4]["content"][0]["text"], "keep rejected");
+                    assert_eq!(input.last().unwrap()["content"][0]["text"], "keep rejected");
                     event(&mut socket, done("followup complete")).await;
                     return;
                 }
@@ -90,7 +90,8 @@ async fn accepted_steer_is_recorded_in_order_and_rejected_steer_sent_on_followup
         send.send("take accepted".into()).await.unwrap();
         send.send("keep rejected".into()).await.unwrap();
         let items = task.await.unwrap();
-        let text: Vec<_> = items.iter().map(|item| item["content"][0]["text"].as_str().unwrap()).collect();
+        let text: Vec<_> = items.iter().filter(|item| item["role"] != "developer")
+            .map(|item| freehand_rs::instructions::user_text(item["content"][0]["text"].as_str().unwrap())).collect();
         assert_eq!(text, ["initial", "first reply", "take accepted", "continued", "keep rejected", "followup complete"]);
         mock.abort();
     }).await.unwrap();

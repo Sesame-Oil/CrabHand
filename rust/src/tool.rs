@@ -1,9 +1,11 @@
 use crate::{
     provider::ToolCall,
-    session::{ACP_MCP_ENV, write_atomic},
+    session::{ACP_MCP_ENV, Session, write_atomic},
 };
 use anyhow::{Context, Result};
-use std::{path::Path, process::Stdio, time::Duration};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::BTreeMap, env, ffi::OsString, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -12,6 +14,125 @@ use tokio::{
 
 const MODEL_LIMIT: usize = 40_000;
 const CAPTURE_LIMIT: usize = 4_000_000;
+const CORE: &[&str] = &[
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "TZ",
+    "FREEHAND_HOME",
+    "FREEHAND_SESSION",
+];
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Environment {
+    pub inherit: Option<String>,
+    pub ignore_default_excludes: Option<bool>,
+    pub exclude: Vec<String>,
+    pub include_only: Vec<String>,
+    pub set: BTreeMap<String, Value>,
+}
+
+fn matches(pattern: &[u8], name: &[u8]) -> bool {
+    let mut prev = vec![false; name.len() + 1];
+    prev[0] = true;
+    let mut pattern = pattern;
+    while let Some((&token, rest)) = pattern.split_first() {
+        pattern = rest;
+        if token == b'*' {
+            for index in 1..prev.len() {
+                prev[index] |= prev[index - 1];
+            }
+            continue;
+        }
+        let class = if token == b'[' {
+            rest.iter()
+                .position(|&ch| ch == b']')
+                .filter(|&end| end > 0)
+                .map(|end| {
+                    pattern = &rest[end + 1..];
+                    &rest[..end]
+                })
+        } else {
+            None
+        };
+        for index in (1..prev.len()).rev() {
+            let byte = name[index - 1];
+            let same = match class {
+                Some(class) => {
+                    let negate = class[0] == b'!';
+                    let mut parts = &class[usize::from(negate)..];
+                    let mut found = false;
+                    while !parts.is_empty() {
+                        if let [from, b'-', to, rest @ ..] = parts {
+                            found |= (*from..=*to).contains(&byte);
+                            parts = rest;
+                        } else {
+                            found |= byte == parts[0];
+                            parts = &parts[1..];
+                        }
+                    }
+                    negate != found
+                }
+                None => token == b'?' || token == byte,
+            };
+            prev[index] = prev[index - 1] && same;
+        }
+        prev[0] = false;
+    }
+    prev[name.len()]
+}
+
+impl Environment {
+    fn apply(&self, mut values: BTreeMap<OsString, OsString>) -> BTreeMap<OsString, OsString> {
+        let exclude: Vec<_> = self
+            .exclude
+            .iter()
+            .map(|p| p.to_uppercase())
+            .chain(
+                ["*KEY*", "*SECRET*", "*TOKEN*"]
+                    .into_iter()
+                    .filter(|_| self.ignore_default_excludes == Some(false))
+                    .map(str::to_owned),
+            )
+            .collect();
+        let include: Vec<_> = self.include_only.iter().map(|p| p.to_uppercase()).collect();
+        values.retain(|key, _| {
+            let name = key.to_string_lossy();
+            match self.inherit.as_deref() {
+                Some(value) if value.eq_ignore_ascii_case("none") => return false,
+                Some(value)
+                    if value.eq_ignore_ascii_case("core") && !CORE.contains(&name.as_ref()) =>
+                {
+                    return false;
+                }
+                _ => (),
+            }
+            let name = name.to_uppercase();
+            let matched = |pattern: &String| matches(pattern.as_bytes(), name.as_bytes());
+            !exclude.iter().any(matched) && (include.is_empty() || include.iter().any(matched))
+        });
+        for (key, value) in &self.set {
+            if !key.is_empty() && !key.contains(['=', '\0']) && !value.is_null() {
+                let value = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                if !value.contains('\0') {
+                    values.insert(key.into(), value.into());
+                }
+            }
+        }
+        values
+    }
+}
 
 #[cfg(unix)]
 struct ProcessGroup(u32);
@@ -25,29 +146,41 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn collect(mut pipe: impl AsyncRead + Unpin) -> Result<(Vec<u8>, bool)> {
-    let mut buffer = [0u8; 8192];
-    let mut out = Vec::new();
+async fn collect(
+    mut out: impl AsyncRead + Unpin,
+    mut err: impl AsyncRead + Unpin,
+    mut on_output: impl FnMut(&str),
+) -> Result<(Vec<u8>, Vec<u8>, bool)> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out_buffer = [0u8; 8192];
+    let mut err_buffer = [0u8; 8192];
+    let (mut out_open, mut err_open) = (true, true);
     let mut truncated = false;
-    loop {
-        let n = pipe.read(&mut buffer).await?;
-        if n == 0 {
-            break;
+    let mut observed = 0;
+    while out_open || err_open {
+        let (read, bytes, target, open) = tokio::select! {
+            n = out.read(&mut out_buffer), if out_open => (n?, &out_buffer, &mut stdout, &mut out_open),
+            n = err.read(&mut err_buffer), if err_open => (n?, &err_buffer, &mut stderr, &mut err_open),
+        };
+        *open = read != 0;
+        let copy = read.min(CAPTURE_LIMIT - target.len());
+        target.extend_from_slice(&bytes[..copy]);
+        truncated |= copy < read;
+        let shown = copy.min(MODEL_LIMIT - observed);
+        if shown > 0 {
+            observed += shown;
+            on_output(&String::from_utf8_lossy(&bytes[..shown]));
         }
-        let copy = n.min(CAPTURE_LIMIT - out.len());
-        out.extend_from_slice(&buffer[..copy]);
-        truncated |= copy < n;
     }
-    Ok((out, truncated))
+    Ok((stdout, stderr, truncated))
 }
 
 pub async fn run(
     call: &ToolCall,
-    cwd: &Path,
+    session: &Session,
     output_file: &Path,
-    default_timeout: u64,
-    api_key_env: &str,
-    acp_mcp: Option<&Path>,
+    on_output: impl FnMut(&str),
 ) -> String {
     if call.name != "bash" {
         return format!("unknown tool: {}", call.name);
@@ -56,52 +189,89 @@ pub async fn run(
         return "bash requires a command string".into();
     };
     let requested = call.args.get("timeout_s");
-    if requested.is_some_and(|v| v.as_u64().is_none_or(|s| s == 0)) {
-        return "timeout_s must be a positive integer".into();
+    let seconds = match requested {
+        None | Some(Value::Null) => session.config.bash_timeout_s as f64,
+        Some(value) => match value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+        {
+            Some(value) if value.is_finite() => value,
+            _ => return "timeout_s must be a number of seconds".into(),
+        },
     }
-    let seconds = requested
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(default_timeout)
-        .clamp(1, 86400);
-    match exec(command, cwd, seconds, api_key_env, acp_mcp).await {
-        Ok(Some((out, tag))) => {
+    .clamp(1.0, 86400.0);
+    let seconds = Duration::from_secs_f64(seconds);
+    if let Some(reason) =
+        crate::hooks::run(session, "pre_bash", serde_json::json!({"command":command})).await
+    {
+        return format!("bash: blocked by pre_bash hook: {reason}");
+    }
+    let started = tokio::time::Instant::now();
+    match exec(command, session, seconds, on_output).await {
+        Ok(Some((out, status))) => {
+            crate::hooks::run(session, "post_bash", serde_json::json!({
+                "command":command, "exit_code":status, "duration_s":started.elapsed().as_secs_f64(),
+            })).await;
+            let tag = format!(
+                "[exit {}]",
+                status.map_or_else(|| "signal".into(), |code| code.to_string())
+            );
             if let Err(e) = write_atomic(output_file, out.as_bytes()) {
                 return format!("{out}\n{tag}\nlog write failed: {e}");
             }
-            let mut short: String = out.chars().take(MODEL_LIMIT).collect();
-            if short.len() < out.len() {
-                short.push_str(&format!(
-                    "\n[output shortened; see {}]",
+            let limit = session
+                .config
+                .runtime
+                .tool_output_max_chars
+                .unwrap_or(MODEL_LIMIT);
+            let chars = out.chars().count();
+            let text = if chars > limit {
+                let first: String = out.chars().take(limit / 2).collect();
+                let last: String = out.chars().skip(chars - limit.div_ceil(2)).collect();
+                format!(
+                    "{first}\n[output shortened; see {}]\n{last}",
                     output_file.display()
-                ));
-            }
-            format!("{short}\n{tag}")
+                )
+            } else {
+                out
+            };
+            format!("{text}\n{tag}")
         }
-        Ok(None) => format!("[timed out after {seconds}s; command process group stopped]"),
+        Ok(None) => format!(
+            "[timed out after {}s; command process group stopped]",
+            seconds.as_secs_f64()
+        ),
         Err(e) => format!("[could not run bash: {e:#}]"),
     }
 }
 
 async fn exec(
     command: &str,
-    cwd: &Path,
-    seconds: u64,
-    api_key_env: &str,
-    acp_mcp: Option<&Path>,
-) -> Result<Option<(String, String)>> {
+    session: &Session,
+    timeout_s: Duration,
+    on_output: impl FnMut(&str),
+) -> Result<Option<(String, Option<i32>)>> {
     let mut cmd = Command::new("bash");
+    let mut environment: BTreeMap<_, _> = env::vars_os().collect();
+    environment.insert("FREEHAND_HOME".into(), session.home().as_os_str().into());
+    environment.insert("FREEHAND_SESSION".into(), session.dir.as_os_str().into());
+    if let Some(policy) = &session.config.runtime.shell_environment_policy {
+        environment = policy.apply(environment);
+    }
     cmd.args(["-lc", command])
-        .current_dir(cwd)
+        .current_dir(&session.info.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .env_clear()
+        .envs(environment)
         .env_remove(ACP_MCP_ENV);
-    if let Some(path) = acp_mcp {
+    if let Some(path) = &session.acp_mcp {
         cmd.env(ACP_MCP_ENV, path);
     }
     for name in [
-        api_key_env,
+        session.config.api_key_env.as_str(),
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GITHUB_TOKEN",
@@ -121,11 +291,10 @@ async fn exec(
     let group = ProcessGroup(child.id().context("missing child process ID")?);
     let out = child.stdout.take().context("missing stdout pipe")?;
     let err = child.stderr.take().context("missing stderr pipe")?;
-    let result = timeout(Duration::from_secs(seconds), async {
+    let result = timeout(timeout_s, async {
         tokio::try_join!(
             async { Ok(child.wait().await?) },
-            collect(out),
-            collect(err)
+            collect(out, err, on_output)
         )
     })
     .await;
@@ -135,23 +304,15 @@ async fn exec(
         let _ = child.kill().await;
         return Ok(None);
     }
-    let (status, (out, out_cut), (err, err_cut)) = result??;
+    let (status, (out, err, truncated)) = result??;
     #[cfg(unix)]
     std::mem::forget(group);
     let mut text = String::from_utf8_lossy(&out).into_owned();
     if !err.is_empty() {
         text.push_str(&format!("\n[stderr]\n{}", String::from_utf8_lossy(&err)));
     }
-    if out_cut || err_cut {
+    if truncated {
         text.push_str("\n[output capture limit reached]");
     }
-    Ok(Some((
-        text,
-        format!(
-            "[exit {}]",
-            status
-                .code()
-                .map_or_else(|| "signal".into(), |code| code.to_string())
-        ),
-    )))
+    Ok(Some((text, status.code())))
 }

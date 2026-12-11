@@ -22,6 +22,17 @@ file (such as `~/.bashrc` for interactive Bash) and open a new terminal.
 From any working directory, run `freehand-rs`. To update it, rebuild and run the `install` command again. The
 `freehand` command still runs the Python version.
 
+`FREEHAND_RUST_PATH=./rust sh install.sh --rust` installs from a local checkout through Cargo. The manual Rust CI run
+produces native binaries as artifacts. To build a container from the repository root:
+
+```sh
+docker build -f rust/Dockerfile -t freehand-rs .
+docker run --rm -it -v "$PWD":/work -v freehand-rs-data:/data -e OPENAI_API_KEY freehand-rs
+```
+
+For Harbor, pass `--ak rust_binary=/absolute/path/to/freehand-rs` to the existing adapter. Use a binary built for the
+task container's platform. The adapter uploads it, runs it in the task workspace, and collects Rust session usage.
+
 ```sh
 freehand-rs
 freehand-rs --trust-project
@@ -39,18 +50,17 @@ freehand-rs mcp list
 freehand-rs worktree new feature/example --base main
 ```
 
-The browser URL grants access to the agent. Do not share it. The web interface is a minimal local UI, not the original
-web dashboard. The terminal uses a line prompt by default. `--tui` opens a native full-screen view with an editable
-composer, scrollback, and Ctrl+C cancellation. `/help` lists commands, `/exit` quits, and `/retry` retries an unfinished
-turn. This is not a clone of the Python TUI.
+The browser URL grants access to the agent. The default terminal is a line prompt. `--tui` opens an editable
+full-screen composer with scrollback, command history and Ctrl+C cancellation. Use `/help` for commands.
 
 ## What is implemented
 
-- Rust CLI, terminal interaction, headless execution and JSONL events. The loopback-only browser UI supports run/stop,
-  session history, a workspace file browser with text previews, Git status, and service health. The Electron shell
-  can [bundle the Rust backend](../desktop/README.md#bundle-the-rust-backend-local-builds).
+- Rust CLI, terminal interaction, headless execution and JSONL events. The local browser and Electron workbench
+  provide multiple projects, standalone workspaces, per-session drafts, image attachments, search, session actions,
+  Git controls, file previews, integrated Unix terminals, connection profiles, MCP settings and skill editing.
+  The Electron shell can [bundle the Rust backend](../desktop/README.md#bundle-the-rust-backend-local-builds).
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
-  image attachments through `--image FILE`, and tool call results.
+  live response deltas, provider-specific reasoning settings, image attachments, and tool call results.
 - GitHub Copilot via the optional official SDK adapter. Install the [Copilot extra](../docs/copilot.md), point
   `FREEHAND_COPILOT_PYTHON` at that environment's Python, then run
   `freehand-rs login copilot --allow-plaintext --default`. All other agent providers run without this adapter.
@@ -60,19 +70,22 @@ turn. This is not a clone of the Python TUI.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.
   The client falls back to HTTP if WebSocket transport is unavailable.
-- Bash execution with timeout and Unix process-group cancellation; editable transcripts and model request traces.
-- ChatGPT sign-in with browser OAuth/PKCE and token refresh; OpenAI/Anthropic API key storage and model listing.
-- Rust session list, continue, retry, export and trash; trace inspection, usage counts and an offline `doctor` command.
+- Bash execution with configurable environment filtering, user lifecycle hooks, live output, timeout and Unix
+  process-group cancellation. Externally edited transcripts can recover from a provider rejection.
+- ChatGPT sign-in with browser OAuth/PKCE and token refresh, hosted API-key presets, gateways and model catalog sync.
+- Rust session list, continue, retry, rename, fork, Markdown/HTML export and trash recovery. CLI utilities include
+  `trace --request/--verify`, `stats --days/--by-model`, `doctor`, `check`, `gc`, and `update`.
 - ACP v1 over stdio: create and load sessions, replay messages and tool results, send text, images and embedded
   resources, and cancel a running prompt. On Unix, editor-provided stdio and streamable HTTP MCP servers are
-  reachable via `freehand-rs mcp` from Bash during the active turn. Their connection details are not persisted.
+  reachable via `freehand-rs mcp` from Bash during the active turn. The editor session reuses connections in memory.
   Sign in from the CLI before using an editor that needs credentials.
 - MCP servers from the user's `config.json`: `mcp add`, `list`, `remove`, `tools` and `call`, using stdio or streamable
   HTTP. `mcp add NAME --persistent -- COMMAND [ARGS...]` keeps a Unix stdio server alive across invocations (five
   minutes idle). In `--env` and `--header` values, `${NAME}` expands from the environment at runtime.
 - Personal skills and slash commands under `$FREEHAND_HOME/{skills,commands}`, plus trusted project skills and
   commands. Use `skills` to list them, or enter `/NAME arguments` to expand one. CLI, web and ACP expand slash
-  commands as user messages; project files are used only for sessions created with `--trust-project`.
+  commands as user messages. New sessions announce available skills and MCP names. Project files and skills require
+  `--trust-project` or a saved trusted-project setting.
 - Git worktrees: `worktree new BRANCH [--base REF]` prints the created path; run `worktree merge-back` from a linked
   worktree to merge its branch into the branch checked out in the main worktree. It refuses dirty tracked files
   or an ongoing Git operation and does not push. Run `freehand-rs` from the new path to start a separate session.
@@ -84,7 +97,9 @@ turn. This is not a clone of the Python TUI.
   ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
 - Manual context management: `context info` estimates the input size, `context trim --keep-turns N` archives older
   messages at safe turn boundaries, and `context restore ARCHIVE` restores that archive if no new messages were added.
-  Context overflow is reported without automatically modifying the transcript or sending a summary prompt.
+  Set `"compaction": {"enabled": true, "threshold_tokens": N}` to request summaries at a fixed threshold. The runtime
+  can also summarize near the model's context limit or after an overflow. Summaries preserve recent tool round trips
+  and the original transcript is archived.
 - ChatGPT plan reset: after a recognized plan-limit error, wait for the reported reset or poll every 60 seconds if no
   reset was reported. Wait at most 5 hours 5 minutes (or `retry_budget_s`, if lower). Only the blocked request is
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not

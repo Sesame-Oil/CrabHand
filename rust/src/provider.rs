@@ -1,3 +1,4 @@
+mod chat;
 pub(crate) mod ws;
 
 use crate::{
@@ -11,9 +12,45 @@ use futures_util::StreamExt;
 use reqwest::{Client, header::HeaderMap};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt, fs, path::PathBuf, time::UNIX_EPOCH};
+use tokio::time::{Instant, timeout_at};
 
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 pub const PLAN_ERROR: &str = "subscription_sharing_usage_limit_exceeded";
+
+#[derive(Debug)]
+pub(crate) struct StreamInterrupted;
+
+impl fmt::Display for StreamInterrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("model stream ended before completion")
+    }
+}
+impl std::error::Error for StreamInterrupted {}
+
+#[derive(Debug)]
+pub(crate) struct Refusal;
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The model declined this request.")
+    }
+}
+impl std::error::Error for Refusal {}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Delta<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+}
+
+pub(crate) fn responses_delta(value: &Value) -> Option<Delta<'_>> {
+    let delta = value["delta"].as_str().filter(|text| !text.is_empty())?;
+    match value["type"].as_str()? {
+        "response.output_text.delta" => Some(Delta::Text(delta)),
+        "response.reasoning_summary_text.delta" => Some(Delta::Reasoning(delta)),
+        _ => None,
+    }
+}
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -168,6 +205,78 @@ pub fn tool_result(provider: Provider, id: &str, output: &str) -> Value {
     }
 }
 
+pub(crate) fn strip_reasoning(provider: Provider, items: &mut Vec<Value>) -> bool {
+    let mut changed = false;
+    match provider.transcript() {
+        Provider::OpenaiResponses => {
+            let before = items.len();
+            items.retain(|item| item["type"] != "reasoning");
+            changed = before != items.len();
+        }
+        Provider::Anthropic => {
+            for item in items {
+                if let Some(blocks) = item["content"].as_array_mut() {
+                    let before = blocks.len();
+                    blocks.retain(|block| {
+                        !matches!(
+                            block["type"].as_str(),
+                            Some("thinking" | "redacted_thinking")
+                        )
+                    });
+                    changed |= before != blocks.len();
+                }
+            }
+        }
+        _ => {
+            for item in items {
+                if let Some(fields) = item.as_object_mut() {
+                    for name in ["reasoning", "reasoning_content", "reasoning_details"] {
+                        changed |= fields.remove(name).is_some();
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub(crate) fn strip_images(items: &mut [Value]) -> bool {
+    fn visit(value: &mut Value) -> bool {
+        if matches!(
+            value["type"].as_str(),
+            Some("image" | "input_image" | "image_url")
+        ) {
+            let kind = if value["type"] == "input_image" {
+                "input_text"
+            } else {
+                "text"
+            };
+            *value = json!({"type":kind,"text":"[harness] An image was removed after the provider rejected it."});
+            return true;
+        }
+        let mut changed = false;
+        match value {
+            Value::Array(values) => {
+                for value in values {
+                    changed |= visit(value);
+                }
+            }
+            Value::Object(fields) => {
+                for value in fields.values_mut() {
+                    changed |= visit(value);
+                }
+            }
+            _ => (),
+        }
+        changed
+    }
+    let mut changed = false;
+    for item in items {
+        changed |= visit(item);
+    }
+    changed
+}
+
 pub fn repair(provider: Provider, items: &mut Vec<Value>) {
     let saved = std::mem::take(items);
     let mut pending: Vec<String> = Vec::new();
@@ -225,17 +334,55 @@ pub fn repair(provider: Provider, items: &mut Vec<Value>) {
 }
 
 fn tool_parameters() -> Value {
-    json!({"type":"object", "properties":{"command":{"type":"string"},"timeout_s":{"type":"integer"}},
-        "required":["command"], "additionalProperties":false})
+    json!({"type":"object", "properties":{
+        "command":{"type":"string"},
+        "timeout_s":{"type":"integer","description":"seconds before the command is killed"},
+        "description":{"type":"string","description":concat!(
+            "Required: a clear, concise description of what this command does, in active voice and in the ",
+            "person's language. Use plain words, not internal reasoning. Do not echo the command's text, flags or ",
+            "file paths. For simple commands, keep it brief: git status → 'Show working tree status'. ",
+            "For a command harder to parse at a glance, add enough context to clarify what it does."
+        )}
+    }, "required":["command","description"], "additionalProperties":false})
 }
 
-const DESCRIPTION: &str = "Run a bash command (bash -lc) in the working directory. Returns stdout, stderr and the exit code; the process group is killed after timeout_s seconds.";
+fn tool_description() -> String {
+    let user = ["LOGNAME", "USER", "LNAME", "USERNAME"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| "the current user".into());
+    format!(
+        "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr \
+        and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job \
+        that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+    )
+}
+
+pub(crate) fn note(provider: Provider, text: &str) -> Value {
+    if provider == Provider::OpenaiResponses {
+        json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]})
+    } else {
+        user_body(provider, text, &[])
+    }
+}
+
+fn deployment(cfg: &Config) -> String {
+    cfg.request
+        .accounts
+        .iter()
+        .find_map(|(prefix, account)| {
+            let model = cfg.model.strip_prefix(prefix)?;
+            (!prefix.is_empty() && !account.is_empty() && !model.is_empty())
+                .then(|| format!("{}/{model}@{account}", prefix.trim_end_matches('-')))
+        })
+        .unwrap_or_else(|| cfg.model.clone())
+}
 
 pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan: bool) -> Value {
     let parameters = tool_parameters();
     if cfg.provider == Provider::Copilot {
         return json!({"model":cfg.model,"prompt":prompt,"items":items,"effort":cfg.reasoning_effort,
-            "tools":[{"name":"bash","description":DESCRIPTION,"parameters":parameters}]});
+            "tools":[{"name":"bash","description":tool_description(),"parameters":parameters}]});
     }
     let mut body = match cfg.provider {
         Provider::OpenaiResponses => {
@@ -255,49 +402,100 @@ pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan:
                     item
                 })
                 .collect();
-            json!({"model":cfg.model,"instructions":prompt,"input":items,"stream":cfg.stream || plan,
-                "store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":session,
-                "tools":[{"type":"function","name":"bash","description":DESCRIPTION,"parameters":parameters}]})
+            let mut body = json!({"model":deployment(cfg),"instructions":prompt,"input":items,"stream":cfg.stream || plan,
+                "store":false,"include":["reasoning.encrypted_content"],
+                "parallel_tool_calls":cfg.request.parallel_tool_calls.unwrap_or(true),
+                "tools":[{"type":"function","name":"bash","description":tool_description(),"parameters":parameters}]});
+            if cfg.request.prompt_cache_key.unwrap_or(true) {
+                body["prompt_cache_key"] = json!(session);
+            }
+            if let Some(tier) = &cfg.request.service_tier {
+                body["service_tier"] = json!(tier);
+            }
+            let effort = cfg.reasoning_effort.as_deref().unwrap_or("medium");
+            body["reasoning"] = json!({"effort":effort});
+            if let Some(summary) = &cfg.request.reasoning_summary {
+                body["reasoning"]["summary"] = json!(summary);
+            }
+            body
         }
         Provider::OpenaiChat | Provider::Copilot => {
-            let mut messages = vec![json!({"role":"system","content":prompt})];
-            messages.extend_from_slice(items);
-            json!({"model":cfg.model,"messages":messages,"stream":cfg.stream,
-                "tools":[{"type":"function","function":{"name":"bash","description":DESCRIPTION,"parameters":parameters}}]})
+            return chat::request(cfg, items, prompt, parameters);
         }
         Provider::Anthropic => {
             let mut messages: Vec<Value> = Vec::new();
             for item in items {
+                let blocks: Vec<_> = array(&item["content"])
+                    .iter()
+                    .filter(|block| match block["type"].as_str() {
+                        Some("thinking") => {
+                            block["signature"].as_str().is_some_and(|s| !s.is_empty())
+                        }
+                        Some("redacted_thinking") => {
+                            block["data"].as_str().is_some_and(|s| !s.is_empty())
+                        }
+                        Some("text") => block["text"].as_str().is_some_and(|s| !s.is_empty()),
+                        _ => true,
+                    })
+                    .cloned()
+                    .collect();
+                if blocks.is_empty() {
+                    continue;
+                }
                 if let Some(last) = messages
                     .last_mut()
                     .filter(|last| last["role"] == item["role"])
                     .and_then(|last| last["content"].as_array_mut())
                 {
-                    last.extend_from_slice(array(&item["content"]));
+                    last.extend(blocks);
                 } else {
-                    messages.push(item.clone());
+                    messages.push(json!({"role":item["role"],"content":blocks}));
                 }
             }
-            json!({"model":cfg.model,"system":prompt,"messages":messages,"stream":cfg.stream,
-                "max_tokens":cfg.max_output_tokens.unwrap_or(8192),
-                "tools":[{"name":"bash","description":DESCRIPTION,"input_schema":parameters}]})
+            let model = cfg
+                .model
+                .find("claude-")
+                .map_or(cfg.model.as_str(), |at| &cfg.model[at..]);
+            let old_model = chat::starts(
+                model,
+                &[
+                    "claude-haiku-4-5",
+                    "claude-sonnet-4-5",
+                    "claude-opus-4-5",
+                    "claude-opus-4-1",
+                    "claude-opus-4-0",
+                    "claude-sonnet-4-0",
+                    "claude-3",
+                ],
+            );
+            let mut body = json!({"model":deployment(cfg),"system":prompt,"messages":messages,"stream":cfg.stream,
+                "max_tokens":cfg.max_output_tokens.unwrap_or(if old_model {64_000} else {128_000}),
+                "cache_control":{"type":"ephemeral"},
+                "tools":[{"name":"bash","description":tool_description(),"input_schema":parameters,
+                    "eager_input_streaming":true}]});
+            if !old_model {
+                let effort = cfg.reasoning_effort.as_deref().unwrap_or("medium");
+                if matches!(effort, "none" | "off") {
+                    body["thinking"] = json!({"type":"disabled"});
+                } else {
+                    body["thinking"] = json!({"type":"adaptive"});
+                    if cfg.request.reasoning_summary.is_some() {
+                        body["thinking"]["display"] = json!("summarized");
+                    }
+                    body["output_config"] = json!({"effort":effort});
+                }
+            }
+            if cfg.request.parallel_tool_calls == Some(false) {
+                body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+            }
+            body
         }
     };
-    if let Some(effort) = cfg.reasoning_effort.as_deref().filter(|e| *e != "none") {
-        match cfg.provider {
-            Provider::OpenaiResponses => body["reasoning"] = json!({"effort":effort}),
-            Provider::OpenaiChat | Provider::Copilot => body["reasoning_effort"] = json!(effort),
-            Provider::Anthropic => (),
-        }
-    }
-    if let Some(tokens) = cfg.max_output_tokens.filter(|_| !plan) {
-        match cfg.provider {
-            Provider::OpenaiResponses => body["max_output_tokens"] = json!(tokens),
-            Provider::OpenaiChat | Provider::Copilot => {
-                body["max_completion_tokens"] = json!(tokens)
-            }
-            Provider::Anthropic => (),
-        }
+    if let Some(tokens) = cfg
+        .max_output_tokens
+        .filter(|_| !plan && cfg.provider == Provider::OpenaiResponses)
+    {
+        body["max_output_tokens"] = json!(tokens);
     }
     if cfg.auth == Auth::Google && cfg.provider == Provider::Anthropic {
         crate::vertex::wire_body(body)
@@ -306,10 +504,23 @@ pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan:
     }
 }
 
-pub(crate) async fn send_copilot(home: &std::path::Path, body: Value) -> Result<Reply> {
-    let reply = crate::copilot::invoke(home, "call", body, |_| {}).await?;
+pub(crate) async fn send_copilot(
+    home: &std::path::Path,
+    body: Value,
+    mut on_delta: impl FnMut(Delta<'_>),
+) -> Result<Reply> {
+    let reply = crate::copilot::invoke(home, "call", body, |event| {
+        let mut data = event["data"].clone();
+        if let Some(fields) = data.as_object_mut() {
+            fields.insert("type".into(), event["event"].clone());
+            if let Some(delta) = responses_delta(&data) {
+                on_delta(delta);
+            }
+        }
+    })
+    .await?;
     if reply["refusal"].is_object() {
-        bail!("Copilot declined the request");
+        return Err(Refusal.into());
     }
     if !reply["output"].is_object() {
         bail!("Copilot returned no assistant message");
@@ -321,11 +532,13 @@ pub(crate) async fn send_copilot(home: &std::path::Path, body: Value) -> Result<
     )
 }
 
-pub async fn send(
+pub(crate) async fn send(
     http: &Client,
     cfg: &Config,
     credential: &Credential,
     body: &Value,
+    session: &str,
+    on_delta: impl FnMut(Delta<'_>),
 ) -> Result<Reply> {
     if cfg.provider == Provider::Copilot {
         bail!("Copilot must be reached through the SDK adapter");
@@ -369,6 +582,20 @@ pub async fn send(
             req = req.header("session_id", id.to_string());
         }
     }
+    if cfg.provider == Provider::OpenaiChat
+        && reqwest::Url::parse(&base)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .is_some_and(|host| chat::on_host(&host, "openrouter.ai"))
+    {
+        if let Some(id) = session
+            .rsplit('-')
+            .next()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        {
+            req = req.header("x-session-id", id.to_string());
+        }
+    }
     let resp = req.send().await.context("send model request")?;
     let status = resp.status();
     let retry_after = retry_header(resp.headers());
@@ -378,7 +605,10 @@ pub async fn send(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/event-stream"));
     if !status.is_success() {
-        let body = serde_json::from_slice(&bounded_body(resp).await?).unwrap_or(Value::Null);
+        let bytes = bounded_body(resp).await?;
+        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            json!({"message":String::from_utf8_lossy(&bytes).chars().take(2_000).collect::<String>()})
+        });
         return Err(ApiError {
             status: status.as_u16(),
             body,
@@ -387,7 +617,7 @@ pub async fn send(
         .into());
     }
     if sse || (resp.headers().get("content-type").is_none() && body["stream"] == true) {
-        let data = stream(resp, cfg.provider, retry_after).await?;
+        let data = stream(resp, cfg, retry_after, on_delta).await?;
         decode(cfg.provider, data)
     } else {
         let data =
@@ -476,16 +706,53 @@ fn append(target: &mut Value, delta: &Value) {
     }
 }
 
+fn stream_delta(provider: Provider, event: &Value) -> impl Iterator<Item = Delta<'_>> {
+    let (text, reasoning) = match provider {
+        Provider::OpenaiResponses => match responses_delta(event) {
+            Some(Delta::Text(text)) => (Some(text), None),
+            Some(Delta::Reasoning(text)) => (None, Some(text)),
+            None => (None, None),
+        },
+        Provider::OpenaiChat | Provider::Copilot => {
+            let delta = &event["choices"][0]["delta"];
+            (
+                delta["content"].as_str(),
+                delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str()),
+            )
+        }
+        Provider::Anthropic if event["type"] == "content_block_delta" => (
+            event["delta"]["text"].as_str(),
+            event["delta"]["thinking"].as_str(),
+        ),
+        Provider::Anthropic => (None, None),
+    };
+    text.filter(|s| !s.is_empty())
+        .map(Delta::Text)
+        .into_iter()
+        .chain(reasoning.filter(|s| !s.is_empty()).map(Delta::Reasoning))
+}
+
 impl Assembly {
-    fn event(&mut self, provider: Provider, data: &[u8], retry_after: Option<f64>) -> Result<()> {
+    fn event(
+        &mut self,
+        provider: Provider,
+        data: &[u8],
+        retry_after: Option<f64>,
+        on_delta: &mut impl FnMut(Delta<'_>),
+    ) -> Result<bool> {
         if data == b"[DONE]" {
             if provider.transcript() == Provider::OpenaiChat {
                 self.complete = true;
             }
-            return Ok(());
+            return Ok(true);
         }
-        let event: Value = serde_json::from_slice(data).context("invalid model stream event")?;
+        let event: Value = serde_json::from_slice(data).map_err(|_| StreamInterrupted)?;
         let kind = event["type"].as_str().unwrap_or_default();
+        if matches!(kind, "ping" | "keepalive" | "heartbeat") {
+            return Ok(false);
+        }
         if matches!(kind, "error" | "response.failed")
             || (event.get("error").is_some() && kind.is_empty())
         {
@@ -508,6 +775,7 @@ impl Assembly {
             .as_u64()
             .or_else(|| event["output_index"].as_u64())
             .unwrap_or(0);
+        stream_delta(provider, &event).for_each(on_delta);
         match provider {
             Provider::OpenaiResponses => match kind {
                 "response.output_item.done" => {
@@ -594,12 +862,12 @@ impl Assembly {
                 _ => (),
             },
         }
-        Ok(())
+        Ok(true)
     }
 
     fn finish(self, provider: Provider) -> Result<Value> {
         if !self.complete {
-            bail!("model stream ended before completion");
+            return Err(StreamInterrupted.into());
         }
         let output: Vec<_> = self.output.into_values().collect();
         Ok(match provider {
@@ -629,26 +897,40 @@ impl Assembly {
 
 async fn stream(
     response: reqwest::Response,
-    provider: Provider,
+    cfg: &Config,
     retry_after: Option<f64>,
+    mut on_delta: impl FnMut(Delta<'_>),
 ) -> Result<Value> {
+    let provider = cfg.provider;
     let mut sse = Sse::default();
     let mut assembly = Assembly::default();
     let mut stream = response.bytes_stream();
     let mut size = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+    let idle = cfg.stream_idle_timeout();
+    let mut deadline = Instant::now() + idle;
+    while let Some(chunk) = timeout_at(deadline, stream.next())
+        .await
+        .map_err(|_| StreamInterrupted)?
+    {
+        let chunk = chunk.map_err(|_| StreamInterrupted)?;
         size += chunk.len();
         if size > MAX_RESPONSE {
             bail!("model stream exceeded 32 MB");
         }
-        sse.push(&chunk, |event| assembly.event(provider, event, retry_after))?;
+        sse.push(&chunk, |event| {
+            if assembly.event(provider, event, retry_after, &mut on_delta)? {
+                deadline = Instant::now() + idle;
+            }
+            Ok(())
+        })?;
         if assembly.complete && provider != Provider::OpenaiChat {
             break;
         }
     }
     sse.push(b"\n\n", |event| {
-        assembly.event(provider, event, retry_after)
+        assembly
+            .event(provider, event, retry_after, &mut on_delta)
+            .map(|_| ())
     })?;
     assembly.finish(provider)
 }
@@ -695,6 +977,22 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
         usage: data["usage"].clone(),
         incomplete: false,
     };
+    if data["refusal"].is_object()
+        || data["stop_reason"] == "refusal"
+        || array(&data["output"]).iter().any(|item| {
+            array(&item["content"])
+                .iter()
+                .any(|block| block["type"] == "refusal")
+        })
+        || array(&data["choices"]).iter().any(|choice| {
+            choice["finish_reason"] == "content_filter"
+                || choice["message"]["refusal"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+        })
+    {
+        return Err(Refusal.into());
+    }
     match provider {
         Provider::OpenaiResponses => {
             if data["status"] == "failed" {

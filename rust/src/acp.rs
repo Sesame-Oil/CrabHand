@@ -76,8 +76,17 @@ impl Wire {
                 Some("assistant") => "agent_message_chunk",
                 _ => continue,
             };
+            let visible = |text| {
+                if kind == "user_message_chunk" {
+                    freehand_rs::instructions::user_text(text)
+                } else {
+                    text
+                }
+            };
             if let Some(text) = item["content"].as_str() {
-                self.queue.send(update(sid, text_chunk(kind, text))).await?;
+                self.queue
+                    .send(update(sid, text_chunk(kind, visible(text))))
+                    .await?;
             }
             for block in item["content"].as_array().into_iter().flatten() {
                 let content = match block["type"].as_str() {
@@ -100,7 +109,7 @@ impl Wire {
                         let Some(text) = block["text"].as_str() else {
                             continue;
                         };
-                        text_chunk(kind, text)
+                        text_chunk(kind, visible(text))
                     }
                     Some("input_image" | "image_url" | "image") if kind == "user_message_chunk" => {
                         let url = block["image_url"]
@@ -268,9 +277,33 @@ fn prompt(params: &Value) -> RpcResult<Prompt> {
     Ok(Prompt { text, images })
 }
 
-fn turn_update(event: &Value, tool: &mut Option<String>) -> Option<Value> {
+fn turn_update(event: &Value, tool: &mut Option<String>, streamed: &mut String) -> Option<Value> {
     let value = match event["type"].as_str()? {
-        "text" => text_chunk("agent_message_chunk", event["text"].as_str()?),
+        "model_call" => {
+            streamed.clear();
+            return None;
+        }
+        "text_delta" => {
+            let text = event["text"].as_str()?;
+            streamed.push_str(text);
+            text_chunk("agent_message_chunk", text)
+        }
+        "reasoning_delta" => text_chunk("agent_thought_chunk", event["text"].as_str()?),
+        "text" => {
+            let text = event["text"].as_str()?;
+            let rest = text.strip_prefix(streamed.as_str()).unwrap_or(text);
+            if rest.is_empty() {
+                return None;
+            }
+            text_chunk("agent_message_chunk", rest)
+        }
+        "retry" => text_chunk(
+            "agent_message_chunk",
+            &format!(
+                "\n[Retrying: {}]\n",
+                event["reason"].as_str().unwrap_or_default()
+            ),
+        ),
         "tool_start" => {
             let tid = uuid::Uuid::new_v4().to_string();
             *tool = Some(tid.clone());
@@ -286,6 +319,10 @@ fn turn_update(event: &Value, tool: &mut Option<String>) -> Option<Value> {
             let result = event["result"].as_str().unwrap_or_default();
             tool_result(&tid, result)
         }
+        "tool_output" => json!({"sessionUpdate":"tool_call_update","toolCallId":tool.as_ref()?,
+        "status":"in_progress","content":[{"type":"content","content":{
+            "type":"text","text":event["text"]
+        }}]}),
         _ => return None,
     };
     Some(value)
@@ -309,7 +346,7 @@ struct Active {
 struct Conversation {
     cwd: PathBuf,
     #[cfg(unix)]
-    mcp: crate::acp_mcp::Specs,
+    broker: Option<std::sync::Arc<crate::acp_mcp::Broker>>,
 }
 
 struct Server {
@@ -374,9 +411,7 @@ impl Server {
                     }
                     let session = Session::open(&self.home, selected).map_err(|_| BUSY)?;
                     #[cfg(unix)]
-                    let broker =
-                        crate::acp_mcp::Broker::start(self.http.clone(), conversation.mcp.clone())
-                            .map_err(|_| RpcError(-32000, "Could not start session MCP broker"))?;
+                    let broker = conversation.broker.clone();
                     self.start(
                         id.clone(),
                         session,
@@ -443,12 +478,20 @@ impl Server {
             let config = Config::new(
                 config::settings(&self.home).map_err(|_| INTERNAL)?,
                 self.overrides.clone(),
-                self.trusted,
+                self.trusted || config::project_trusted(&self.home, &cwd).map_err(|_| INTERNAL)?,
             )
-            .map_err(|_| INTERNAL)?;
+            .map_err(|_| INTERNAL)?
+            .interactive(true);
             Session::create(&self.home, cwd.clone(), config).map_err(|_| INTERNAL)?
         };
         let sid = session.info.id.clone();
+        #[cfg(unix)]
+        let broker = {
+            self.sessions.remove(&sid);
+            crate::acp_mcp::Broker::start(self.http.clone(), mcp, &session.dir)
+                .map_err(|_| RpcError(-32000, "Could not start session MCP broker"))?
+                .map(std::sync::Arc::new)
+        };
         if load {
             timeout(
                 Duration::from_secs(5),
@@ -463,7 +506,7 @@ impl Server {
             Conversation {
                 cwd,
                 #[cfg(unix)]
-                mcp,
+                broker,
             },
         );
         Ok(if load {
@@ -478,7 +521,7 @@ impl Server {
         id: Value,
         session: Session,
         prompt: Prompt,
-        #[cfg(unix)] broker: Option<crate::acp_mcp::Broker>,
+        #[cfg(unix)] broker: Option<std::sync::Arc<crate::acp_mcp::Broker>>,
     ) {
         let sid = session.info.id.clone();
         let (cancel, stop) = oneshot::channel();
@@ -499,9 +542,15 @@ impl Server {
         self.turns.spawn(async move {
             #[cfg(unix)]
             if let Some(broker) = &broker {
+                broker.active(true);
                 agent.session.acp_mcp = Some(broker.path.clone());
+                agent
+                    .session
+                    .acp_mcp_names
+                    .extend_from_slice(broker.names());
             }
             let mut tool = None;
+            let mut streamed = String::new();
             let text = commands::expand(
                 &home,
                 &agent.session.info.cwd,
@@ -515,7 +564,7 @@ impl Server {
                 .run_item(
                     Some((&text, user)),
                     |event| {
-                        if let Some(value) = turn_update(&event, &mut tool) {
+                        if let Some(value) = turn_update(&event, &mut tool, &mut streamed) {
                             wire.send(update(&sid, value));
                         }
                     },
@@ -526,6 +575,10 @@ impl Server {
                     },
                 )
                 .await;
+            #[cfg(unix)]
+            if let Some(broker) = &broker {
+                broker.active(false);
+            }
             if let Some(tid) = tool {
                 wire.send(update(
                     &sid,

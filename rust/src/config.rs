@@ -26,7 +26,7 @@ impl Provider {
 
     pub fn defaults(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::OpenaiResponses => (OPENAI_BASE, "gpt-6.2-sol", "OPENAI_API_KEY"),
+            Self::OpenaiResponses => (OPENAI_BASE, "gpt-6.1-sol", "OPENAI_API_KEY"),
             Self::OpenaiChat => (OPENAI_BASE, "gpt-6.2-sol", "OPENAI_API_KEY"),
             Self::Copilot => (crate::copilot::BASE, "auto", "COPILOT_GITHUB_TOKEN"),
             Self::Anthropic => (
@@ -84,6 +84,57 @@ pub struct Settings {
     pub max_turns: Option<usize>,
     pub max_output_tokens: Option<u64>,
     pub context_window: Option<usize>,
+    #[serde(flatten)]
+    pub request: RequestSettings,
+    #[serde(flatten)]
+    pub retry: RetrySettings,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettings,
+    pub gateway: Option<Gateway>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Gateway {
+    pub api_base: String,
+    pub anthropic_api_base: Option<String>,
+    pub api_key_env: Option<String>,
+    pub accounts: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RequestSettings {
+    pub service_tier: Option<String>,
+    pub reasoning_summary: Option<String>,
+    pub parallel_tool_calls: Option<bool>,
+    pub prompt_cache_key: Option<bool>,
+    pub keep_reasoning_items: Option<bool>,
+    pub send_reasoning: Option<serde_json::Value>,
+    pub request_extra: serde_json::Map<String, serde_json::Value>,
+    pub accounts: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RetrySettings {
+    pub request_max_retries: Option<u32>,
+    pub stream_max_retries: Option<u32>,
+    pub stream_idle_timeout_ms: Option<u64>,
+    pub unbounded_connection_retries: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RuntimeSettings {
+    pub progress_updates: Option<bool>,
+    pub status_line: Option<bool>,
+    pub max_cost_usd: Option<f64>,
+    pub pricing_per_token: Option<serde_json::Value>,
+    pub compaction: Option<crate::context::Compaction>,
+    pub shell_environment_policy: Option<crate::tool::Environment>,
+    pub tool_output_max_chars: Option<usize>,
+    pub image_max_bytes: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -107,15 +158,63 @@ pub struct Config {
     #[serde(default)]
     pub context_window: Option<usize>,
     pub trusted: bool,
+    #[serde(flatten)]
+    pub request: RequestSettings,
+    #[serde(flatten)]
+    pub retry: RetrySettings,
+    #[serde(flatten)]
+    pub runtime: RuntimeSettings,
 }
 
 impl Config {
+    pub fn interactive(mut self, defaults: bool) -> Self {
+        if defaults {
+            self.runtime.progress_updates.get_or_insert(true);
+            self.request
+                .reasoning_summary
+                .get_or_insert_with(|| "auto".into());
+        }
+        self
+    }
+
     pub fn new(mut settings: Settings, overrides: Settings, trusted: bool) -> Result<Self> {
         if overrides.provider.is_some() && overrides.provider != settings.provider {
             settings.api_base = None;
             settings.api_key_env = None;
             settings.model = None;
             settings.auth = None;
+            settings.request = RequestSettings::default();
+        }
+        if let Some(gateway) = settings
+            .gateway
+            .as_ref()
+            .filter(|gateway| overrides.provider.is_none() && !gateway.api_base.is_empty())
+        {
+            let model = overrides
+                .model
+                .as_ref()
+                .or(settings.model.as_ref())
+                .map(String::as_str)
+                .unwrap_or("gpt-6.1-sol");
+            let base = gateway.api_base.trim_end_matches('/');
+            let (provider, base) = if model.contains("claude-") {
+                (
+                    Provider::Anthropic,
+                    gateway
+                        .anthropic_api_base
+                        .as_deref()
+                        .unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(base)),
+                )
+            } else if model.contains("gemini-") {
+                (Provider::OpenaiChat, base)
+            } else {
+                (Provider::OpenaiResponses, base)
+            };
+            settings.provider = Some(provider);
+            settings.api_base = Some(base.into());
+            settings.api_key_env = gateway.api_key_env.clone().filter(|name| !name.is_empty());
+            settings.auth = Some(Auth::ApiKey);
+            settings.request.accounts.clone_from(&gateway.accounts);
         }
         let provider = overrides.provider.or(settings.provider).unwrap_or_default();
         let (base, model, key) = provider.defaults();
@@ -134,7 +233,10 @@ impl Config {
                 .or(settings.api_key_env)
                 .unwrap_or_else(|| key.into()),
             auth: overrides.auth.or(settings.auth).unwrap_or_default(),
-            reasoning_effort: overrides.reasoning_effort.or(settings.reasoning_effort),
+            reasoning_effort: overrides
+                .reasoning_effort
+                .or(settings.reasoning_effort)
+                .or_else(|| Some("high".into())),
             auto_resume_usage_limit: overrides
                 .auto_resume_usage_limit
                 .or(settings.auto_resume_usage_limit)
@@ -151,6 +253,9 @@ impl Config {
             max_output_tokens: settings.max_output_tokens,
             context_window: settings.context_window,
             trusted,
+            request: settings.request,
+            retry: settings.retry,
+            runtime: settings.runtime,
         };
         config.validate()?;
         Ok(config)
@@ -189,6 +294,13 @@ impl Config {
         {
             bail!("retry_budget_s must be non-negative and finite");
         }
+        if self
+            .runtime
+            .max_cost_usd
+            .is_some_and(|x| !x.is_finite() || x < 0.0)
+        {
+            bail!("max_cost_usd must be non-negative and finite");
+        }
         Ok(())
     }
 
@@ -199,8 +311,8 @@ impl Config {
         match self.mid_turn_steering {
             SteeringSetting::Set(v) => v,
             SteeringSetting::Mode(SteeringMode::On) => true,
-            SteeringSetting::Mode(SteeringMode::Off) | SteeringSetting::Unset => false,
-            SteeringSetting::Mode(SteeringMode::Auto) => {
+            SteeringSetting::Mode(SteeringMode::Off) => false,
+            SteeringSetting::Mode(SteeringMode::Auto) | SteeringSetting::Unset => {
                 let model = self
                     .model
                     .rsplit('/')
@@ -222,6 +334,12 @@ impl Config {
         self.provider == Provider::OpenaiResponses
             && self.api_base.trim_end_matches('/') == OPENAI_BASE
     }
+
+    pub fn stream_idle_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.retry.stream_idle_timeout_ms.unwrap_or(300_000).max(1),
+        )
+    }
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -237,6 +355,14 @@ pub fn home() -> Result<PathBuf> {
 pub fn settings(home: &std::path::Path) -> Result<Settings> {
     serde_json::from_value(serde_json::Value::Object(document(home)?))
         .with_context(|| format!("read {}", home.join("config.json").display()))
+}
+
+pub fn project_trusted(home: &std::path::Path, cwd: &std::path::Path) -> Result<bool> {
+    let project = crate::commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
+    Ok(document(home)?
+        .get("projects")
+        .and_then(|projects| projects.get(project.to_string_lossy().as_ref()))
+        .is_some_and(|value| value == "trusted"))
 }
 
 pub fn document(home: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>> {

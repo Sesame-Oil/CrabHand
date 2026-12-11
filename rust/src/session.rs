@@ -78,6 +78,14 @@ pub struct Info {
     pub title: Option<String>,
     #[serde(default)]
     pub unfinished: bool,
+    #[serde(default)]
+    pub usage: crate::usage::Total,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript_hash: Option<String>,
 }
 
 pub struct Session {
@@ -87,6 +95,8 @@ pub struct Session {
     pub items: Vec<Value>,
     pub prompt: String,
     pub acp_mcp: Option<PathBuf>,
+    pub acp_mcp_names: Vec<String>,
+    pub(crate) transcript_backup: Option<Vec<Value>>,
     _lock: File,
 }
 
@@ -101,7 +111,15 @@ fn lock(dir: &Path) -> Result<File> {
 }
 
 pub fn list(home: &Path, cwd: Option<&Path>) -> Result<Vec<Info>> {
-    let dirs = match fs::read_dir(root(home)) {
+    list_directory(&root(home), cwd)
+}
+
+pub fn trash_list(home: &Path) -> Result<Vec<Info>> {
+    list_directory(&home.join("rust-trash"), None)
+}
+
+fn list_directory(root: &Path, cwd: Option<&Path>) -> Result<Vec<Info>> {
+    let dirs = match fs::read_dir(root) {
         Ok(dirs) => dirs,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err.into()),
@@ -146,29 +164,25 @@ pub fn find(home: &Path, cwd: &Path, id: Option<&str>) -> Result<Info> {
 }
 
 impl Session {
-    pub fn create(home: &Path, cwd: PathBuf, config: Config) -> Result<Self> {
+    pub fn create(home: &Path, cwd: PathBuf, mut config: Config) -> Result<Self> {
+        if config.context_window.is_none() {
+            config.context_window = crate::models::context_window(home, &config.model);
+        }
         let id = format!("{}-{}", now() as u64, Uuid::new_v4().simple());
         let dir = root(home).join(&id);
         private_dir(&dir)?;
         let lock = lock(&dir)?;
-        let mut prompt = include_str!("../../src/freehand/prompt.md")
+        let image_part = match config.provider.transcript() {
+            crate::config::Provider::Anthropic => "an image block",
+            crate::config::Provider::OpenaiChat => "an image_url part",
+            _ => "an input_image part",
+        };
+        let prompt = include_str!("../../src/freehand/prompt.md")
             .replace(
                 "{transcript_path}",
                 &dir.join("transcript.json").display().to_string(),
             )
-            .replace("{image_part}", "an input_image part");
-        if config.trusted {
-            for file in ["AGENTS.md", "CLAUDE.md"] {
-                match fs::read_to_string(cwd.join(file)) {
-                    Ok(text) => {
-                        prompt.push_str(&format!("\n## Project instructions ({file})\n\n{text}\n"));
-                        break;
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(err).with_context(|| format!("read {file}")),
-                }
-            }
-        }
+            .replace("{image_part}", image_part);
         let info = Info {
             id,
             cwd,
@@ -178,6 +192,10 @@ impl Session {
             calls: 0,
             title: None,
             unfinished: false,
+            usage: crate::usage::Total::default(),
+            pinned: false,
+            archived: false,
+            transcript_hash: None,
         };
         write_json(&dir.join("config.json"), &config)?;
         write_atomic(&dir.join("prompt.md"), prompt.as_bytes())?;
@@ -188,6 +206,8 @@ impl Session {
             items: vec![],
             prompt,
             acp_mcp: None,
+            acp_mcp_names: Vec::new(),
+            transcript_backup: None,
             _lock: lock,
         };
         session.save()?;
@@ -197,11 +217,23 @@ impl Session {
     pub fn open(home: &Path, selected: Info) -> Result<Self> {
         let dir = root(home).join(selected.id);
         let lock = lock(&dir)?;
-        let info = serde_json::from_slice(&fs::read(dir.join("session.json"))?)?;
+        let info: Info = serde_json::from_slice(&fs::read(dir.join("session.json"))?)?;
         let config: Config = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
         config.validate()?;
         let prompt = fs::read_to_string(dir.join("prompt.md"))?;
         let items = read_items(&dir)?;
+        let transcript_backup = if let Some(expected) = &info.transcript_hash {
+            let actual = fingerprint(&json!(items))?;
+            if *expected != actual {
+                fs::read(dir.join("transcript.last_good.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice(&raw).ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Self {
             dir,
             info,
@@ -209,22 +241,91 @@ impl Session {
             items,
             prompt,
             acp_mcp: None,
+            acp_mcp_names: Vec::new(),
+            transcript_backup,
             _lock: lock,
         })
     }
 
     pub fn save(&mut self) -> Result<()> {
         self.info.updated = now();
-        write_json(
-            &self.dir.join("transcript.json"),
-            &json!({"items": self.items}),
-        )?;
+        let transcript = json!({"items": self.items});
+        self.info.transcript_hash = Some(fingerprint(&transcript["items"])?);
+        write_json(&self.dir.join("transcript.json"), &transcript)?;
         write_json(&self.dir.join("session.json"), &self.info)
     }
 
-    pub fn reload_items(&mut self) -> Result<()> {
-        self.items = read_items(&self.dir)?;
+    pub fn save_config(&self) -> Result<()> {
+        write_json(&self.dir.join("config.json"), &self.config)
+    }
+
+    pub fn user_boundary(&self, turn: usize) -> Option<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| crate::context::user_start(item))
+            .nth(turn)
+            .map(|(index, _)| index)
+    }
+
+    pub fn home(&self) -> &Path {
+        self.dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("session path belongs to a Freehand home")
+    }
+
+    pub fn fork_at(&self, len: usize) -> Result<Self> {
+        let mut copy = Self::create(self.home(), self.info.cwd.clone(), self.config.clone())?;
+        let result = (|| -> Result<()> {
+            copy.items = self
+                .items
+                .get(..len)
+                .context("invalid fork point")?
+                .to_vec();
+            copy.info.title = self
+                .info
+                .title
+                .as_ref()
+                .map(|title| format!("{title} (fork)"));
+            copy.info.status = "idle".into();
+            copy.save()
+        })();
+        if let Err(error) = result {
+            let dir = copy.dir.clone();
+            drop(copy);
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+        Ok(copy)
+    }
+
+    pub fn trash(self) -> Result<()> {
+        let trash = self.home().join("rust-trash");
+        private_dir(&trash)?;
+        write_atomic(&self.dir.join(".trashed-at"), b"")?;
+        fs::rename(&self.dir, trash.join(&self.info.id))?;
         Ok(())
+    }
+
+    pub fn request_trace(&self, call: usize, body: &Value, purpose: &str) -> Result<()> {
+        let fingerprint = fingerprint(body)?;
+        self.trace(&json!({"type":"request","call":call,"body":body,"purpose":purpose,"sha256":fingerprint}))
+    }
+
+    pub fn reload_items(&mut self) -> Result<()> {
+        let items = read_items(&self.dir)?;
+        if items != self.items {
+            self.transcript_backup
+                .get_or_insert_with(|| std::mem::take(&mut self.items));
+            self.items = items;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accept_items(&mut self) -> Result<()> {
+        self.transcript_backup = None;
+        write_json(&self.dir.join("transcript.last_good.json"), &self.items)
     }
 
     pub fn trace(&self, value: &Value) -> Result<()> {
@@ -236,6 +337,28 @@ impl Session {
         file.write_all(b"\n")?;
         Ok(())
     }
+}
+
+pub fn restore_trashed(home: &Path, id: &str) -> Result<()> {
+    let info = trash_list(home)?
+        .into_iter()
+        .find(|row| row.id == id)
+        .context("no matching trashed Rust session")?;
+    let former = home.join("rust-trash").join(&info.id);
+    let _lock = lock(&former)?;
+    let target = root(home);
+    private_dir(&target)?;
+    anyhow::ensure!(
+        !target.join(id).exists(),
+        "there is already a Rust session with this ID"
+    );
+    fs::rename(former, target.join(id))?;
+    Ok(())
+}
+
+pub fn fingerprint(body: &Value) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(body)?)))
 }
 
 pub fn read_items(dir: &Path) -> Result<Vec<Value>> {

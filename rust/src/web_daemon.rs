@@ -17,6 +17,37 @@ use tokio::time::{Instant, sleep};
 struct Endpoint {
     url: String,
     backend: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stale: bool,
+}
+
+#[derive(Deserialize)]
+struct Health {
+    #[serde(default)]
+    build: String,
+    busy: bool,
+}
+
+pub fn build() -> &'static str {
+    static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        if let Ok(value) = env::var("FREEHAND_RUST_WEB_BUILD") {
+            return value;
+        }
+        let identity = env::current_exe()
+            .ok()
+            .and_then(|path| path.metadata().ok())
+            .and_then(|metadata| {
+                let value = metadata
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some(format!("{}-{}", metadata.len(), value.as_nanos()))
+            })
+            .unwrap_or_default();
+        format!("{}-{identity}", env!("CARGO_PKG_VERSION"))
+    })
 }
 
 fn root(home: &Path, cwd: &Path) -> PathBuf {
@@ -38,12 +69,13 @@ pub fn publish(home: &Path, cwd: &Path, url: String) -> Result<PathBuf> {
         &Endpoint {
             url,
             backend: "rust".into(),
+            stale: false,
         },
     )?;
     Ok(filename)
 }
 
-async fn read(folder: &Path, client: &Client) -> Option<Endpoint> {
+async fn read(folder: &Path, client: &Client) -> Option<(Endpoint, Url, String, Health)> {
     let endpoint: Endpoint =
         serde_json::from_slice(&fs::read(folder.join("endpoint.json")).ok()?).ok()?;
     if endpoint.backend != "rust" {
@@ -62,17 +94,21 @@ async fn read(folder: &Path, client: &Client) -> Option<Endpoint> {
     let token = url
         .query_pairs()
         .find(|(k, v)| k == "token" && v.len() == 64)?
-        .1;
+        .1
+        .into_owned();
     let ping = url.join("api/ping").ok()?;
-    client
+    let health = client
         .get(ping)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .send()
         .await
         .ok()?
         .error_for_status()
+        .ok()?
+        .json()
+        .await
         .ok()?;
-    Some(endpoint)
+    Some((endpoint, url, token, health))
 }
 
 pub async fn start(home: &Path, cwd: &Path) -> Result<()> {
@@ -96,9 +132,31 @@ pub async fn start(home: &Path, cwd: &Path) -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_millis(350))
         .build()?;
-    if let Some(endpoint) = read(&folder, &client).await {
-        println!("{}", serde_json::to_string(&endpoint)?);
-        return Ok(());
+    if let Some((mut endpoint, url, token, health)) = read(&folder, &client).await {
+        if health.build == build() || health.busy {
+            endpoint.stale = health.build != build();
+            println!("{}", serde_json::to_string(&endpoint)?);
+            return Ok(());
+        }
+        let accepted = client
+            .post(url.join("api/shutdown")?)
+            .bearer_auth(token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success());
+        if !accepted {
+            endpoint.stale = true;
+            println!("{}", serde_json::to_string(&endpoint)?);
+            return Ok(());
+        }
+        while Instant::now() < until && read(&folder, &client).await.is_some() {
+            sleep(Duration::from_millis(60)).await;
+        }
+        ensure!(
+            Instant::now() < until,
+            "previous Rust web service did not shut down"
+        );
     }
     let args = env::args_os().skip(1).map(|arg| {
         if arg == OsStr::new("--background") {
@@ -114,9 +172,11 @@ pub async fn start(home: &Path, cwd: &Path) -> Result<()> {
         .stderr(Stdio::null())
         .spawn_detached()?;
     while Instant::now() < until {
-        if let Some(endpoint) = read(&folder, &client).await {
-            println!("{}", serde_json::to_string(&endpoint)?);
-            return Ok(());
+        if let Some((endpoint, _, _, health)) = read(&folder, &client).await {
+            if health.build == build() {
+                println!("{}", serde_json::to_string(&endpoint)?);
+                return Ok(());
+            }
         }
         ensure!(child.try_wait()?.is_none(), "Rust web server did not start");
         sleep(Duration::from_millis(60)).await;

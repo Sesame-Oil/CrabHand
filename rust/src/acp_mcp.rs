@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},
-    sync::Mutex,
+    sync::{Mutex, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -122,13 +122,20 @@ pub struct Broker {
     root: PathBuf,
     pub path: PathBuf,
     task: JoinHandle<()>,
+    active: watch::Sender<bool>,
+    names: Vec<String>,
+    _lease: fs::File,
 }
 
 impl Broker {
-    pub fn start(http: Client, specs: Specs) -> Result<Option<Self>> {
+    pub fn start(http: Client, specs: Specs, directory: &Path) -> Result<Option<Self>> {
         if specs.is_empty() {
             return Ok(None);
         }
+        let lease = session::private_file(&directory.join("acp.lock"), false)?;
+        fs2::FileExt::try_lock_exclusive(&lease)
+            .context("this session is connected to another editor")?;
+        let names = specs.keys().cloned().collect();
         let root = Path::new("/tmp").join(format!("freehand-rs-acp-{}", Uuid::new_v4().simple()));
         let mut create = fs::DirBuilder::new();
         use std::os::unix::fs::DirBuilderExt;
@@ -149,6 +156,7 @@ impl Broker {
             .map(|(name, spec)| (name, (spec, Mutex::new(None))))
             .collect();
         let slots = Arc::new(slots);
+        let (active, state) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut requests = JoinSet::new();
             loop {
@@ -156,23 +164,34 @@ impl Broker {
                     _ = requests.join_next(), if !requests.is_empty() => {},
                     connection = listener.accept() => {
                         let Ok((stream, _)) = connection else { break; };
-                        if requests.len() >= 16 { continue; }
-                        requests.spawn(handle(stream, slots.clone(), http.clone()));
+                        if requests.len() >= 16 || !*state.borrow() { continue; }
+                        requests.spawn(handle(stream, slots.clone(), http.clone(), state.clone()));
                     }
                 }
             }
         });
-        Ok(Some(Self { root, path, task }))
+        Ok(Some(Self {
+            root,
+            path,
+            task,
+            active,
+            names,
+            _lease: lease,
+        }))
     }
 
-    pub fn stop(&self) {
-        self.task.abort();
+    pub fn active(&self, value: bool) {
+        self.active.send_replace(value);
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
 }
 
 impl Drop for Broker {
     fn drop(&mut self) {
-        self.stop();
+        self.task.abort();
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(&self.root);
     }
@@ -180,7 +199,15 @@ impl Drop for Broker {
 
 type Slots = BTreeMap<String, (Spec, Mutex<Option<Connection>>)>;
 
-async fn handle(mut stream: UnixStream, slots: Arc<Slots>, http: Client) {
+async fn handle(
+    mut stream: UnixStream,
+    slots: Arc<Slots>,
+    http: Client,
+    mut active: watch::Receiver<bool>,
+) {
+    if !*active.borrow_and_update() {
+        return;
+    }
     let Ok(Ok(message)) = timeout(
         Duration::from_secs(5),
         crate::mcp_persistent::receive(&mut stream),
@@ -191,6 +218,7 @@ async fn handle(mut stream: UnixStream, slots: Arc<Slots>, http: Client) {
     };
     let mut leftover = [0; 1];
     let answer = tokio::select! {
+        _ = active.changed() => return,
         _ = stream.read(&mut leftover) => return,
         reply = dispatch(&message, &slots, http) => match reply {
             Ok(result) => json!({"result":result}),

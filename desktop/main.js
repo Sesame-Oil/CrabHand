@@ -175,8 +175,7 @@ function buildMenu() {
       { label: "Open Folder…", accelerator: "CmdOrCtrl+O",
         click: async () => {
           const folder = await pickFolder();
-          if (folder && serviceRust) await restartService(false).catch(() => {});
-          else if (folder) tell("folder", folder);
+          if (folder) tell("folder", folder);
         } },
       { label: "Go Anywhere…", accelerator: accelerator("switcher", "Mod+K"), click: () => tell("find") },
       ...(mac ? [] : [{ type: "separator" }, settings, { type: "separator" }, { role: "quit" }]),

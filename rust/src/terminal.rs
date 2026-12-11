@@ -17,7 +17,7 @@ use serde_json::Value;
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{
@@ -131,6 +131,10 @@ impl Composer {
         self.cursor = 0;
         self.chars.drain(..).collect()
     }
+    fn set(&mut self, text: &str) {
+        self.take();
+        self.insert(text.chars());
+    }
     fn view(&self, columns: usize) -> (String, usize) {
         let mut start = self.cursor;
         let mut cursor_column = 0;
@@ -151,6 +155,7 @@ struct View {
     dirty: bool,
     status: String,
     live: String,
+    thinking: bool,
 }
 
 impl View {
@@ -169,6 +174,7 @@ impl View {
             dirty: true,
             status: "Ready".into(),
             live: String::new(),
+            thinking: settings(agent.session.home())["show_thinking"] == "full",
         };
         view.add("/help for commands · Ctrl+C cancels · Page Up/Down scrolls");
         for item in agent
@@ -186,11 +192,15 @@ impl View {
                 _ => continue,
             };
             if let Some(text) = item["content"].as_str() {
-                view.add(&format!("{role}: {text}"));
+                if let Some(text) = crate::interactive::visible(role, text) {
+                    view.add(&text);
+                }
             }
             for part in item["content"].as_array().into_iter().flatten() {
                 if let Some(text) = part["text"].as_str() {
-                    view.add(&format!("{role}: {text}"));
+                    if let Some(text) = crate::interactive::visible(role, text) {
+                        view.add(&text);
+                    }
                 }
             }
         }
@@ -227,7 +237,28 @@ impl View {
                 self.live.clear();
                 self.status("Waiting for model…");
             }
-            Some("tool_start") => self.status("Running Bash…"),
+            Some("tool_start") => {
+                self.live.clear();
+                self.status(
+                    event["args"]["description"]
+                        .as_str()
+                        .unwrap_or("Running Bash…"),
+                );
+            }
+            Some("tool_output") => {
+                if self.live.len() < 64_000 {
+                    self.live
+                        .push_str(&clean(event["text"].as_str().unwrap_or_default()));
+                    self.dirty = true;
+                }
+            }
+            Some("reasoning_delta") if self.thinking => {
+                if self.live.len() < 64_000 {
+                    self.live
+                        .push_str(&clean(event["text"].as_str().unwrap_or_default()));
+                    self.dirty = true;
+                }
+            }
             Some("tool_end") => self.add(event["result"].as_str().unwrap_or_default()),
             Some("retry") => self.status(&format!("Retrying in {}s…", event["wait_s"])),
             Some("transport_fallback") => self.add(event["reason"].as_str().unwrap_or_default()),
@@ -319,7 +350,7 @@ fn begin(
     output: mpsc::Sender<Value>,
 ) -> Active {
     let (cancel, stop) = oneshot::channel();
-    let (steer, steering) = Steering::channel(&agent.session.config);
+    let (steer, steering) = Steering::interactive(&agent.session.config);
     let handle = tokio::spawn(async move {
         let result = agent
             .run_steerable(
@@ -336,16 +367,73 @@ fn begin(
     Active {
         handle,
         cancel: Some(cancel),
-        steer,
+        steer: Some(steer),
     }
 }
 
-pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Result<()> {
+fn settings(home: &Path) -> Value {
+    freehand_rs::config::document(home)
+        .map(Value::Object)
+        .unwrap_or_default()
+}
+
+fn command_history(home: &Path, cwd: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    home.join("rust-history").join(format!(
+        "{:x}.json",
+        Sha256::digest(cwd.as_os_str().as_encoded_bytes())
+    ))
+}
+
+fn history_append(path: &Path, value: &str) -> Result<()> {
+    let root = path.parent().context("history directory")?;
+    freehand_rs::session::private_dir(root)?;
+    let lock = freehand_rs::session::private_file(&path.with_extension("lock"), false)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let mut history = history_read(path);
+    if history.last().is_some_and(|previous| previous == value) {
+        return Ok(());
+    }
+    if history.len() >= 300 {
+        history.remove(0);
+    }
+    history.push(value.into());
+    freehand_rs::session::write_json(path, &history)
+}
+
+fn history_read(path: &Path) -> Vec<String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+pub async fn run(
+    home: PathBuf,
+    agent: Agent,
+    mut images: Vec<PathBuf>,
+    initial: Option<String>,
+) -> Result<()> {
     let mut screen = Screen::enter()?;
     let mut view = View::new(&agent);
     let mut agent = Some(agent);
     let mut active: Option<Active> = None;
     let (tx, mut rx) = mpsc::channel(128);
+    if let Some(initial) = initial {
+        view.add(&format!("You: {initial}"));
+        if let Some(agent) = agent.take() {
+            active = Some(begin(
+                agent,
+                Some(initial),
+                std::mem::take(&mut images),
+                tx.clone(),
+            ));
+        }
+    }
+    let mut history_at = 0;
+    let mut vim = settings(&home)["editor_mode"] == "vim";
+    let mut insert = !vim;
+    let mut queued = VecDeque::new();
     let mut tick = interval(Duration::from_millis(30));
     loop {
         view.draw(&mut screen)?;
@@ -361,7 +449,15 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                 while let Ok(event) = rx.try_recv() { view.on_event(event); }
                 let (completed, result) = result?;
                 agent = Some(completed);
-                if let Err(error) = result { view.add(&format!("Error: {error:#}")); }
+                if let Err(error) = result {
+                    view.add(&format!("Error: {error:#}"));
+                    if view.input.chars.is_empty() {
+                        view.input.set(&std::mem::take(&mut queued).into_iter().collect::<Vec<_>>().join("\n"));
+                    }
+                } else if let Some(text) = queued.pop_front() {
+                    view.add(&format!("You: {text}"));
+                    active = Some(begin(agent.take().unwrap(), Some(text), Vec::new(), tx.clone()));
+                }
                 view.live.clear();
                 view.status("Ready");
             }
@@ -380,6 +476,17 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                 let KeyEvent { code, modifiers, .. } = key;
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                 match code {
+                    KeyCode::Esc if vim => { insert = false; view.status("Vim normal"); }
+                    KeyCode::Char('i') if vim && !insert && !ctrl => { insert = true; view.status("Vim insert"); }
+                    KeyCode::Char('h') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Left); }
+                    KeyCode::Char('l') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Right); }
+                    KeyCode::Char('x') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Delete); }
+                    KeyCode::Char('u') if ctrl && active.is_some() => {
+                        if let Some(text) = queued.pop_back() {
+                            view.input.set(&text);
+                            view.status("Queued message withdrawn");
+                        }
+                    }
                     KeyCode::Char('c') if ctrl => {
                         if let Some(cancel) = active.as_mut().and_then(|job| job.cancel.take()) {
                             let _ = cancel.send(());
@@ -392,8 +499,30 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                         view.dirty = true;
                     }
                     KeyCode::PageDown => { view.scroll = view.scroll.saturating_sub(10); view.dirty = true; }
+                    KeyCode::Up | KeyCode::Down if active.is_none() => {
+                        if let Some(current) = agent.as_ref() {
+                            let history = history_read(&command_history(&home, &current.session.info.cwd));
+                            if code == KeyCode::Up { history_at = (history_at + 1).min(history.len()); }
+                            else { history_at = history_at.saturating_sub(1); }
+                            let text = history.iter().rev().nth(history_at.saturating_sub(1))
+                                .filter(|_| history_at > 0).map(String::as_str).unwrap_or_default();
+                            view.input.set(text);
+                            view.dirty = true;
+                        }
+                    }
                     KeyCode::Enter => {
+                        if modifiers.contains(KeyModifiers::SHIFT) {
+                            view.input.insert(['\n']); view.dirty = true; continue;
+                        }
                         if let Some(job) = &active {
+                            if ctrl {
+                                let text = view.input.take();
+                                if !text.trim().is_empty() {
+                                    view.add(&format!("Queued: {}", text.trim()));
+                                    queued.push_back(text);
+                                }
+                                continue;
+                            }
                             if let Some(steer) = &job.steer {
                                 let text: String = view.input.chars.iter().collect();
                                 if !text.trim().is_empty() && steer.try_send(text.trim().to_owned()).is_ok() {
@@ -404,16 +533,31 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                             }
                             continue;
                         }
-                        let Some(current) = agent.as_ref() else { continue; };
+                        let Some(current) = agent.as_mut() else { continue; };
                         let input = view.input.take();
                         let text = input.trim();
                         view.scroll = 0;
                         view.dirty = true;
+                        history_at = 0;
+                        if !text.is_empty() {
+                            let path = command_history(&home, &current.session.info.cwd);
+                            if let Err(error) = history_append(&path, text) { view.status(&error.to_string()); }
+                        }
                         match text {
                             "" => (),
                             "/quit" | "/exit" => break,
                             "/help" => {
-                                view.add("/retry · /diff · /undo · /skills · /quit\nCtrl+C cancels · Ctrl+D exits");
+                                view.add("/model · /effort · /resume · /rename · /fork · /new · /context · /usage\n\
+                                    /mcp · /thinking · /theme · /copy · /export · /vim · /diff · /undo · /skills\n\
+                                    /retry · /quit · Ctrl+Enter queues · Ctrl+U withdraws · Ctrl+C cancels");
+                            }
+                            "/vim" => {
+                                vim = !vim; insert = !vim;
+                                freehand_rs::config::edit_document(&home, |data| {
+                                    data.insert("editor_mode".into(), serde_json::json!(if vim { "vim" } else { "emacs" }));
+                                    Ok(())
+                                })?;
+                                view.status(if vim { "Vim normal" } else { "Emacs" });
                             }
                             "/skills" => {
                                 let cwd = &current.session.info.cwd;
@@ -435,6 +579,24 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                                 active = Some(begin(agent.take().unwrap(), None, Vec::new(), tx.clone()));
                             }
                             _ => {
+                                let old = current.session.info.id.clone();
+                                if text == "/context" {
+                                    drop(screen);
+                                    let result = crate::interactive::command(current, text).await;
+                                    screen = Screen::enter()?;
+                                    view.add(&result.unwrap_or_else(|error| Some(error.to_string())).unwrap_or_default());
+                                    continue;
+                                }
+                                match crate::interactive::command(current, text).await {
+                                    Ok(Some(response)) => {
+                                        if old != current.session.info.id { view = View::new(current); }
+                                        view.thinking = settings(&home)["show_thinking"] == "full";
+                                        view.add(&response);
+                                        continue;
+                                    }
+                                    Err(error) => { view.add(&error.to_string()); continue; }
+                                    Ok(None) => ()
+                                }
                                 let prompt = commands::expand(&home, &current.session.info.cwd,
                                     current.session.config.trusted, text).unwrap_or_else(|| text.to_owned());
                                 view.add(&format!("You: {text}"));
@@ -444,7 +606,7 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                             }
                         }
                     }
-                    _ if !ctrl => { view.dirty |= view.input.edit(code); }
+                    _ if !ctrl && insert => { view.dirty |= view.input.edit(code); }
                     _ => (),
                 }
             }

@@ -6,11 +6,17 @@ on:
     paths:
       - 'rust/**'
       - 'src/freehand/prompt.md'
+      - 'src/freehand/model-metadata.json'
+      - 'src/freehand/web/md.js'
+      - 'src/freehand/web/terminal.js'
       - '.github/workflows/rust-ci.yml'
   pull_request:
     paths:
       - 'rust/**'
       - 'src/freehand/prompt.md'
+      - 'src/freehand/model-metadata.json'
+      - 'src/freehand/web/md.js'
+      - 'src/freehand/web/terminal.js'
       - '.github/workflows/rust-ci.yml'
   workflow_dispatch:
 
@@ -43,3 +49,15 @@ jobs:
       - name: Check Windows compilation
         if: runner.os == 'Windows'
         run: cargo check --locked --all-targets
+      - name: Build distributable binary
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo build --release --locked
+      - name: Upload native binary
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: freehand-rs-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            rust/target/release/freehand-rs
+            rust/target/release/freehand-rs.exe
+          if-no-files-found: error

@@ -1,9 +1,13 @@
 mod acp;
 #[cfg(unix)]
 mod acp_mcp;
+mod interactive;
+mod maintenance;
 mod mcp_cli;
 #[cfg(unix)]
 mod mcp_persistent;
+#[cfg(unix)]
+mod pty;
 mod terminal;
 mod web;
 mod web_daemon;
@@ -16,6 +20,7 @@ use freehand_rs::{
     auth::{self, Store},
     commands,
     config::{self, Auth, Config, Provider, Settings},
+    services,
     session::{self, Session},
     snapshots,
 };
@@ -49,8 +54,10 @@ struct Args {
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     latest: bool,
     /// Open a Rust session by its ID or unique prefix.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", num_args=0..=1, default_missing_value = "")]
     resume: Option<String>,
+    #[arg(long, visible_alias = "fork-session", requires = "resume")]
+    fork: bool,
     /// Retry the unfinished turn without appending a new prompt.
     #[arg(long, group = "headless")]
     resume_pending: bool,
@@ -82,6 +89,8 @@ struct Args {
     /// Attach an image to the first message; can be repeated.
     #[arg(long, value_name = "FILE")]
     image: Vec<PathBuf>,
+    #[arg(value_name = "MESSAGE", conflicts_with = "headless")]
+    initial: Option<String>,
     #[command(subcommand)]
     command: Option<Action>,
 }
@@ -90,8 +99,16 @@ struct Args {
 enum Action {
     /// Sign in with ChatGPT, save an API key, or configure Google Vertex AI.
     Login {
-        #[arg(value_parser = ["openai", "anthropic", "vertex", "vertex-claude", "copilot"])]
-        api_key: Option<String>,
+        #[arg(value_name = "SERVICE", default_value = "chatgpt")]
+        service: String,
+        #[arg(long)]
+        key_env: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        resource: Option<String>,
+        #[arg(long)]
+        deployment: Option<String>,
         /// Google Cloud project ID for vertex or vertex-claude.
         #[arg(long)]
         project: Option<String>,
@@ -107,14 +124,16 @@ enum Action {
         /// Permit the Copilot SDK to save the sign-in in its local credential file.
         #[arg(long)]
         allow_plaintext: bool,
-        /// Make the Copilot connection the default for new sessions.
+        /// Make this connection the default for new sessions.
         #[arg(long)]
         default: bool,
     },
     /// Remove a saved API key, or revoke and clear the active ChatGPT sign-in.
     Logout {
-        #[arg(value_parser = ["openai", "anthropic", "copilot"])]
-        api_key: Option<String>,
+        #[arg(value_name = "SERVICE", default_value = "chatgpt")]
+        service: String,
+        #[arg(long)]
+        key_env: Option<String>,
     },
     /// Serve an Agent Client Protocol v1 endpoint on stdio.
     Acp,
@@ -128,7 +147,14 @@ enum Action {
     /// Show which credentials are available without printing them.
     Status,
     /// List models from the configured provider.
-    Models,
+    Models {
+        #[arg(long, value_enum)]
+        provider: Option<Provider>,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long, requires = "sync")]
+        catalog_url: Option<String>,
+    },
     /// Create or merge a linked Git worktree.
     Worktree {
         #[command(subcommand)]
@@ -136,10 +162,38 @@ enum Action {
     },
     /// Check the local Rust environment without making a network request.
     Doctor,
+    /// Verify a connection through a small model and Bash round trip.
+    Check {
+        service: Option<String>,
+        #[arg(long, value_enum)]
+        provider: Option<Provider>,
+        #[arg(long)]
+        api_base: Option<String>,
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "low", value_parser = ["low", "medium", "high"])]
+        effort: String,
+    },
+    /// Reclaim space from expired Rust session trash.
+    Gc {
+        #[arg(long, default_value_t = 30.0)]
+        days: f64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Rebuild and install the Rust CLI from this checkout.
+    Update {
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+    },
     /// List, export or delete Rust sessions.
     Sessions {
-        #[arg(long)]
+        #[arg(long, global = true)]
         all: bool,
+        #[arg(long, global = true, default_value_t = 30)]
+        limit: usize,
         #[command(subcommand)]
         action: Option<Sessions>,
     },
@@ -158,13 +212,23 @@ enum Action {
         action: SnapshotAction,
     },
     /// Print the model request/response trace of a Rust session.
-    Trace { id: Option<String> },
+    Trace {
+        id: Option<String>,
+        #[arg(long, conflicts_with = "verify")]
+        request: Option<usize>,
+        #[arg(long)]
+        verify: bool,
+        #[arg(short, long, requires = "request")]
+        output: Option<PathBuf>,
+    },
     /// Serve a local browser interface.
     Web {
         #[arg(long, default_value_t = 0)]
         port: u16,
-        #[arg(long)]
+        #[arg(long, visible_alias = "no-open")]
         no_browser: bool,
+        #[arg(long)]
+        json: bool,
         /// Start or reuse the local background web service, printing its address as JSON.
         #[arg(long, conflicts_with = "daemon")]
         background: bool,
@@ -175,6 +239,10 @@ enum Action {
     Stats {
         #[arg(long)]
         all: bool,
+        #[arg(long, default_value_t = 7.0)]
+        days: f64,
+        #[arg(long)]
+        by_model: bool,
     },
 }
 
@@ -228,22 +296,48 @@ enum Worktree {
 
 #[derive(Subcommand)]
 enum Sessions {
+    List,
     /// Produce a Markdown transcript or the raw JSON transcript.
     Export {
         id: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "html")]
         json: bool,
+        #[arg(long)]
+        html: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Move the session to the Rust trash directory.
-    Delete { id: String },
+    #[command(visible_alias = "rm")]
+    Delete {
+        id: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    Rename {
+        id: String,
+        title: String,
+    },
+    Fork {
+        id: String,
+    },
+    Trash,
+    Restore {
+        id: String,
+    },
 }
 
-fn key_name(provider: &str) -> &str {
-    if provider == "anthropic" {
-        "ANTHROPIC_API_KEY"
+fn read_key(name: &str) -> Result<String> {
+    let mut key = if io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("{name}: "))?
     } else {
-        "OPENAI_API_KEY"
-    }
+        let mut key = String::new();
+        io::stdin().read_line(&mut key)?;
+        key
+    };
+    key.truncate(key.trim_end().len());
+    anyhow::ensure!(!key.trim().is_empty(), "API key may not be empty");
+    Ok(key)
 }
 
 fn emit(event: Value, json_mode: bool, interactive: bool) {
@@ -283,8 +377,36 @@ fn line(label: &str) -> Result<Option<String>> {
 
 fn find_config(home: &Path, cwd: &Path, args: &Args, mut overrides: Settings) -> Result<Session> {
     if args.latest || args.resume.is_some() || args.resume_pending {
-        let selected = session::find(home, cwd, args.resume.as_deref())?;
+        let explicit = args.resume.as_deref();
+        let choice;
+        let id = if explicit == Some("") {
+            let sessions = session::list(home, Some(cwd))?;
+            for (index, row) in sessions.iter().enumerate() {
+                eprintln!(
+                    "{}  {}  {}",
+                    index + 1,
+                    row.id,
+                    row.title.as_deref().unwrap_or_default()
+                );
+            }
+            let answer = line("Session number or ID: ")?
+                .filter(|value| !value.is_empty())
+                .context("no session selected")?;
+            choice = answer
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| sessions.get(index))
+                .map_or(answer, |row| row.id.clone());
+            Some(choice.as_str())
+        } else {
+            explicit
+        };
+        let selected = session::find(home, cwd, id)?;
         let mut s = Session::open(home, selected)?;
+        if args.fork {
+            s = s.fork_at(s.items.len())?;
+        }
         if overrides.provider.is_some()
             || overrides.api_base.is_some()
             || overrides.api_key_env.is_some()
@@ -313,7 +435,9 @@ fn find_config(home: &Path, cwd: &Path, args: &Args, mut overrides: Settings) ->
         s.config.validate()?;
         return Ok(s);
     }
-    let cfg = Config::new(config::settings(home)?, overrides, args.trust_project)?;
+    let trusted = args.trust_project || config::project_trusted(home, cwd)?;
+    let cfg =
+        Config::new(config::settings(home)?, overrides, trusted)?.interactive(args.print.is_none());
     Session::create(home, cwd.into(), cfg)
 }
 
@@ -323,14 +447,57 @@ async fn send_turn(
     json_mode: bool,
     interactive: bool,
 ) -> Result<()> {
-    match agent.run(input, |e| emit(e, json_mode, interactive)).await {
+    let was_resumed = !agent.session.items.is_empty();
+    let path = agent.session.dir.clone();
+    let mut streamed = String::new();
+    let mut tool_calls = 0;
+    let result = agent
+        .run(input, |mut event| {
+            if event["type"] == "tool_start" {
+                tool_calls += 1;
+            }
+            if json_mode {
+                match event["type"].as_str() {
+                    Some("session") => {
+                        event["schema"] = json!(1);
+                        event["path"] = json!(path);
+                        event["version"] = json!(env!("CARGO_PKG_VERSION"));
+                        event["resumed"] = json!(was_resumed);
+                    }
+                    Some("text_delta") => {
+                        streamed.push_str(event["text"].as_str().unwrap_or_default());
+                        event = json!({"type":"text","delta":event["text"]});
+                    }
+                    Some("reasoning_delta") => {
+                        event = json!({"type":"reasoning","delta":event["text"]})
+                    }
+                    Some("text") => {
+                        let text = event["text"].as_str().unwrap_or_default();
+                        let remainder = text.strip_prefix(streamed.as_str()).unwrap_or(text);
+                        if remainder.is_empty() {
+                            return;
+                        }
+                        event = json!({"type":"text","delta":remainder});
+                    }
+                    Some("model_call") => streamed.clear(),
+                    Some("tool_output") => return,
+                    _ => (),
+                }
+            }
+            emit(event, json_mode, interactive);
+        })
+        .await;
+    let mut usage = serde_json::to_value(&agent.session.info.usage)?;
+    usage["model_calls"] = json!(agent.session.info.usage.calls);
+    usage["tool_calls"] = json!(tool_calls);
+    let report = |summary: &str| {
+        json!({"type":"result","status":agent.session.info.status,"summary":summary,
+        "session":path,"model":agent.session.config.model,"usage":usage})
+    };
+    match result {
         Ok(summary) => {
             if json_mode {
-                emit(
-                    json!({"type":"result","status":"done","summary":summary}),
-                    true,
-                    false,
-                );
+                emit(report(&summary), true, false);
             } else if !interactive {
                 println!("{summary}");
             }
@@ -338,18 +505,16 @@ async fn send_turn(
         }
         Err(error) => {
             if json_mode {
-                emit(
-                    json!({"type":"result","status":agent.session.info.status,"summary":error.to_string()}),
-                    true,
-                    false,
-                );
+                emit(report(&error.to_string()), true, false);
             }
             Err(error)
         }
     }
 }
 
-fn export(items: &[Value]) {
+fn markdown(items: &[Value]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::new();
     for item in items {
         let role = item["role"]
             .as_str()
@@ -358,55 +523,69 @@ fn export(items: &[Value]) {
                 Some("function_call_output") => "tool result",
                 _ => "item",
             });
-        if item["type"] == "reasoning" {
+        if item["type"] == "reasoning" || role == "developer" {
             continue;
         }
-        println!("## {role}\n");
+        let _ = writeln!(output, "## {role}\n");
         if let Some(text) = item["content"].as_str().or_else(|| item["output"].as_str()) {
-            println!("{text}\n");
+            let text = if role == "user" {
+                freehand_rs::instructions::user_text(text)
+            } else {
+                text
+            };
+            let _ = writeln!(output, "{text}\n");
         } else if let Some(content) = item["content"].as_array() {
             for block in content {
                 if let Some(text) = block["text"].as_str().or_else(|| block["content"].as_str()) {
-                    println!("{text}\n");
+                    let text = if role == "user" {
+                        freehand_rs::instructions::user_text(text)
+                    } else {
+                        text
+                    };
+                    let _ = writeln!(output, "{text}\n");
                 }
             }
         } else if item["type"] == "function_call" {
-            println!("{} {}\n", item["name"], item["arguments"]);
+            let _ = writeln!(output, "{} {}\n", item["name"], item["arguments"]);
         }
     }
+    output
 }
 
-fn stats(home: &Path, cwd: &Path, all: bool) -> Result<Value> {
-    let sessions = session::list(home, if all { None } else { Some(cwd) })?;
-    let mut input = 0_u64;
-    let mut output = 0_u64;
-    for selected in &sessions {
-        let path = home
-            .join("rust-sessions")
-            .join(&selected.id)
-            .join("trace.jsonl");
-        if !path.is_file() {
-            continue;
-        }
-        let file = fs::File::open(path)?;
-        use std::io::BufRead;
-        for line in io::BufReader::new(file).lines() {
-            let line = line?;
-            let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let usage = &event["usage"];
-            input += usage["input_tokens"]
-                .as_u64()
-                .or_else(|| usage["prompt_tokens"].as_u64())
-                .unwrap_or(0);
-            output += usage["output_tokens"]
-                .as_u64()
-                .or_else(|| usage["completion_tokens"].as_u64())
-                .unwrap_or(0);
+fn html_export(items: &[Value]) -> String {
+    let escaped = markdown(items)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        concat!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Freehand session</title>",
+            "<style>body{{margin:2rem auto;max-width:75ch;padding:0 1rem}}pre{{white-space:pre-wrap}}</style>",
+            "</head><body><main><pre>{}</pre></main></body></html>\n"
+        ),
+        escaped
+    )
+}
+
+fn emit_output(output: Option<&Path>, text: &str) -> Result<()> {
+    if let Some(path) = output {
+        return session::write_atomic(path, text.as_bytes());
+    }
+    io::stdout().lock().write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn trace_requests(file: &Path) -> Result<Vec<Value>> {
+    use std::io::BufRead;
+    let lines = io::BufReader::new(fs::File::open(file)?).lines();
+    let mut requests = Vec::new();
+    for line in lines {
+        let event: Value = serde_json::from_str(&line?).context("invalid trace record")?;
+        if event["type"] == "request" {
+            requests.push(event);
         }
     }
-    Ok(json!({"sessions":sessions.len(),"input_tokens":input,"output_tokens":output}))
+    Ok(requests)
 }
 
 fn show_skills(home: &Path, cwd: &Path, trusted: bool) {
@@ -460,72 +639,109 @@ async fn run(args: Args) -> Result<ExitCode> {
     let store = Store::new(&home, http.clone());
     match args.command {
         Some(Action::Login {
-            api_key: Some(provider),
+            service,
+            key_env,
+            region,
+            resource,
+            deployment,
             project,
             location,
+            port,
+            no_browser,
+            new_account,
             allow_plaintext,
             default,
-            no_browser,
-            ..
         }) => {
-            if provider == "copilot" {
+            if let Some(name) = key_env {
+                services::validate_key_name(&name)?;
+                let key = read_key(&name)?;
+                store.save_key(&name, Some(key.trim())).await?;
+                println!("Saved {name}.");
+            } else if service == "chatgpt" {
+                if project.is_some()
+                    || region.is_some()
+                    || resource.is_some()
+                    || deployment.is_some()
+                {
+                    bail!("cloud location options require their corresponding service");
+                }
+                store.login(port, new_account, no_browser).await?;
+                if default {
+                    services::configure(
+                        &home,
+                        &Settings {
+                            provider: Some(Provider::OpenaiResponses),
+                            ..Settings::default()
+                        },
+                    )?;
+                }
+            } else if service == "copilot" {
                 freehand_rs::copilot::login(&home, allow_plaintext, no_browser, default).await?;
                 println!("Signed in to GitHub Copilot.");
-                return Ok(ExitCode::SUCCESS);
-            }
-            if allow_plaintext || default {
-                bail!("--allow-plaintext and --default are only for Copilot");
-            }
-            if matches!(provider.as_str(), "vertex" | "vertex-claude") {
+            } else if matches!(service.as_str(), "vertex" | "vertex-claude") {
+                let google_project = [
+                    "GOOGLE_CLOUD_PROJECT",
+                    "CLOUDSDK_CORE_PROJECT",
+                    "GCLOUD_PROJECT",
+                ]
+                .into_iter()
+                .find_map(|key| env::var(key).ok().filter(|s| !s.trim().is_empty()));
                 freehand_rs::vertex::configure(
                     &home,
-                    provider == "vertex-claude",
-                    &project.context("use --project with login vertex or login vertex-claude")?,
+                    service == "vertex-claude",
+                    &project
+                        .or(google_project)
+                        .context("use --project with login vertex or login vertex-claude")?,
                     location.as_deref().unwrap_or("global"),
                 )?;
                 println!(
                     "Configured Vertex AI. Set up credentials with `gcloud auth application-default login`."
                 );
-                return Ok(ExitCode::SUCCESS);
+            } else {
+                if allow_plaintext || project.is_some() || new_account {
+                    bail!("the supplied sign-in option does not apply to an API key service");
+                }
+                let service = services::get(&service)?;
+                let preset = service.settings(
+                    region.as_deref(),
+                    resource.as_deref(),
+                    deployment.as_deref(),
+                )?;
+                let existing = store.status()?;
+                let had_credential = existing["chatgpt"] == true
+                    || existing["api_keys_saved"]
+                        .as_array()
+                        .is_some_and(|keys| !keys.is_empty())
+                    || services::key_names()
+                        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()));
+                let key = read_key(service.key)?;
+                store.save_key(service.key, Some(key.trim())).await?;
+                if default || !had_credential {
+                    services::configure(&home, &preset)?;
+                }
+                println!("Saved {}.", service.key);
             }
-            if project.is_some() {
-                bail!("--project is only for Vertex AI");
-            }
-            let key = rpassword::prompt_password(format!("{}: ", key_name(&provider)))?;
-            if key.trim().is_empty() {
-                bail!("API key may not be empty");
-            }
-            store
-                .save_key(key_name(&provider), Some(key.trim()))
-                .await?;
-            println!("Saved {}.", key_name(&provider));
         }
-        Some(Action::Login {
-            api_key: None,
-            port,
-            no_browser,
-            new_account,
-            project,
-            ..
-        }) => {
-            if project.is_some() {
-                bail!("--project is only for Vertex AI");
-            }
-            store.login(port, new_account, no_browser).await?;
-        }
-        Some(Action::Logout { api_key }) => {
-            if api_key.as_deref() == Some("copilot") {
+        Some(Action::Logout { service, key_env }) => {
+            if let Some(name) = key_env {
+                services::validate_key_name(&name)?;
+                store.save_key(&name, None).await?;
+            } else if service == "copilot" {
                 let result =
                     freehand_rs::copilot::invoke(&home, "logout", json!({}), |_| {}).await?;
                 freehand_rs::copilot::remember(&home, &result)?;
-            } else if let Some(provider) = api_key {
-                store.save_key(key_name(&provider), None).await?;
-            } else {
+            } else if service == "chatgpt" {
                 store.logout().await?;
+            } else {
+                store.save_key(services::get(&service)?.key, None).await?;
             }
         }
         Some(Action::Acp) => acp::serve(home, overrides, args.trust_project, store, http).await?,
-        Some(Action::Skills) => show_skills(&home, &cwd, args.trust_project),
+        Some(Action::Skills) => show_skills(
+            &home,
+            &cwd,
+            args.trust_project || config::project_trusted(&home, &cwd)?,
+        ),
         Some(Action::Mcp { action }) => {
             if !mcp_cli::run(&home, http, action).await? {
                 return Ok(ExitCode::FAILURE);
@@ -537,10 +753,26 @@ async fn run(args: Args) -> Result<ExitCode> {
                     freehand_rs::copilot::invoke(&home, "status", json!({}), |_| {}).await?;
                 println!("Copilot authenticated: {}", result["authenticated"] == true);
             } else {
-                println!("{}", serde_json::to_string_pretty(&store.status()?)?);
+                let mut status = store.status()?;
+                let names = maintenance::credential_names(&status);
+                if !names.is_empty() {
+                    status["api_keys_available"] = json!(names);
+                }
+                println!("{}", serde_json::to_string_pretty(&status)?);
             }
         }
-        Some(Action::Models) => {
+        Some(Action::Models {
+            provider,
+            sync,
+            catalog_url,
+        }) => {
+            if sync {
+                let count = freehand_rs::models::sync(&home, &http, catalog_url.as_deref()).await?;
+                println!("Synced {count} model entries.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut overrides = overrides;
+            overrides.provider = provider.or(overrides.provider);
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
             if cfg.provider == Provider::Copilot {
                 let result =
@@ -557,29 +789,13 @@ async fn run(args: Args) -> Result<ExitCode> {
                     "Vertex AI does not list models from this endpoint; set --model to the model ID"
                 );
             }
-            let credential = store.credential(&cfg, false).await?;
-            let base = cfg.api_base.trim_end_matches('/');
-            let base = if cfg.provider == Provider::Anthropic && !base.ends_with("/v1") {
-                format!("{base}/v1")
-            } else {
-                base.into()
-            };
-            let mut req = http.get(format!("{base}/models"));
-            if cfg.provider == Provider::Anthropic {
-                req = req.header("anthropic-version", "2023-06-01");
-                if let Some(key) = credential.token {
-                    req = req.header("x-api-key", key);
-                }
-            } else if let Some(key) = credential.token {
-                req = req.bearer_auth(key);
-            }
-            let result: Value = req.send().await?.error_for_status()?.json().await?;
-            for row in result["data"]
-                .as_array()
-                .context("provider did not return a model list")?
-            {
-                if let Some(id) = row["id"].as_str() {
+            for model in freehand_rs::models::discover(&home, &http, &store, &cfg).await? {
+                let id = model["slug"].as_str().unwrap_or_default();
+                let display = model["display_name"].as_str().unwrap_or(id);
+                if display == id {
                     println!("{id}");
+                } else {
+                    println!("{id}  ({display})");
                 }
             }
         }
@@ -601,18 +817,71 @@ async fn run(args: Args) -> Result<ExitCode> {
         },
         Some(Action::Doctor) => {
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
-            let bash = env::var_os("PATH")
-                .is_some_and(|v| env::split_paths(&v).any(|dir| dir.join("bash").is_file()));
-            println!(
-                "Native Rust Freehand {}\nWorking directory: {}\nHome: {}\nProvider: {:?}\nBash on PATH: {bash}",
-                env!("CARGO_PKG_VERSION"),
-                cwd.display(),
-                home.display(),
-                cfg.provider
-            );
+            if !maintenance::doctor(&home, &cwd, &cfg, &store.status()?) {
+                return Ok(ExitCode::FAILURE);
+            }
         }
-        Some(Action::Sessions { action: None, all }) => {
-            for s in session::list(&home, if all { None } else { Some(&cwd) })? {
+        Some(Action::Check {
+            service,
+            provider,
+            api_base,
+            api_key_env,
+            model,
+            effort,
+        }) => {
+            let mut settings = config::settings(&home)?;
+            if let Some(name) = service {
+                let resource = env::var("AZURE_OPENAI_RESOURCE").ok();
+                settings = services::get(&name)?.settings(None, resource.as_deref(), None)?;
+            }
+            let mut cfg = Config::new(
+                settings,
+                Settings {
+                    provider: provider.or(overrides.provider),
+                    api_base: api_base.or(overrides.api_base),
+                    api_key_env: api_key_env.or(overrides.api_key_env),
+                    model: model.or(overrides.model),
+                    reasoning_effort: Some(effort),
+                    ..overrides
+                },
+                false,
+            )?;
+            cfg.snapshots = false;
+            cfg.auto_resume_usage_limit = false;
+            cfg.runtime.compaction = None;
+            cfg.max_turns = 4;
+            maintenance::check(&home, cfg, store, http).await?;
+        }
+        Some(Action::Gc { days, dry_run }) => {
+            maintenance::collect_trash(&home, days, dry_run)?;
+        }
+        Some(Action::Update { manifest_path }) => {
+            let manifest_path = manifest_path
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+            let source = manifest_path
+                .parent()
+                .filter(|_| manifest_path.is_file())
+                .context(
+                    "Rust checkout unavailable; use update --manifest-path PATH/TO/rust/Cargo.toml",
+                )?;
+            let status = std::process::Command::new("cargo")
+                .args(["install", "--locked", "--force", "--path"])
+                .arg(source)
+                .status()
+                .context("start cargo install")?;
+            if !status.success() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Some(Action::Sessions {
+            action: None | Some(Sessions::List),
+            all,
+            limit,
+        }) => {
+            for s in session::list(&home, if all { None } else { Some(&cwd) })?
+                .into_iter()
+                .take(limit)
+            {
                 println!(
                     "{}\t{}\t{}\t{}",
                     s.id,
@@ -626,20 +895,57 @@ async fn run(args: Args) -> Result<ExitCode> {
             action: Some(action),
             ..
         }) => match action {
-            Sessions::Export { id, json } => {
+            Sessions::List => unreachable!("list handled with the command default"),
+            Sessions::Export {
+                id,
+                json,
+                html,
+                output,
+            } => {
                 let s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&s.items)?);
+                let data = if json {
+                    serde_json::to_string_pretty(&s.items)? + "\n"
+                } else if html
+                    || output
+                        .as_ref()
+                        .and_then(|p| p.extension())
+                        .is_some_and(|ext| ext == "html")
+                {
+                    html_export(&s.items)
                 } else {
-                    export(&s.items);
+                    markdown(&s.items)
+                };
+                emit_output(output.as_deref(), &data)?;
+            }
+            Sessions::Delete { id, yes } => {
+                let s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;
+                let id = s.info.id.clone();
+                if yes
+                    || line(&format!("Move {id} to Trash? [y/N] "))?
+                        .is_some_and(|answer| answer.eq_ignore_ascii_case("y"))
+                {
+                    s.trash()?;
+                    println!("Moved {id} to Rust session trash.");
                 }
             }
-            Sessions::Delete { id } => {
+            Sessions::Rename { id, title } => {
+                let mut s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;
+                anyhow::ensure!(!title.trim().is_empty(), "session title must not be empty");
+                s.info.title = Some(title.trim().chars().take(100).collect());
+                s.save()?;
+            }
+            Sessions::Fork { id } => {
                 let s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;
-                let trash = home.join("rust-trash");
-                session::private_dir(&trash)?;
-                fs::rename(&s.dir, trash.join(&s.info.id))?;
-                println!("Moved {} to Rust session trash.", s.info.id);
+                println!("{}", s.fork_at(s.items.len())?.info.id);
+            }
+            Sessions::Trash => {
+                for row in session::trash_list(&home)? {
+                    println!("{}\t{}", row.id, row.title.as_deref().unwrap_or_default());
+                }
+            }
+            Sessions::Restore { id } => {
+                session::restore_trashed(&home, &id)?;
+                println!("Restored {id}.");
             }
         },
         Some(Action::Context {
@@ -688,18 +994,53 @@ async fn run(args: Args) -> Result<ExitCode> {
                 ),
             }
         }
-        Some(Action::Trace { id }) => {
+        Some(Action::Trace {
+            id,
+            request,
+            verify,
+            output,
+        }) => {
             let s = session::find(&home, &cwd, id.as_deref())?;
             let file = home.join("rust-sessions").join(s.id).join("trace.jsonl");
-            io::copy(&mut fs::File::open(file)?, &mut io::stdout().lock())?;
+            if let Some(number) = request {
+                let requests = trace_requests(&file)?;
+                let row = number
+                    .checked_sub(1)
+                    .and_then(|index| requests.get(index))
+                    .context("no such request")?;
+                emit_output(
+                    output.as_deref(),
+                    &(serde_json::to_string_pretty(&row["body"])? + "\n"),
+                )?;
+            } else if verify {
+                let mut verified = 0;
+                let mut legacy = 0;
+                for (index, row) in trace_requests(&file)?.iter().enumerate() {
+                    if let Some(hash) = row["sha256"].as_str() {
+                        anyhow::ensure!(
+                            session::fingerprint(&row["body"])? == hash,
+                            "request {} differs from its digest",
+                            index + 1
+                        );
+                        verified += 1;
+                    } else {
+                        legacy += 1;
+                    }
+                }
+                println!("Verified {verified} requests. {legacy} older entries have no digest.");
+            } else {
+                io::copy(&mut fs::File::open(file)?, &mut io::stdout().lock())?;
+            }
         }
         Some(Action::Web {
             port,
             no_browser,
+            json,
             background,
             daemon,
         }) => {
-            let cfg = Config::new(config::settings(&home)?, overrides, args.trust_project)?;
+            let trusted = args.trust_project || config::project_trusted(&home, &cwd)?;
+            let cfg = Config::new(config::settings(&home)?, overrides, trusted)?.interactive(true);
             if background {
                 web_daemon::start(&home, &cwd).await?;
             } else {
@@ -713,14 +1054,19 @@ async fn run(args: Args) -> Result<ExitCode> {
                         port,
                         no_browser,
                         daemon,
+                        json,
                     },
                 )
                 .await?;
             }
         }
-        Some(Action::Stats { all }) => println!(
+        Some(Action::Stats {
+            all,
+            days,
+            by_model,
+        }) => println!(
             "{}",
-            serde_json::to_string_pretty(&stats(&home, &cwd, all)?)?
+            serde_json::to_string_pretty(&maintenance::stats(&home, &cwd, all, days, by_model)?)?
         ),
         None => {
             let mut agent = Agent {
@@ -747,7 +1093,7 @@ async fn run(args: Args) -> Result<ExitCode> {
                 )
                 .await?;
             } else if args.tui {
-                terminal::run(home, agent, args.image).await?;
+                terminal::run(home, agent, args.image, args.initial).await?;
             } else {
                 eprintln!(
                     "Freehand Rust · {} · {} · /exit to leave",
@@ -766,6 +1112,11 @@ async fn run(args: Args) -> Result<ExitCode> {
                     eprintln!("Unfinished turn: use /retry or enter a new message.");
                 }
                 let mut images = args.image;
+                if let Some(initial) = args.initial {
+                    let initial = expand(&home, &agent, &initial);
+                    send_turn(&mut agent, Some((&initial, &images)), false, true).await?;
+                    images.clear();
+                }
                 while let Some(input) = line("› ")? {
                     if input.is_empty() {
                         continue;
@@ -809,6 +1160,17 @@ async fn run(args: Args) -> Result<ExitCode> {
                             continue;
                         }
                         _ => {}
+                    }
+                    match interactive::command(&mut agent, &input).await {
+                        Ok(Some(response)) => {
+                            println!("{response}");
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("Error: {error:#}");
+                            continue;
+                        }
+                        Ok(None) => (),
                     }
                     let retry = input == "/retry";
                     let input = expand(&home, &agent, &input);

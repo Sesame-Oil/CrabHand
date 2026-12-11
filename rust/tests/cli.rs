@@ -112,6 +112,371 @@ fn message(text: &str) -> Value {
 }
 
 #[test]
+fn api_rejected_edit_is_recovered_without_discarding_the_users_latest_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("accepted reply")),
+            ),
+            (
+                "400 Bad Request",
+                "application/json",
+                json!({"error":{"message":"invalid message in edited transcript"}}).to_string(),
+            ),
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("recovered")),
+            ),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let out = cmd(temp.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let initial = run(&[
+        "--api-base",
+        &mock.url,
+        "--auth",
+        "none",
+        "-p",
+        "first",
+        "--json",
+    ]);
+    let event: Value = serde_json::from_str(initial.lines().next().unwrap()).unwrap();
+    let id = event["id"].as_str().unwrap();
+    let transcript = temp
+        .path()
+        .join("home/rust-sessions")
+        .join(id)
+        .join("transcript.json");
+    let raw = std::fs::read_to_string(&transcript)
+        .unwrap()
+        .replace("accepted reply", "invalid edit");
+    std::fs::write(transcript, raw).unwrap();
+    let result = run(&["-c", "-p", "follow up", "--json"]);
+    assert!(result.contains("transcript_revert"));
+    let calls = mock.task.join().unwrap();
+    assert!(calls[1]["input"].to_string().contains("invalid edit"));
+    let recovered = calls[2]["input"].to_string();
+    assert!(recovered.contains("follow up") && recovered.contains("accepted reply"));
+    assert!(!recovered.contains("invalid edit"));
+}
+
+#[test]
+fn native_sessions_can_be_forked_exported_and_recovered() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![(
+            "200 OK",
+            "text/event-stream",
+            responses(message("<script>unsafe</script>")),
+        )],
+    );
+    let run = |args: &[&str]| {
+        let out = cmd(temp.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let result = run(&[
+        "--api-base",
+        &mock.url,
+        "--auth",
+        "none",
+        "-p",
+        "first",
+        "--json",
+    ]);
+    mock.task.join().unwrap();
+    let event: Value = serde_json::from_str(result.lines().next().unwrap()).unwrap();
+    let original = event["id"].as_str().unwrap();
+    assert!(run(&["trace", "--verify", original]).contains("Verified 1 requests"));
+    assert!(run(&["trace", "--request", "1", original]).contains("\"input\""));
+    let copy = run(&["sessions", "fork", original]);
+    let copy = copy.trim();
+    assert_ne!(original, copy);
+    run(&["sessions", "rename", copy, "My copy"]);
+    assert!(run(&["sessions", "list", "--limit", "1"]).contains("My copy"));
+    let html = run(&["sessions", "export", copy, "--html"]);
+    assert!(html.contains("&lt;script&gt;unsafe&lt;/script&gt;"));
+    assert!(!html.contains("<script>"));
+    run(&["sessions", "rm", copy, "--yes"]);
+    assert!(run(&["sessions", "trash"]).contains(copy));
+    assert!(run(&["gc", "--days", "0", "--dry-run"]).contains(copy));
+    run(&["sessions", "restore", copy]);
+    assert!(run(&["sessions"]).contains(copy));
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_lifecycle_hooks_and_environment_policy_use_user_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.json"), json!({
+        "hooks":{
+            "on_session_start":"cat > started.json",
+            "pre_bash":["cat > before.json", "test ! -e before.json || { echo Policy-blocked >&2; exit 1; }"],
+            "post_turn":"cat > ended.json"
+        },
+        "shell_environment_policy":{"ignore_default_excludes":false,"set":{"PORT_TEST_VALUE":"local"}},
+        "status_line":false,
+    }).to_string()).unwrap();
+    let run = |command: &str, path: &str| {
+        let mock = server(
+            "/v1/responses",
+            vec![
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    responses(json!({"type":"function_call","call_id":"one","name":"bash",
+                "arguments":json!({"command":command}).to_string()})),
+                ),
+                ("200 OK", "text/event-stream", responses(message("done"))),
+            ],
+        );
+        let result = cmd(temp.path())
+            .env("PORT_TEST_SECRET", "test-placeholder")
+            .args(["--api-base", &mock.url, "--auth", "none", "-p", "test"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let requests = mock.task.join().unwrap();
+        let reply = requests[1]["input"].as_array().unwrap().last().unwrap()["output"]
+            .as_str()
+            .unwrap();
+        assert!(reply.contains(path), "{reply}");
+    };
+    run("touch blocked", "Policy-blocked");
+    assert!(!temp.path().join("blocked").exists());
+    for name in ["started.json", "before.json", "ended.json"] {
+        assert!(temp.path().join(name).is_file());
+    }
+    std::fs::write(home.join("config.json"), json!({
+        "shell_environment_policy":{"ignore_default_excludes":false,"set":{"PORT_TEST_VALUE":"local"}},
+        "hooks":{"post_bash":"cat > after.json"},"status_line":false
+    }).to_string()).unwrap();
+    run(
+        "test -z \"$PORT_TEST_SECRET\" && echo \"$PORT_TEST_VALUE\"",
+        "local\n\n[exit 0]",
+    );
+    assert!(temp.path().join("after.json").is_file());
+}
+
+#[test]
+fn optional_compaction_archives_old_context_without_adding_tools_to_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("AGENTS.md"), "User instructions for this test.").unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "compaction":{"enabled":true,"threshold_tokens":400,"keep_recent_tokens":25},
+            "status_line":false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message(&"old details ".repeat(200))),
+            ),
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("summary of prior work")),
+            ),
+            ("200 OK", "text/event-stream", responses(message("done"))),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let output = cmd(temp.path()).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    run(&[
+        "--api-base",
+        &mock.url,
+        "--auth",
+        "none",
+        "-p",
+        "first request",
+    ]);
+    let continued = run(&["-c", "-p", "keep this request", "--json"]);
+    let events = String::from_utf8(continued.stdout).unwrap();
+    assert!(events.contains("\"type\":\"compaction\""), "{events}");
+    let requests = mock.task.join().unwrap();
+    assert!(
+        requests[0]["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<user_instructions")
+    );
+    assert_eq!(requests[1]["tools"], json!([]));
+    let items = requests[2]["input"].as_array().unwrap();
+    assert!(
+        items[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("summary of prior work")
+    );
+    assert_eq!(
+        items.last().unwrap()["content"][0]["text"],
+        "keep this request"
+    );
+}
+
+#[test]
+fn interrupted_stream_retries_and_emits_deltas_without_saving_partial_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![
+            (
+                "200 OK",
+                "text/event-stream",
+                sse(&[json!({"type":"response.output_text.delta","delta":"partial"})]),
+            ),
+            (
+                "200 OK",
+                "text/event-stream",
+                sse(&[
+                    json!({"type":"response.reasoning_summary_text.delta","delta":"summary"}),
+                    json!({"type":"response.output_text.delta","delta":"final"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[message("final")]}}),
+                ]),
+            ),
+        ],
+    );
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "reasoning_summary":"concise","service_tier":"priority","parallel_tool_calls":false,
+            "prompt_cache_key":false,"stream_max_retries":1,"request_max_retries":0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = cmd(temp.path())
+        .args([
+            "--api-base",
+            &mock.url,
+            "--auth",
+            "none",
+            "-p",
+            "test",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "text" && e["delta"] == "partial")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "reasoning" && e["delta"] == "summary")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "retry" && e["layer"] == "stream")
+    );
+    assert_eq!(events.last().unwrap()["summary"], "final");
+    let requests = mock.task.join().unwrap();
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[0]["reasoning"]["summary"], "concise");
+    assert_eq!(requests[0]["service_tier"], "priority");
+    assert_eq!(requests[0]["parallel_tool_calls"], false);
+    assert!(requests[0].get("prompt_cache_key").is_none());
+    let id = events[0]["id"].as_str().unwrap();
+    let transcript =
+        std::fs::read_to_string(home.join("rust-sessions").join(id).join("transcript.json"))
+            .unwrap();
+    assert!(!transcript.contains("partial"));
+}
+
+#[test]
+fn chat_gateway_retries_without_stream_options_and_preserves_explicit_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/chat/completions",
+        vec![
+            (
+                "400 Bad Request",
+                "application/json",
+                json!({"error":{"message":"stream_options is unsupported"}}).to_string(),
+            ),
+            (
+                "200 OK",
+                "application/json",
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}).to_string(),
+            ),
+        ],
+    );
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.json"), json!({
+        "provider":"openai-chat","model":"deepseek-v4-pro","reasoning_effort":"none","request_extra":{"temperature":0.1}
+    }).to_string()).unwrap();
+    let out = cmd(temp.path())
+        .args(["--api-base", &mock.url, "--auth", "none", "-p", "test"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = mock.task.join().unwrap();
+    assert_eq!(requests[0]["stream_options"]["include_usage"], true);
+    assert!(requests[1].get("stream_options").is_none());
+    assert_eq!(requests[1]["thinking"]["type"], "disabled");
+    assert_eq!(requests[1]["temperature"], 0.1);
+}
+
+#[test]
 fn responses_retry_does_not_repeat_a_tool_and_can_continue_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -437,9 +802,162 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
     let calls = mock.task.join().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(
-        calls[0]["input"][0]["content"][0]["text"],
+        freehand_rs::instructions::user_text(
+            calls[0]["input"][0]["content"][0]["text"].as_str().unwrap()
+        ),
         "Check the website."
     );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("second");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("test.csv"), "one,\"two,three\"\n").unwrap();
+    assert!(
+        Command::new("git")
+            .arg("init")
+            .current_dir(&project)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut child = cmd(&root)
+        .args(["--auth", "none", "web", "--no-open"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let stderr = child.stderr.take().unwrap();
+    let _child = Kill(child);
+    let line = BufReader::new(stderr).lines().next().unwrap().unwrap();
+    let (url, token) = line
+        .strip_prefix("Freehand Rust browser UI: ")
+        .unwrap()
+        .split_once('#')
+        .unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |path: &str, body: Option<Value>, second: bool| {
+        let endpoint = format!("{url}api/{path}");
+        let mut req = if let Some(body) = body {
+            http.post(endpoint).json(&body)
+        } else {
+            http.get(endpoint)
+        };
+        req = req.header("x-freehand-token", token);
+        if second {
+            req = req.header("x-freehand-workspace", project.to_str().unwrap());
+        }
+        req
+    };
+    assert_eq!(
+        send("status", None, true).send().await.unwrap().status(),
+        404
+    );
+    send(
+        "projects",
+        Some(json!({"action":"open","path":project})),
+        false,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    send("draft", Some(json!({"text":"worktree draft"})), true)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let default: Value = send("draft", None, false)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default["text"], "");
+    let saved: Value = send("draft", None, true)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["text"], "worktree draft");
+    let csv: Value = send("workbench/file?path=test.csv", None, true)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(csv["rows"], json!([["one", "two,three"]]));
+    let stage = send(
+        "workbench/git",
+        Some(json!({"action":"stage","path":"test.csv"})),
+        true,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(stage.status(), 200);
+    let start: Value = send("workbench/terminals", Some(json!({"action":"start"})), true)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = start["id"].as_str().unwrap();
+    send(
+        "workbench/terminals",
+        Some(json!({"action":"send","id":id,"text":"echo $((9+7))\nexit\n"})),
+        true,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let terminal: Value = send(&format!("workbench/terminals?id={id}"), None, true)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if terminal["running"] == false {
+            assert!(
+                terminal["text"]
+                    .as_str()
+                    .unwrap()
+                    .split(['\r', '\n'])
+                    .any(|line| line == "16"),
+                "{terminal}"
+            );
+            break;
+        }
+        assert!(Instant::now() < until, "workspace terminal did not exit");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 }
 
 #[test]
@@ -484,11 +1002,19 @@ fn headless_slash_commands_use_session_project_trust() {
     }
     let requests = mock.task.join().unwrap();
     assert_eq!(
-        requests[0]["input"][0]["content"][0]["text"],
+        freehand_rs::instructions::user_text(
+            requests[0]["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+        ),
         "/notes releases"
     );
     assert_eq!(
-        requests[1]["input"][0]["content"][0]["text"],
+        freehand_rs::instructions::user_text(
+            requests[1]["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+        ),
         "Write notes on releases."
     );
 }
@@ -680,5 +1206,6 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
         String::from_utf8_lossy(&rendered)
     );
     let calls = mock.task.join().unwrap();
-    assert_eq!(calls[0]["input"][0]["content"][0]["text"], "from terminal");
+    let text = calls[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(freehand_rs::instructions::user_text(text), "from terminal");
 }

@@ -1,6 +1,7 @@
 use crate::{
     auth::{Kind, Store},
-    provider::{self, ApiError, Reply},
+    context, hooks, instructions, progress,
+    provider::{self, ApiError, Delta, Refusal, Reply, StreamInterrupted},
     session::{Session, now, private_dir},
     snapshots::{self, Pending},
     tool, usage,
@@ -14,6 +15,13 @@ pub struct Agent {
     pub session: Session,
     pub store: Store,
     pub http: Client,
+}
+
+fn delta_event(delta: Delta<'_>) -> Value {
+    match delta {
+        Delta::Text(text) => json!({"type":"text_delta","text":text}),
+        Delta::Reasoning(text) => json!({"type":"reasoning_delta","text":text}),
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +47,20 @@ impl Steering {
         } else {
             (None, Self::default())
         }
+    }
+
+    pub fn interactive(
+        config: &crate::config::Config,
+    ) -> (tokio::sync::mpsc::Sender<String>, Self) {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        (
+            tx,
+            Self {
+                rx: Some(rx),
+                http_only: !config.can_steer(),
+                ..Self::default()
+            },
+        )
     }
 
     pub(crate) async fn receive(&mut self) {
@@ -90,6 +112,27 @@ impl Steering {
 }
 
 impl Agent {
+    pub async fn shell(&mut self, command: &str, share: bool) -> Result<String> {
+        let logs = self.session.dir.join("outputs");
+        private_dir(&logs)?;
+        let path = logs.join(format!("shell-{}.txt", uuid::Uuid::new_v4().simple()));
+        let call = provider::ToolCall {
+            id: "user-shell".into(),
+            name: "bash".into(),
+            args: json!({"command":command}),
+        };
+        let result = tool::run(&call, &self.session, &path, |_| {}).await;
+        if share {
+            self.session.reload_items()?;
+            let note = format!("[harness] The user ran this shell command:\n{command}\n\n{result}");
+            self.session
+                .items
+                .push(provider::note(self.session.config.provider, &note));
+            self.session.save()?;
+        }
+        Ok(result)
+    }
+
     pub async fn run(
         &mut self,
         input: Option<(&str, &[PathBuf])>,
@@ -140,7 +183,7 @@ impl Agent {
             .await
     }
 
-    async fn run_item_with_steering(
+    pub async fn run_item_with_steering(
         &mut self,
         input: Option<(&str, Value)>,
         mut event: impl FnMut(Value),
@@ -150,7 +193,20 @@ impl Agent {
         let cfg = self.session.config.clone();
         self.session.reload_items()?;
         provider::repair(cfg.provider, &mut self.session.items);
-        if let Some((text, user)) = input {
+        let first = self.session.items.is_empty() && self.session.info.calls == 0;
+        if let Some((text, mut user)) = input {
+            if first {
+                let context = instructions::context_block(
+                    self.session.home(),
+                    &self.session.info.cwd,
+                    cfg.trusted,
+                    &self.session.acp_mcp_names,
+                )?;
+                instructions::prepend(&mut user, &context);
+            }
+            if let Some(backup) = &mut self.session.transcript_backup {
+                backup.push(user.clone());
+            }
             self.session.items.push(user);
             if self.session.info.title.is_none() {
                 self.session.info.title = Some(text.chars().take(100).collect());
@@ -162,6 +218,9 @@ impl Agent {
         self.session.info.status = "running".into();
         self.session.save()?;
         event(json!({"type":"session", "id":self.session.info.id}));
+        if first {
+            hooks::run(&self.session, "on_session_start", Value::Null).await;
+        }
         let mut snapshot = None;
         let result = tokio::select! {
             result = self.turn(&mut event, &mut snapshot, &mut steering) => result,
@@ -188,12 +247,18 @@ impl Agent {
             .and_then(|e| e.downcast_ref::<ApiError>());
         let usage_limit = api_error.is_some_and(ApiError::plan_limit);
         let context_full = api_error.is_some_and(ApiError::context_full);
+        let refused = result.as_ref().is_err_and(|e| e.is::<Refusal>());
+        let cost_limit = result.as_ref().is_err_and(|e| e.is::<CostLimit>());
         self.session.info.status = if result.is_ok() {
             "done"
         } else if usage_limit {
             "stopped_usage_limit"
         } else if context_full {
             "context_full"
+        } else if refused {
+            "stopped_refusal"
+        } else if cost_limit {
+            "stopped_max_cost"
         } else {
             "error"
         }
@@ -201,8 +266,17 @@ impl Agent {
         provider::repair(cfg.provider, &mut self.session.items);
         let waiting_message = !steering.queued.is_empty();
         steering.save(&mut self.session)?;
-        self.session.info.unfinished = result.is_err() || waiting_message;
+        self.session.info.unfinished =
+            (result.is_err() && !refused && !cost_limit) || waiting_message;
         self.session.save()?;
+        hooks::run(
+            &self.session,
+            "post_turn",
+            json!({
+                "status": self.session.info.status, "summary":result.as_ref().ok(),
+            }),
+        )
+        .await;
         if context_full {
             return result.context(
                 "context window is full; inspect or trim the session with `freehand-rs context`",
@@ -221,14 +295,83 @@ impl Agent {
         let cfg = self.session.config.clone();
         let logs = self.session.dir.join("outputs");
         let mut text = String::new();
+        let mut empty_replies = 0;
+        let mut compacted_for_overflow = false;
+        let mut progress = cfg
+            .runtime
+            .progress_updates
+            .unwrap_or(false)
+            .then(progress::Reminder::new);
         for _ in 0..cfg.max_turns {
             self.session.reload_items()?;
+            self.check_cost()?;
+            if !compacted_for_overflow {
+                self.compact(false, event).await?;
+            }
+            self.check_cost()?;
+            if let Some(note) = progress.as_mut().and_then(progress::Reminder::note) {
+                self.session.items.push(provider::note(cfg.provider, note));
+                self.session.save()?;
+            }
             self.session.info.calls += 1;
             let turn = self.session.info.calls;
-            let reply = self.model_call(turn, event, steering).await?;
-            self.session.trace(
-                &json!({"type":"response", "call":turn, "output":reply.items, "usage":reply.usage}),
-            )?;
+            let mut reply = match self.model_call(turn, event, steering, None).await {
+                Ok(reply) => reply,
+                Err(error)
+                    if !compacted_for_overflow
+                        && error
+                            .downcast_ref::<ApiError>()
+                            .is_some_and(ApiError::context_full) =>
+                {
+                    if self.compact(true, event).await? {
+                        compacted_for_overflow = true;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => {
+                    if let Some(api) = error.downcast_ref::<ApiError>() {
+                        if self.recover(api, event)? {
+                            continue;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            compacted_for_overflow = false;
+            self.session.transcript_backup = None;
+            let used = usage::record(&mut self.session, &reply.usage);
+            self.session
+                .trace(&json!({"type":"response","call":turn,"model":cfg.model,
+                "output":reply.items,"usage":reply.usage,"accounting":used,"time":now()}))?;
+            if reply.calls.is_empty() && reply.text.trim().is_empty() && !reply.incomplete {
+                empty_replies += 1;
+                self.session.items.extend(
+                    reply
+                        .items
+                        .into_iter()
+                        .filter(|item| item["role"] == "user"),
+                );
+                self.session.save()?;
+                if empty_replies >= 3 {
+                    bail!(
+                        "the model returned no assistant text or tool calls in 3 consecutive responses"
+                    );
+                }
+                event(
+                    json!({"type":"retry","layer":"empty","reason":"the model sent an empty reply",
+                    "wait_s":0.2,"retry_at":now()+0.2,"attempt":empty_replies,"max_retries":2}),
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            empty_replies = 0;
+            if let Some(progress) = progress.as_mut() {
+                progress.observe(&reply.text);
+            }
+            if cfg.request.keep_reasoning_items == Some(false) {
+                provider::strip_reasoning(cfg.provider, &mut reply.items);
+            }
             if !reply.text.is_empty() {
                 event(json!({"type":"text", "text":reply.text}));
                 text = reply.text;
@@ -256,24 +399,48 @@ impl Agent {
                 private_dir(&logs)?;
                 let path = logs.join(format!("{turn}-{}.txt", index + 1));
                 event(json!({"type":"tool_start", "name":call.name, "args":call.args}));
-                let result = tool::run(
-                    call,
-                    &self.session.info.cwd,
-                    &path,
-                    cfg.bash_timeout_s,
-                    &cfg.api_key_env,
-                    self.session.acp_mcp.as_deref(),
-                )
+                let result = tool::run(call, &self.session, &path, |text| {
+                    event(json!({"type":"tool_output","text":text}))
+                })
                 .await;
-                self.session
-                    .items
-                    .push(provider::tool_result(cfg.provider, &call.id, &result));
+                self.session.reload_items()?;
+                let output = provider::tool_result(cfg.provider, &call.id, &result);
+                if let Some(previous) = &mut self.session.transcript_backup {
+                    previous.push(output.clone());
+                }
+                self.session.items.push(output);
                 self.session.save()?;
-                event(json!({"type":"tool_end", "name":call.name, "result":result}));
+                event(
+                    json!({"type":"tool_end", "name":call.name, "args":call.args, "result":result}),
+                );
+            }
+            if cfg.runtime.status_line.unwrap_or(true) {
+                let totals = &self.session.info.usage;
+                let elapsed = (now() - self.session.info.created).max(0.0) / 60.0;
+                let context = cfg
+                    .context_window
+                    .map(|window| format!(" / {}", grouped(window as u64)))
+                    .unwrap_or_default();
+                let cost = if totals.unpriced_calls == 0 {
+                    format!(" | ${:.2}", totals.cost_usd)
+                } else {
+                    String::new()
+                };
+                let note = format!(
+                    "[harness] turn {turn} | context {}{context} tokens | total in {} (cached {}) \
+                    out {}{cost} | {elapsed:.1} min elapsed",
+                    grouped(used.input_tokens),
+                    grouped(totals.input_tokens),
+                    grouped(totals.cached_tokens),
+                    grouped(totals.output_tokens)
+                );
+                self.session.items.push(provider::note(cfg.provider, &note));
+                self.session.save()?;
             }
             if reply.calls.is_empty() && !reply.incomplete {
                 steering.drain();
                 if steering.queued.is_empty() {
+                    self.session.accept_items()?;
                     return Ok(text);
                 }
             }
@@ -281,16 +448,184 @@ impl Agent {
         bail!("max_turns={} reached", cfg.max_turns)
     }
 
+    fn check_cost(&self) -> Result<()> {
+        if let Some(cap) = self
+            .session
+            .config
+            .runtime
+            .max_cost_usd
+            .filter(|cap| *cap > 0.0)
+        {
+            if self.session.info.usage.cost_usd >= cap {
+                return Err(CostLimit(cap).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn recover(&mut self, error: &ApiError, event: &mut impl FnMut(Value)) -> Result<bool> {
+        if !matches!(error.status, 200 | 400 | 422) {
+            return Ok(false);
+        }
+        let message = error.body.to_string().to_ascii_lowercase();
+        let (kind, reason) = if [
+            "transcript",
+            "tool_call",
+            "tool use",
+            "tool_result",
+            "invalid message",
+        ]
+        .iter()
+        .any(|key| message.contains(key))
+            && self.session.transcript_backup.is_some()
+        {
+            self.session.items = self
+                .session
+                .transcript_backup
+                .take()
+                .expect("transcript backup exists");
+            provider::repair(self.session.config.provider, &mut self.session.items);
+            (
+                "transcript_revert",
+                "the provider rejected an edited transcript; restored the last accepted history",
+            )
+        } else if ["image", "vision", "multimodal"]
+            .iter()
+            .any(|key| message.contains(key))
+            && provider::strip_images(&mut self.session.items)
+        {
+            (
+                "image_strip",
+                "the provider rejected an attachment; removed image parts",
+            )
+        } else if error.status == 400
+            && !message.contains("effort")
+            && ["reasoning", "encrypted", "thinking", "signature", "thought"]
+                .iter()
+                .any(|key| message.contains(key))
+            && provider::strip_reasoning(self.session.config.provider, &mut self.session.items)
+        {
+            (
+                "reasoning_strip",
+                "the provider rejected earlier reasoning; removed reasoning parts",
+            )
+        } else {
+            return Ok(false);
+        };
+        self.session.items.push(provider::note(
+            self.session.config.provider,
+            &format!("[harness] {reason}."),
+        ));
+        self.session.save()?;
+        self.session.trace(&json!({"type":kind,"message":reason}))?;
+        event(json!({"type":"context_edit","reason":kind}));
+        Ok(true)
+    }
+
+    async fn compact(&mut self, overflow: bool, event: &mut impl FnMut(Value)) -> Result<bool> {
+        let cfg = &self.session.config;
+        let options = cfg.runtime.compaction.clone().unwrap_or_default();
+        let (limit, keep) = options.limits(cfg);
+        let before = context::estimate(&self.session.items)
+            + self.session.prompt.chars().count().div_ceil(4);
+        if !overflow && limit.is_none_or(|limit| before <= limit) {
+            return Ok(false);
+        }
+        let Some(cut) = context::prepare(&self.session, keep) else {
+            return Ok(false);
+        };
+        let original = self.session.items.clone();
+        let input = context::summary_input(&original[..cut]);
+        let items = [provider::user_body(cfg.provider, &input, &[])];
+        let cap = cfg
+            .max_output_tokens
+            .unwrap_or(16_384)
+            .min(cfg.context_window.map_or(u64::MAX, |window| {
+                window.saturating_sub(
+                    context::estimate(&items) + context::SUMMARY_SYSTEM.len().div_ceil(4) + 1_024,
+                ) as u64
+            }));
+        if cap < 256 {
+            event(
+                json!({"type":"compaction_failed","error":"not enough context space to generate a summary"}),
+            );
+            return Ok(false);
+        }
+        let reason = if overflow {
+            "overflow"
+        } else if options.enabled {
+            "threshold"
+        } else {
+            "fallback"
+        };
+        event(json!({"type":"compaction_start","tokens_before":before,"reason":reason}));
+        self.session.info.calls += 1;
+        let turn = self.session.info.calls;
+        let mut steering = Steering::default();
+        let result = self
+            .model_call(turn, event, &mut steering, Some((&items, cap)))
+            .await;
+        let reply = match result {
+            Ok(reply)
+                if reply.calls.is_empty() && !reply.incomplete && !reply.text.trim().is_empty() =>
+            {
+                reply
+            }
+            _ => {
+                event(
+                    json!({"type":"compaction_failed","error":"could not obtain a complete summary"}),
+                );
+                return Ok(false);
+            }
+        };
+        match context::compact(&mut self.session, cut, &reply.text, &original) {
+            Ok(mut result) => {
+                result["type"] = json!("compaction");
+                result["reason"] = json!(reason);
+                result["tokens_before"] = json!(before);
+                event(result);
+                Ok(true)
+            }
+            Err(error) => {
+                event(json!({"type":"compaction_failed","error":error.to_string()}));
+                Ok(false)
+            }
+        }
+    }
+
     async fn model_call(
         &mut self,
         turn: usize,
         event: &mut impl FnMut(Value),
         steering: &mut Steering,
+        summary: Option<(&[Value], u64)>,
     ) -> Result<Reply> {
-        let cfg = self.session.config.clone();
+        let mut cfg = self.session.config.clone();
+        if let Some((_, cap)) = summary {
+            cfg.max_output_tokens = Some(cap);
+            for key in [
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "messages",
+                "input",
+                "system",
+                "instructions",
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+                "response_format",
+                "text",
+            ] {
+                cfg.request.request_extra.remove(key);
+            }
+        }
         let mut refreshed = false;
         let mut force_refresh = false;
         let mut regular = 0_u32;
+        let mut streams = 0_u32;
+        let mut lost_connections = 0_u32;
+        let mut without_stream_options = false;
         let mut usage_waited = 0.0;
         let mut total_waited = 0.0;
         let mut usage_retries = 0;
@@ -307,23 +642,52 @@ impl Agent {
                     "authentication method or account changed during retry; resume the session manually"
                 );
             }
-            let body = provider::request(
+            let (items, prompt) = summary.map_or(
+                (self.session.items.as_slice(), self.session.prompt.as_str()),
+                |(items, _)| (items, context::SUMMARY_SYSTEM),
+            );
+            let interactive_prompt = (summary.is_none()
+                && cfg.runtime.progress_updates == Some(true))
+            .then(|| format!("{prompt}{}", progress::PROMPT));
+            let prompt = interactive_prompt.as_deref().unwrap_or(prompt);
+            let mut body = provider::request(
                 &cfg,
-                &self.session.items,
-                &self.session.prompt,
+                items,
+                prompt,
                 &self.session.info.id,
                 credential.kind == Kind::Chatgpt,
             );
-            self.session
-                .trace(&json!({"type":"request", "call":turn, "body":body}))?;
-            event(json!({"type":"model_call", "turn":turn}));
+            if summary.is_some() {
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("tool_choice");
+                    fields.insert("tools".into(), json!([]));
+                }
+            }
+            if without_stream_options {
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("stream_options");
+                }
+            }
+            self.session.request_trace(
+                turn,
+                &body,
+                if summary.is_some() {
+                    "compaction"
+                } else {
+                    "turn"
+                },
+            )?;
+            if summary.is_none() {
+                event(json!({"type":"model_call", "turn":turn}));
+            }
+            let mut relay = |delta: Delta<'_>| {
+                if summary.is_none() {
+                    event(delta_event(delta));
+                }
+            };
             let transport = if !steering.http_only && steering.rx.is_some() {
-                match provider::ws::send(&cfg, &credential, &body, steering, |delta| {
-                    event(json!({"type":"text_delta","text":delta}))
-                })
-                .await
-                {
-                    Err(error) if error.downcast_ref::<ApiError>().is_none() => {
+                match provider::ws::send(&cfg, &credential, &body, steering, &mut relay).await {
+                    Err(error) if !error.is::<ApiError>() && !error.is::<Refusal>() => {
                         steering.http_only = true;
                         event(
                             json!({"type":"transport_fallback","reason":"WebSocket unavailable; continuing over HTTP"}),
@@ -339,17 +703,44 @@ impl Agent {
                     .parent()
                     .and_then(std::path::Path::parent)
                     .context("missing Freehand home")?;
-                provider::send_copilot(home, body).await
+                provider::send_copilot(home, body.clone(), &mut relay).await
             } else {
-                provider::send(&self.http, &cfg, &credential, &body).await
+                provider::send(
+                    &self.http,
+                    &cfg,
+                    &credential,
+                    &body,
+                    &self.session.info.id,
+                    &mut relay,
+                )
+                .await
             };
             let error = match transport {
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    if summary.is_some() {
+                        let used = usage::record(&mut self.session, &reply.usage);
+                        self.session.trace(
+                            &json!({"type":"response","call":turn,"purpose":"compaction",
+                            "output":reply.items,"usage":reply.usage,"model":cfg.model,"accounting":used,"time":now()}),
+                        )?;
+                        self.session.save()?;
+                    }
+                    return Ok(reply);
+                }
                 Err(error) => error,
             };
             self.session
                 .trace(&json!({"type":"error", "call":turn, "message":error.to_string()}))?;
             let api = error.downcast_ref::<ApiError>();
+            if !without_stream_options
+                && body.get("stream_options").is_some()
+                && api.is_some_and(|api| {
+                    api.status == 400 && api.body.to_string().contains("stream_options")
+                })
+            {
+                without_stream_options = true;
+                continue;
+            }
             if api.is_some_and(|e| e.status == 401)
                 && matches!(credential.kind, Kind::Chatgpt | Kind::Google)
                 && !refreshed
@@ -382,7 +773,17 @@ impl Agent {
                 }
                 return Err(error);
             }
-            let retryable = api.is_some_and(|e| {
+            let req_error = error.downcast_ref::<reqwest::Error>();
+            let stream_failure = error.is::<StreamInterrupted>()
+                || api.is_some_and(|e| {
+                    e.status == 200
+                        && !e.context_full()
+                        && !matches!(
+                            e.code(),
+                            Some("server_overloaded" | "policy_capacity_unavailable")
+                        )
+                });
+            let request_failure = api.is_some_and(|e| {
                 !matches!(
                     e.code(),
                     Some("insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached")
@@ -393,15 +794,49 @@ impl Agent {
                                 e.code(),
                                 Some("rate_limit_exceeded" | "rate_limit_error")
                             )))
-            }) || error
-                .downcast_ref::<reqwest::Error>()
+            }) || req_error
                 .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_body());
-            if !retryable || regular >= 5 {
+            let is_remote = reqwest::Url::parse(&cfg.api_base).ok().is_some_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    !host.eq_ignore_ascii_case("localhost")
+                        && !host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|address| address.is_loopback())
+                })
+            });
+            let has_lost_connection = is_remote
+                && cfg.retry.unbounded_connection_retries.unwrap_or(true)
+                && req_error.is_some_and(|e| e.is_connect() && !e.is_timeout());
+            let (layer, used, limit) = if stream_failure {
+                (
+                    "stream",
+                    &mut streams,
+                    Some(cfg.retry.stream_max_retries.unwrap_or(5).min(100)),
+                )
+            } else if request_failure
+                && regular < cfg.retry.request_max_retries.unwrap_or(4).min(100)
+            {
+                (
+                    "request",
+                    &mut regular,
+                    Some(cfg.retry.request_max_retries.unwrap_or(4).min(100)),
+                )
+            } else if has_lost_connection {
+                ("connection", &mut lost_connections, None)
+            } else {
+                return Err(error);
+            };
+            if limit.is_some_and(|limit| *used >= limit) {
                 return Err(error);
             }
-            let wait = api
-                .and_then(|error| error.retry_after)
-                .unwrap_or(0.2 * 2_f64.powi(regular as i32));
+            let wait = api.and_then(|error| error.retry_after).unwrap_or_else(|| {
+                if layer == "connection" {
+                    (5.0 * 2_f64.powi((*used).min(4) as i32)).min(60.0)
+                } else {
+                    (0.2 * 2_f64.powi((*used).min(10) as i32)).min(60.0)
+                }
+            });
             if wait > 24.0 * 3600.0
                 || cfg
                     .retry_budget_s
@@ -409,15 +844,36 @@ impl Agent {
             {
                 return Err(error);
             }
-            regular += 1;
+            *used = used.saturating_add(1);
             event(
-                json!({"type":"retry", "layer":"request", "reason":error.to_string(), "wait_s":wait,
-                "retry_at":now()+wait,"attempt":regular,"max_retries":5}),
+                json!({"type":"retry", "layer":layer, "reason":error.to_string(), "wait_s":wait,
+                "retry_at":now()+wait,"attempt":*used,"max_retries":limit}),
             );
             tokio::time::sleep(Duration::from_secs_f64(wait)).await;
             total_waited += wait;
         }
     }
+}
+
+#[derive(Debug)]
+struct CostLimit(f64);
+impl std::fmt::Display for CostLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "max_cost_usd={} reached", self.0)
+    }
+}
+impl std::error::Error for CostLimit {}
+
+fn grouped(value: u64) -> String {
+    let value = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in value.chars().enumerate() {
+        if index > 0 && (value.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 #[cfg(test)]

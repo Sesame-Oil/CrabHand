@@ -174,3 +174,18 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     log.unlink()
     run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
     assert f"tool install --upgrade --python 3.12 {tmp_path / 'checkout'}" in log.read_text()
+
+
+def test_install_sh_can_install_the_rust_crate_from_a_local_checkout(tmp_path):
+    import os
+    import subprocess
+    bin_dir = tmp_path / "home" / ".cargo" / "bin"
+    bin_dir.mkdir(parents=True)
+    command = bin_dir / "cargo"
+    command.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    command.chmod(0o755)
+    source = tmp_path / "checkout with spaces" / "rust"
+    script = Path(__file__).resolve().parents[1] / "install.sh"
+    result = subprocess.run(["/bin/sh", str(script), "--rust"], check=True, capture_output=True, text=True,
+                            env={**os.environ, "HOME": str(tmp_path / "home"), "FREEHAND_RUST_PATH": str(source)})
+    assert result.stdout.splitlines()[:5] == ["install", "--locked", "--force", "--path", str(source)]

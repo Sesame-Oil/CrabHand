@@ -1,4 +1,4 @@
-use super::{ApiError, MAX_RESPONSE, Reply, decode, retry_header};
+use super::{ApiError, Delta, MAX_RESPONSE, Reply, decode, responses_delta, retry_header};
 use crate::{
     agent::Steering,
     auth::Credential,
@@ -141,7 +141,7 @@ pub async fn send(
     credential: &Credential,
     body: &Value,
     inbox: &mut Steering,
-    mut on_delta: impl FnMut(&str),
+    mut on_delta: impl FnMut(Delta<'_>),
 ) -> Result<Reply> {
     let endpoint = format!("{}/responses", cfg.api_base.trim_end_matches('/'));
     let mut url = reqwest::Url::parse(&endpoint)?;
@@ -205,7 +205,8 @@ pub async fn send(
         .context("send WebSocket request")?;
     let mut chain = Chain::default();
     let mut size = 0_usize;
-    let mut deadline = Instant::now() + Duration::from_secs(300);
+    let idle = cfg.stream_idle_timeout();
+    let mut deadline = Instant::now() + idle;
     while Instant::now() < deadline {
         if chain.active {
             if let Some(id) = &chain.id {
@@ -237,10 +238,8 @@ pub async fn send(
                 );
                 let data: Value =
                     serde_json::from_str(&data).context("invalid WebSocket model event")?;
-                if data["type"] == "response.output_text.delta" {
-                    if let Some(delta) = data["delta"].as_str() {
-                        on_delta(delta);
-                    }
+                if let Some(delta) = responses_delta(&data) {
+                    on_delta(delta);
                 }
                 if chain.event(data, inbox)? {
                     break;
@@ -249,7 +248,7 @@ pub async fn send(
                     + if chain.last.is_some() && !chain.active {
                         Duration::from_secs(3)
                     } else {
-                        Duration::from_secs(300)
+                        idle
                     };
             }
             Message::Ping(_) => ws.flush().await?,

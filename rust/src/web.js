@@ -1,148 +1,758 @@
-const params = new URLSearchParams(location.search);
-const queryToken = params.get('token');
-const token = queryToken || (/^#[0-9a-f]{64}$/.test(location.hash) ? location.hash.slice(1) : '')
-  || sessionStorage.getItem('freehand-rs-token');
-if (queryToken) {
-  sessionStorage.setItem('freehand-rs-token', queryToken);
+const $ = id => document.getElementById(id);
+const fromUrl = new URLSearchParams(location.search).get('token')
+  || (/^#[0-9a-f]{64}$/.test(location.hash) ? location.hash.slice(1) : '');
+const token = fromUrl || sessionStorage.getItem('freehand-rs-token');
+if (fromUrl) {
+  sessionStorage.setItem('freehand-rs-token', fromUrl);
   history.replaceState(null, '', location.pathname);
 }
-const sessions = document.querySelector('#sessions');
-const status = document.querySelector('#status');
-const log = document.querySelector('#events');
-const live = document.querySelector('#live');
-const task = document.querySelector('#task');
-const run = document.querySelector('#run');
-const send = document.querySelector('#send');
-const stop = document.querySelector('#stop');
-const retry = document.querySelector('#retry');
-const diff = document.querySelector('#diff');
-const undo = document.querySelector('#undo');
-let after = 0;
+const sessions = $('sessions');
+const task = $('task');
+const status = $('status');
+const log = $('events');
+const live = $('live');
+const panel = $('workbench');
+const attachmentList = $('attachments');
+const queueList = $('queued');
+let selected = '';
 let busy = false;
-let steerable = false;
 let activeSession = null;
-let wait = 0;
+let steerable = false;
+let after = 0;
+let waitUntil = 0;
 let snapshotBusy = false;
-let wanted = '';
-async function api(path, method = 'GET', data) {
-  const res = await fetch(path, { method, cache: 'no-store', headers: {
+let pictures = [];
+let pendingFiles = 0;
+let changingSession = false;
+let draftRevision = 0;
+let draftTimer;
+let writeDraft = Promise.resolve();
+let toolOutput;
+let rows = [];
+let workspace = '';
+let switchingProject = false;
+let sending = false;
+let deferredEvents = [];
+
+const pathQuery = value => encodeURIComponent(value || '');
+async function request(path, method = 'GET', data, place = workspace) {
+  return fetch(path, { method, cache: 'no-store', headers: {
     'x-freehand-token': token, ...(data ? { 'content-type': 'application/json' } : {}),
+    ...(place ? { 'x-freehand-workspace': pathQuery(place) } : {}),
   }, body: data ? JSON.stringify(data) : undefined });
+}
+async function api(path, method = 'GET', data, place) {
+  const res = await request(path, method, data, place);
   if (res.status === 204) return {};
   const value = await res.json();
-  if (!res.ok) throw Error(value.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Error(value.error || ('HTTP ' + res.status));
   return value;
 }
-function add(text) {
+function button(name, action) {
+  const item = document.createElement('button');
+  item.type = 'button';
+  item.textContent = name;
+  item.onclick = async () => {
+    try { await action(); } catch (e) { status.textContent = e.message; }
+  };
+  return item;
+}
+function pre(text) {
   const item = document.createElement('pre');
   item.textContent = text;
-  log.append(item);
-  if (log.children.length > 256) log.firstElementChild.remove();
+  return item;
+}
+function render(text) {
+  const item = document.createElement('article');
+  item.innerHTML = markdown(text);
+  item.addEventListener('click', e => {
+    const file = e.target.closest('[data-file]');
+    if (file) workbench('file', file.dataset.file);
+    const copy = e.target.closest('.code-copy');
+    if (copy) navigator.clipboard?.writeText(copy.closest('pre')?.innerText || '');
+  });
+  return item;
+}
+function add(text, formatted = false) {
+  log.append(formatted ? render(text) : pre(text));
+  if (log.childElementCount > 256) log.firstElementChild.remove();
 }
 function controls() {
-  send.disabled = (busy && !steerable) || snapshotBusy;
-  send.textContent = busy && steerable ? "Send steering message" : "Run";
-  diff.disabled = undo.disabled = busy || snapshotBusy || !sessions.value;
-  stop.disabled = !busy;
-  retry.disabled = snapshotBusy || busy || !sessions.value || !sessions.selectedOptions[0]?.dataset.pending;
+  const enabled = !(snapshotBusy || pendingFiles || changingSession || sending || switchingProject);
+  $('send').disabled = !enabled || (busy && (!steerable || selected !== activeSession || pictures.length > 0));
+  $('send').textContent = busy && selected === activeSession ? 'Send steering message' : 'Run';
+  $('queue').hidden = !busy || selected !== activeSession;
+  $('queue').disabled = !enabled;
+  $('stop').disabled = !busy;
+  $('retry').disabled = !enabled || busy || !sessions.selectedOptions[0]?.dataset.pending;
+  $('diff').disabled = $('undo').disabled = !enabled || busy || !selected;
 }
-sessions.onchange = () => { wanted = sessions.value; controls(); };
-async function poll() {
+function draftData(session = selected) {
+  return { session: session || null, text: task.value, images: pictures.slice() };
+}
+function remember(data, place = workspace) {
+  writeDraft = writeDraft.catch(() => {}).then(() => api('/api/draft', 'POST', data, place));
+  return writeDraft;
+}
+function editedDraft() {
+  clearTimeout(draftTimer);
+  const data = draftData();
+  draftTimer = setTimeout(() => remember(data).catch(e => { status.textContent = e.message; }), 180);
+}
+function renderAttachments() {
+  attachmentList.replaceChildren(...pictures.map((file, i) => button((file.name || 'Image') + ' · Remove', () => {
+    pictures.splice(i, 1); renderAttachments(); editedDraft(); controls();
+  })));
+}
+function renderHistory(messages, target) {
+  target.replaceChildren(...messages.map(message => {
+    const item = message.role === 'assistant' ? render(message.text) : document.createElement('article');
+    if (message.role !== 'assistant') {
+      const label = document.createElement('strong');
+      label.textContent = message.role === 'user' ? 'You' : 'Bash';
+      item.append(label, pre(message.text));
+    }
+    for (const url of message.images || []) {
+      const photo = document.createElement('img');
+      photo.src = url;
+      photo.alt = 'Attached image';
+      item.append(photo);
+    }
+    return item;
+  }));
+}
+async function switchSession(id, save = true) {
+  if (id === selected && save && !changingSession) return;
+  clearTimeout(draftTimer);
+  const revision = ++draftRevision;
+  const previous = draftData();
+  const savePrevious = save && !changingSession;
+  changingSession = true;
+  selected = id;
+  sessions.value = id;
+  task.disabled = true;
+  controls();
   try {
-    const next = await api(`/api/status?after=${after}`);
-    document.body.dataset.ready = "true";
+    if (savePrevious) await remember(previous);
+    const data = await api('/api/draft?session=' + pathQuery(id));
+    if (revision !== draftRevision) return;
+    task.value = data.text || '';
+    pictures = Array.isArray(data.images) ? data.images : [];
+    renderAttachments();
+    log.replaceChildren();
+    live.textContent = '';
+    live.hidden = true;
+    toolOutput = null;
+    if (id) {
+      const history = await api('/api/history?session=' + pathQuery(id));
+      if (revision === draftRevision) renderHistory(history.messages, log);
+    }
+  } finally {
+    if (revision === draftRevision) { changingSession = false; task.disabled = false; controls(); }
+  }
+}
+sessions.onchange = () => switchSession(sessions.value).catch(e => { status.textContent = e.message; });
+function onEvent(e) {
+  if (e.sequence <= after) return;
+  if (sending && !selected) {
+    if (deferredEvents.length < 256) deferredEvents.push(e);
+    return;
+  }
+  after = e.sequence;
+  if (!selected || e.session !== selected || changingSession) return;
+  if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
+    waitUntil = 0;
+    live.textContent = '';
+    live.hidden = true;
+  }
+  if (e.type === 'user') add('You: ' + e.text);
+  if (e.type === 'text_delta') {
+    live.hidden = false;
+    if (live.textContent.length < 64000) live.append(e.text);
+  }
+  if (e.type === 'text') add(e.text, true);
+  if (e.type === 'tool_start') {
+    const step = document.createElement('details');
+    const title = document.createElement('summary');
+    title.textContent = e.args?.description || 'Running ' + e.name;
+    toolOutput = pre('');
+    step.append(title, toolOutput);
+    log.append(step);
+  }
+  if (e.type === 'tool_output' && toolOutput && toolOutput.textContent.length < 64000) toolOutput.append(e.text);
+  if (e.type === 'tool_end' && toolOutput) {
+    toolOutput.textContent = e.result;
+    if (!e.result.endsWith('[exit 0]')) toolOutput.parentElement.open = true;
+    toolOutput = null;
+  }
+  if (e.type === 'retry') { waitUntil = e.retry_at; add(e.reason + ' · Retrying in ' + Math.ceil(e.wait_s) + 's'); }
+  if (e.type === 'snapshot_error') add(e.message);
+  if (e.type === 'result' && e.error) add(e.error);
+}
+async function poll() {
+  const place = workspace;
+  try {
+    const next = await api('/api/status?after=' + after, 'GET', undefined, place);
+    if (place !== workspace) return;
+    document.body.dataset.ready = 'true';
     busy = next.busy;
-    steerable = next.steerable;
     activeSession = next.active_session;
-    const old = wanted;
-    sessions.replaceChildren(new Option('New session', ''));
-    for (const s of next.sessions) {
-      const option = new Option(s.title || s.id, s.id);
-      if (s.unfinished) option.dataset.pending = 'yes';
-      sessions.append(option);
+    steerable = next.steerable;
+    rows = next.sessions.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+    const options = [new Option('New session', '')];
+    for (const row of rows) {
+      if (row.archived && row.id !== selected) continue;
+      const option = new Option((row.pinned ? '★ ' : '') + (row.title || row.id), row.id);
+      if (row.unfinished) option.dataset.pending = 'yes';
+      options.push(option);
     }
-    sessions.value = old;
-    if (!sessions.value) sessions.selectedIndex = 0;
-    for (const e of next.events) {
-      after = e.sequence;
-      if (e.type === 'user') add(`You: ${e.text}`);
-      if (e.type === 'text_delta') {
-        live.hidden = false;
-        if (live.textContent.length < 64000) live.textContent += e.text;
-      }
-      if (e.type === 'text') add(e.text);
-      if (e.type === 'transport_fallback') add(e.reason);
-      if (e.type === 'snapshot_error') add(e.message);
-      if (e.type === 'tool_start') add(`Running ${e.name}`);
-      if (e.type === 'retry') { wait = e.retry_at; add(`${e.reason}. Retrying in ${Math.ceil(e.wait_s)}s.`); }
-      if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
-        live.textContent = '';
-        live.hidden = true;
-        wait = 0;
-      }
-      if (e.type === 'result' && e.error) add(e.error);
-    }
-    status.textContent = wait ? `Retry in ${Math.max(0, Math.ceil(wait - Date.now() / 1000))}s` : busy ? 'Running…' : 'Ready';
+    sessions.replaceChildren(...options);
+    sessions.value = selected;
+    if (sessions.selectedIndex < 0) sessions.selectedIndex = 0;
+    for (const e of next.events) onEvent(e);
+    const queued = (next.queued || []).filter(row => row.session === selected);
+    queueList.replaceChildren(...queued.map(row => button('Remove queued: ' + (row.text.slice(0, 48) || 'Image'), async () => {
+      const draft = await api('/api/queue/remove', 'POST', { id: row.id });
+      task.value += (task.value ? '\n' : '') + draft.text;
+      pictures.push(...draft.images);
+      renderAttachments(); editedDraft(); controls();
+    })));
+    status.textContent = waitUntil ? 'Retry in ' + Math.max(0, Math.ceil(waitUntil - Date.now() / 1000)) + 's'
+      : busy ? 'Running…' : 'Ready';
     controls();
   } catch (e) { status.textContent = e.message; }
-  setTimeout(poll, 1000);
+  finally { setTimeout(poll, 1000); }
 }
-async function submit(pending) {
+async function stream() {
+  const place = workspace;
   try {
-    if (busy && steerable && !pending) {
-      await api('/api/steer', 'POST', { session: activeSession, text: task.value });
-      task.value = '';
-      return;
+    const response = await request('/api/events?after=' + after, 'GET', undefined, place);
+    if (!response.ok || !response.body) return;
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let carry = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (place !== workspace) { await reader.cancel(); break; }
+      carry += value;
+      const records = carry.split('\n\n');
+      carry = records.pop();
+      for (const record of records) {
+        const line = record.split('\n').find(part => part.startsWith('data: '));
+        if (line) onEvent(JSON.parse(line.slice(6)));
+      }
     }
-    const result = await api('/api/run', 'POST', { text: task.value, session: sessions.value || null, retry: pending });
-    wanted = activeSession = result.session;
-    steerable = result.steerable;
-    if (!pending) task.value = '';
-    busy = true;
-    controls();
-  } catch (e) { add(e.message); }
+  } catch (_) {
+    // The status request also carries events while the connection is being re-established.
+  } finally { setTimeout(stream, 1000); }
 }
-run.onsubmit = e => { e.preventDefault(); submit(false); };
-retry.onclick = () => submit(true);
-stop.onclick = async () => { try { await api('/api/stop', 'POST'); } catch (e) { add(e.message); } };
-async function snapshot(restore) {
-  const session = sessions.value;
-  if (!session || busy || snapshotBusy) return;
-  if (restore && !window.confirm('Undo the last recorded turn’s file changes? The conversation will stay.')) return;
+async function submit(pending, queued = false) {
+  if (sending || pendingFiles || changingSession || switchingProject || (busy && selected !== activeSession)) return;
+  sending = true;
+  controls();
+  try {
+    const previous = selected;
+    clearTimeout(draftTimer);
+    if (busy && steerable && !pending && !queued) {
+      await api('/api/steer', 'POST', { session: activeSession, text: task.value });
+    } else {
+      const result = await api('/api/run', 'POST', {
+        text: task.value, session: selected || null, retry: pending, queue: queued, images: pending ? [] : pictures,
+      });
+      selected = activeSession = result.session;
+      steerable = result.steerable ?? steerable;
+      busy = true;
+    }
+    if (!pending) {
+      task.value = '';
+      pictures = [];
+      renderAttachments();
+      await remember(draftData(previous));
+    }
+    controls();
+  } catch (e) { status.textContent = e.message; }
+  finally {
+    sending = false;
+    const events = deferredEvents;
+    deferredEvents = [];
+    for (const event of events) onEvent(event);
+    controls();
+  }
+}
+$('run').onsubmit = e => { e.preventDefault(); submit(false); };
+$('retry').onclick = () => submit(true);
+$('queue').onclick = () => submit(false, true);
+$('stop').onclick = () => api('/api/stop', 'POST').catch(e => { status.textContent = e.message; });
+task.oninput = editedDraft;
+task.onkeydown = e => {
+  if (e.isComposing || e.key !== 'Enter' || e.shiftKey) return;
+  e.preventDefault();
+  submit(false, e.ctrlKey || e.metaKey);
+};
+async function addFiles(files) {
+  const revision = draftRevision;
+  pendingFiles += 1;
+  controls();
+  try {
+    for (const file of files) {
+      if (file.size > 4_000_000) throw Error(file.name + ' exceeds 4 MB');
+      if (file.type.startsWith('image/')) {
+        if (pictures.length >= 8) throw Error('Attach at most eight images');
+        const data = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',', 2)[1]);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+        if (revision !== draftRevision) return;
+        pictures.push({ name: file.name, data });
+      } else {
+        const value = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+        if (value.includes('\0') || value.length > 200_000) throw Error('Cannot attach ' + file.name + ' as text');
+        if (revision !== draftRevision) return;
+        const fence = String.fromCharCode(96).repeat(3);
+        task.value += '\n\n' + file.name + '\n' + fence + '\n' + value + '\n' + fence + '\n';
+      }
+    }
+  } catch (e) { status.textContent = e.message; }
+  finally {
+    pendingFiles -= 1;
+    if (revision === draftRevision) { renderAttachments(); editedDraft(); controls(); }
+  }
+}
+$('attachment').onchange = e => { addFiles(Array.from(e.target.files)); e.target.value = ''; };
+task.ondragover = e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); };
+task.ondrop = e => { if (e.dataTransfer.files.length) { e.preventDefault(); addFiles(Array.from(e.dataTransfer.files)); } };
+task.onpaste = e => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(Array.from(e.clipboardData.files)); } };
+
+function display(text) { panel.replaceChildren(pre(text)); }
+function sessionAction(action, data = {}) {
+  return api('/api/sessions', 'POST', { session: selected, action, ...data });
+}
+function download(name, contents, type) {
+  const url = URL.createObjectURL(new Blob([contents], { type }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+async function snapshots(restore) {
+  if (!selected || busy || snapshotBusy) return;
+  panel.hidden = false;
   snapshotBusy = true;
   controls();
   try {
     if (restore) {
-      await api('/api/snapshots/undo', 'POST', { session });
-      add('Undid the last recorded file changes.');
+      if (!window.confirm('Undo the last recorded turn’s file changes?')) return;
+      await api('/api/snapshots/undo', 'POST', { session: selected });
+      display('Undid the last recorded file changes.');
     } else {
-      const result = await api(`/api/snapshots?session=${encodeURIComponent(session)}`);
-      add((result.patch || 'No included file changes.') + (result.truncated ? '\n[Diff truncated]' : ''));
+      const result = await api('/api/snapshots?session=' + pathQuery(selected));
+      panel.replaceChildren();
+      if (result.patch) {
+        const view = document.createElement('div');
+        view.innerHTML = diffHtml(result.patch);
+        panel.append(view);
+      } else display('No included file changes.');
     }
-  } catch (e) { add(e.message); }
+  } catch (e) { display(e.message); }
   finally { snapshotBusy = false; controls(); }
 }
-diff.onclick = () => snapshot(false);
-undo.onclick = () => snapshot(true);
-
-const panel = document.querySelector('#workbench');
-const display = text => {
-  const pre = document.createElement('pre');
-  pre.textContent = text;
-  panel.replaceChildren(pre);
+$('diff').onclick = () => snapshots(false);
+$('undo').onclick = () => snapshots(true);
+async function search(trash) {
+  const input = document.createElement('input');
+  input.type = 'search';
+  input.placeholder = trash ? 'Find deleted sessions' : 'Search conversations';
+  const results = document.createElement('ul');
+  panel.replaceChildren(input, results);
+  let changes = 0;
+  const update = async () => {
+    const revision = ++changes;
+    const data = await api('/api/search?trash=' + trash + '&q=' + pathQuery(input.value));
+    if (revision !== changes) return;
+    results.replaceChildren(...data.hits.map(row => {
+      const item = document.createElement('li');
+      item.append(button(row.title || row.id, async () => {
+        if (trash) await sessionAction('restore', { session: row.id });
+        await switchSession(row.id);
+      }));
+      if (row.snippet) item.append(' ' + row.snippet);
+      return item;
+    }));
+  };
+  input.oninput = () => update().catch(e => { status.textContent = e.message; });
+  await update();
+  input.focus();
+}
+async function manage() {
+  if (!selected) { display('Choose a saved session first.'); return; }
+  const row = rows.find(value => value.id === selected);
+  const title = document.createElement('input');
+  title.value = row?.title || '';
+  title.placeholder = 'Session title';
+  panel.replaceChildren(title,
+    button('Rename', async () => { await sessionAction('rename', { title: title.value }); }),
+    button(row?.pinned ? 'Unpin' : 'Pin', async () => { await sessionAction('pin', { on: !row?.pinned }); }),
+    button(row?.archived ? 'Unarchive' : 'Archive', async () => { await sessionAction('archive', { on: !row?.archived }); }),
+    button('Fork', async () => { const fork = await sessionAction('fork'); await switchSession(fork.id); }),
+    button('Move to Trash', async () => {
+      if (busy || !window.confirm('Move this session to Trash?')) return;
+      await remember({ session: selected, text: '', images: [] });
+      await sessionAction('delete');
+      await switchSession('', false);
+    }),
+    ...['md', 'html'].map(format => button('Export ' + format.toUpperCase(), async () => {
+      const file = await sessionAction('export', { format });
+      download('freehand-' + selected + '.' + format, file.contents, 'text/plain;charset=utf-8');
+    })),
+    button('Context', async () => display(JSON.stringify(await sessionAction('context'), null, 2))));
+}
+function theme(value) {
+  document.documentElement.dataset.theme = value === 'system'
+    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : value;
+}
+async function projects() {
+  const data = await api('/api/projects', 'GET', undefined, '');
+  const picker = $('projects');
+  picker.replaceChildren(...data.projects.map(row => new Option(
+    (row.standalone ? 'No project · ' + row.path.split(/[\\/]/).pop().slice(0, 6) : row.name || row.path)
+      + (row.busy ? ' · Running' : ''), row.path === data.cwd ? '' : row.path
+  )));
+  picker.value = workspace;
+}
+async function openWorkspace(path) {
+  if (switchingProject || sending || path === workspace) return;
+  const old = workspace;
+  switchingProject = true;
+  controls();
+  try {
+    clearTimeout(draftTimer);
+    await remember(draftData(), old);
+    workspace = path;
+    selected = '';
+    activeSession = null;
+    after = 0;
+    busy = false;
+    panel.hidden = true;
+    sessions.replaceChildren(new Option('New session', ''));
+    await switchSession('', false);
+    await projects();
+  } finally { switchingProject = false; controls(); }
+}
+function editProject(action, path) {
+  return api('/api/projects', 'POST', { action, path }, '');
+}
+$('projects').onchange = e => openWorkspace(e.target.value).catch(error => { status.textContent = error.message; });
+$('open-project').onclick = async () => {
+  try {
+    const path = window.freehandDesktop?.pickFolder
+      ? await window.freehandDesktop.pickFolder() : window.prompt('Project folder');
+    if (path) await openWorkspace((await editProject('open', path)).path);
+  } catch (e) { status.textContent = e.message; }
 };
-const button = (name, select) => {
-  const item = document.createElement('button');
-  item.type = 'button';
-  item.textContent = name;
-  item.onclick = select;
-  return item;
-};
+$('no-project').onclick = () => editProject('standalone').then(result => openWorkspace(result.path))
+  .catch(e => { status.textContent = e.message; });
+async function settings() {
+  const data = await api('/api/settings');
+  panel.replaceChildren();
+  const set = (key, value) => api('/api/settings', 'POST', { key, value });
+  const choose = (label, key, options, current) => {
+    const wrapper = document.createElement('label');
+    const select = document.createElement('select');
+    select.replaceChildren(...options.map(value => new Option(value, value)));
+    select.value = current;
+    select.onchange = () => set(key, select.value).catch(e => { status.textContent = e.message; });
+    wrapper.append(label + ' ', select, ' ');
+    panel.append(wrapper);
+    return select;
+  };
+  const appearances = choose('Theme', 'web_theme', ['system', 'light', 'dark'], data.web_theme || 'system');
+  appearances.addEventListener('change', () => theme(appearances.value));
+  choose('Effort', 'reasoning_effort', ['none', 'low', 'medium', 'high', 'xhigh', 'max'], data.reasoning_effort);
+  for (const [label, key, fallback] of [
+    ['Progress updates', 'progress_updates', true], ['Auto resume after plan limit', 'auto_resume_usage_limit', true],
+    ['File snapshots', 'snapshots', false],
+  ]) {
+    const wrapper = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = data[key] ?? fallback;
+    input.onchange = () => set(key, input.checked).catch(e => { status.textContent = e.message; });
+    wrapper.append(input, label + ' ');
+    panel.append(wrapper);
+  }
+  const model = document.createElement('input');
+  model.value = data.model || '';
+  model.placeholder = 'Model ID';
+  model.setAttribute('list', 'available-models');
+  const matches = document.createElement('datalist');
+  matches.id = 'available-models';
+  panel.append(model, matches, button('List models', async () => {
+    const data = await api('/api/models');
+    matches.replaceChildren(...data.models.map(row => new Option(row.display_name || row.slug, row.slug)));
+  }), button('Set model', async () => {
+    if (selected) await sessionAction('model', { model: model.value });
+    else await set('model', model.value);
+  }));
+  panel.append(button('Connections', connectionsPanel));
+}
+function field(label, value = '', type = 'text') {
+  const wrap = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = type;
+  input.value = value;
+  wrap.append(label + ' ', input);
+  return { wrap, input };
+}
+async function connectionsPanel(pick) {
+  const data = await api('/api/connections');
+  const picker = document.createElement('select');
+  picker.replaceChildren(...data.connections.map(row => new Option(
+    row.name + (row.id === data.active ? ' · Default' : ''), row.id
+  )), new Option('New connection', ''));
+  picker.value = pick ?? data.active;
+  picker.onchange = () => connectionsPanel(picker.value).catch(e => { status.textContent = e.message; });
+  const stored = data.connections.find(row => row.id === picker.value);
+  const current = stored?.config || {};
+  const name = field('Name', stored?.name);
+  const endpoint = field('API base', current.api_base || '');
+  const model = field('Model', current.model || '');
+  const key = field('API key', '', 'password');
+  key.input.autocomplete = 'off';
+  const protocol = document.createElement('select');
+  protocol.replaceChildren(...['openai-responses', 'openai-chat', 'anthropic', 'copilot'].map(value => new Option(value, value)));
+  protocol.value = current.provider || 'openai-responses';
+  const auth = document.createElement('select');
+  auth.replaceChildren(...['auto', 'api_key', 'chatgpt', 'google', 'none'].map(value => new Option(value, value)));
+  auth.value = current.auth || 'auto';
+  const models = document.createElement('textarea');
+  models.placeholder = 'Saved model IDs, one per line';
+  models.value = (stored?.models || []).join('\n');
+  const change = (operation, fields = {}) => api('/api/connections', 'POST', { operation, id: picker.value || null, ...fields });
+  const save = async () => {
+    const config = { ...current, provider: protocol.value, auth: auth.value, api_base: endpoint.input.value.trim() || null,
+      model: model.input.value.trim() || null };
+    const reply = await change('save', { name: name.input.value, config, key: key.input.value || null });
+    key.input.value = '';
+    await connectionsPanel(reply.id);
+  };
+  panel.replaceChildren(picker, name.wrap, protocol, auth, endpoint.wrap, model.wrap, key.wrap, button('Save', save));
+  if (stored) panel.append(models,
+    button('Save model list', () => change('models', { models: models.value.split(/\r?\n/) })),
+    button('Load model list', async () => {
+      const reply = await api('/api/models?connection=' + pathQuery(picker.value));
+      models.value = reply.models.map(row => row.slug).join('\n');
+    }),
+    button('Make default', async () => { await change('activate'); await connectionsPanel(picker.value); }),
+    button('Delete connection', async () => {
+      if (window.confirm('Delete this saved connection?')) { await change('delete', { confirm: true }); await connectionsPanel(); }
+    }));
+  for (const [label, service] of [['ChatGPT', 'chatgpt'], ['GitHub Copilot', 'copilot']]) {
+    panel.append(button('Sign in to ' + label, () => {
+      const allow_plaintext = service === 'copilot' && window.confirm('Allow the official SDK to store the Copilot sign-in?');
+      if (service === 'copilot' && !allow_plaintext) return;
+      return api('/api/auth', 'POST', { action: 'login', service, allow_plaintext });
+    }), button('Sign out of ' + label, () => api('/api/auth', 'POST', { action: 'logout', service })));
+  }
+}
+async function toolsPanel() {
+  const reply = await api('/api/tools');
+  const servers = document.createElement('ul');
+  const skills = document.createElement('ul');
+  const action = (action, name, fields = {}) => api('/api/tools', 'POST', { action, name, ...fields });
+  for (const row of reply.servers) {
+    const item = document.createElement('li');
+    item.append(button(row.name, async () => {
+      const result = await api('/api/tools?server=' + pathQuery(row.name));
+      item.append(pre(result.tools.map(tool => tool.name + ' · ' + (tool.description || '')).join('\n')));
+    }), button('Remove', async () => {
+      if (window.confirm('Remove ' + row.name + '?')) {
+        await action('mcp-remove', row.name, { confirm: true }); await toolsPanel();
+      }
+    }));
+    servers.append(item);
+  }
+  const name = field('MCP server name');
+  const url = field('HTTP URL');
+  const command = field('Stdio executable');
+  const args = field('Stdio arguments as JSON');
+  const add = button('Save MCP server', async () => {
+    const spec = url.input.value ? { url: url.input.value } : {
+      command: command.input.value, args: args.input.value ? JSON.parse(args.input.value) : [],
+    };
+    await action('mcp-save', name.input.value, { spec }); await toolsPanel();
+  });
+  const skillName = field('User skill name');
+  const contents = document.createElement('textarea');
+  contents.placeholder = 'SKILL.md';
+  for (const skill of reply.skills) {
+    const item = document.createElement('li');
+    item.textContent = skill.name + ' · ' + skill.description;
+    if (skill.personal) item.append(button('Edit', async () => {
+      const data = await action('skill-read', skill.name);
+      skillName.input.value = skill.name;
+      contents.value = data.text;
+      contents.focus();
+    }));
+    skills.append(item);
+  }
+  const importSkill = document.createElement('input');
+  importSkill.type = 'file';
+  importSkill.accept = '.md';
+  importSkill.onchange = async () => {
+    const file = importSkill.files[0];
+    if (file && file.size <= 256000) contents.value = await file.text();
+  };
+  panel.replaceChildren(servers, name.wrap, url.wrap, command.wrap, args.wrap, add, skills, skillName.wrap, contents, importSkill,
+    button('Save skill', async () => {
+      const replace = reply.skills.some(row => row.personal && row.name === skillName.input.value);
+      if (replace && !window.confirm('Replace this skill?')) return;
+      await action('skill-save', skillName.input.value, { text: contents.value, confirm: replace }); await toolsPanel();
+    }),
+    button('Remove skill', async () => {
+      if (!window.confirm('Remove this skill?')) return;
+      await action('skill-remove', skillName.input.value, { confirm: true }); await toolsPanel();
+    }));
+}
+async function gitPanel() {
+  const output = pre((await api('/api/workbench/git')).status);
+  const controls = document.createElement('div');
+  controls.className = 'buttons';
+  const git = async (action, fields = {}) => {
+    const reply = await api('/api/workbench/git', 'POST', { action, ...fields });
+    if (['diff', 'show'].includes(action)) {
+      const diff = document.createElement('div');
+      diff.innerHTML = diffHtml(reply.status);
+      output.replaceChildren(diff);
+    } else {
+      output.textContent = reply.status || (await api('/api/workbench/git')).status;
+    }
+  };
+  const withValue = (label, action, field, promptText) => button(label, () => {
+    const value = window.prompt(promptText);
+    if (value?.trim()) return git(action, { [field]: value });
+  });
+  for (const [label, key] of [
+    ['Status', 'status'], ['Branches', 'branches'], ['Worktrees', 'worktrees'], ['Remotes', 'remotes'],
+    ['Diff', 'diff'], ['Stashes', 'stash-list'], ['Stash', 'stash'], ['Pop stash', 'stash-pop'],
+    ['Fetch', 'fetch'], ['Fast-forward pull', 'pull'],
+  ]) controls.append(button(label, () => git(key)));
+  controls.append(button('Staged diff', () => git('diff', { staged: true })),
+    withValue('Stage file', 'stage', 'path', 'File relative to this folder'),
+    withValue('Unstage file', 'unstage', 'path', 'File relative to this folder'),
+    withValue('Commit', 'commit', 'message', 'Commit message'),
+    withValue('Inspect commit', 'show', 'name', 'Commit or reference'),
+    withValue('Switch branch', 'switch', 'name', 'Existing branch'),
+    withValue('Create branch', 'branch', 'name', 'New branch'),
+    withValue('Merge branch', 'merge', 'name', 'Branch to merge'),
+    withValue('Delete merged branch', 'delete-branch', 'name', 'Merged branch to delete'),
+    button('Push', () => { if (window.confirm('Push the current branch?')) return git('push'); }),
+    button('Create worktree', async () => {
+      const branch = window.prompt('New worktree branch');
+      if (!branch?.trim()) return;
+      const state = await api('/api/projects', 'GET', undefined, '');
+      const result = await api('/api/projects', 'POST', { action: 'worktree', path: workspace || state.cwd, branch });
+      await openWorkspace(result.path);
+    }));
+  panel.replaceChildren(controls, output);
+}
+function previewFile(result, path) {
+  if (result.kind === 'image') {
+    const image = document.createElement('img');
+    image.alt = path;
+    image.src = result.url;
+    panel.replaceChildren(image);
+  } else if (result.kind === 'pdf') {
+    panel.replaceChildren(button('Open PDF', () => {
+      const bytes = Uint8Array.from(atob(result.data), char => char.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      window.open(url, '_blank', 'noopener,noreferrer');
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }));
+  } else if (Array.isArray(result.rows)) {
+    const table = document.createElement('table');
+    for (const row of result.rows) {
+      const tr = table.insertRow();
+      for (const cell of row) tr.insertCell().textContent = cell;
+    }
+    panel.replaceChildren(table);
+  } else if (/\.md$/i.test(path)) panel.replaceChildren(render(result.text || ''));
+  else display((result.text || '') + (result.truncated ? '\n[Preview truncated]' : ''));
+}
+async function terminalPanel(selectedId) {
+  const place = workspace;
+  const endpoint = '/api/workbench/terminals';
+  const reply = await api(endpoint);
+  if (place !== workspace) return;
+  const picker = document.createElement('select');
+  picker.replaceChildren(new Option('Select terminal', ''), ...reply.terminals.map((row, i) =>
+    new Option('Terminal ' + (i + 1) + (row.running ? '' : ' · Exited'), row.id)));
+  const id = selectedId || reply.terminals.at(-1)?.id || '';
+  picker.value = id;
+  picker.onchange = () => terminalPanel(picker.value).catch(e => { status.textContent = e.message; });
+  const bar = document.createElement('div');
+  bar.className = 'buttons';
+  const command = (action, fields = {}) => api(endpoint, 'POST', { action, id, ...fields }, place);
+  bar.append(picker, button('New terminal', async () => {
+    const session = await command('start');
+    await terminalPanel(session.id);
+  }));
+  panel.replaceChildren(bar);
+  if (!id) return;
+  const node = document.createElement('div');
+  node.className = 'terminal';
+  node.tabIndex = 0;
+  node.setAttribute('aria-label', 'Terminal input and output');
+  panel.append(node);
+  bar.append(button('Close terminal', async () => { await command('stop'); node.textContent = 'Terminal closed'; }));
+  let outbound = Promise.resolve();
+  const input = text => {
+    outbound = outbound.catch(() => {}).then(() => command('send', { text }));
+    outbound.catch(e => { status.textContent = e.message; });
+  };
+  const screen = new FreehandTerminal.Screen(24, 80, input);
+  node.onkeydown = e => {
+    const value = FreehandTerminal.keyInput(e, screen);
+    if (value) { e.preventDefault(); input(value); }
+  };
+  node.onpaste = e => {
+    e.preventDefault();
+    const value = e.clipboardData.getData('text');
+    input(screen.bracketedPaste ? '\x1b[200~' + value + '\x1b[201~' : value);
+  };
+  const bounds = new ResizeObserver(() => {
+    if (!node.isConnected || place !== workspace) { bounds.disconnect(); return; }
+    const cols = Math.max(10, Math.min(500, Math.floor(node.clientWidth / 8.5)));
+    const rows = Math.max(4, Math.min(250, Math.floor(node.clientHeight / 20)));
+    screen.resize(rows, cols);
+    FreehandTerminal.render(screen, node);
+    command('resize', { cols, rows }).catch(() => {});
+  });
+  bounds.observe(node);
+  let cursor = 0;
+  const refresh = async () => {
+    if (!node.isConnected || place !== workspace) { bounds.disconnect(); return; }
+    try {
+      const reply = await api(endpoint + '?id=' + pathQuery(id) + '&after=' + cursor, 'GET', undefined, place);
+      cursor = reply.after;
+      if (reply.text) {
+        screen.write(reply.text);
+        FreehandTerminal.render(screen, node);
+      }
+      if (reply.running) setTimeout(refresh, 180);
+      else { bounds.disconnect(); bar.append('Exited' + (reply.exit_code === null ? '' : ' · ' + reply.exit_code)); }
+    } catch (e) { bounds.disconnect(); status.textContent = e.message; }
+  };
+  refresh();
+  node.focus();
+}
 async function workbench(action, path = '') {
   panel.hidden = false;
   try {
     if (action === 'files') {
-      const state = await api(`/api/workbench/files?path=${encodeURIComponent(path)}`);
+      const state = await api('/api/workbench/files?path=' + pathQuery(path));
       panel.replaceChildren();
       const header = document.createElement('h2');
       header.textContent = state.path || 'Workspace files';
@@ -155,34 +765,50 @@ async function workbench(action, path = '') {
         entries.append(row);
       };
       if (path) addEntry('Parent folder', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/')));
-      for (const f of state.files) {
-        addEntry(f.kind === 'directory' ? `${f.name}/` : f.name,
-          () => workbench(f.kind === 'directory' ? 'files' : 'file', f.path));
+      for (const file of state.files) {
+        addEntry(file.name + (file.kind === 'directory' ? '/' : ''),
+          () => workbench(file.kind === 'directory' ? 'files' : 'file', file.path));
       }
-      if (state.truncated) panel.append(document.createTextNode('Showing up to 600 entries.'));
     } else if (action === 'file') {
-      const result = await api(`/api/workbench/file?path=${encodeURIComponent(path)}`);
-      display(result.text + (result.truncated ? '\n[Preview truncated]' : ''));
-      panel.prepend(button('Back to files', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/'))));
+      const result = await api('/api/workbench/file?path=' + pathQuery(path));
+      previewFile(result, path);
+      panel.prepend(button('Back to files', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/'))),
+        button('Download', async () => {
+          const reply = await request('/api/workbench/download?path=' + pathQuery(path));
+          if (!reply.ok) throw Error((await reply.json()).error || 'Download failed');
+          download(path.split(/[\\/]/).pop(), await reply.blob(), 'application/octet-stream');
+        }));
     } else if (action === 'git') {
-      display((await api('/api/workbench/git')).status);
+      await gitPanel();
+    } else if (action === 'terminal') {
+      await terminalPanel();
     } else if (action === 'history') {
-      if (!sessions.value) { display('Choose a saved session first.'); return; }
-      const result = await api(`/api/history?session=${encodeURIComponent(sessions.value)}`);
-      display(result.messages.map(m => `${m.role}: ${m.text}`).join('\n\n') || 'No saved messages.');
+      if (!selected) { display('Choose a saved session first.'); return; }
+      const result = await api('/api/history?session=' + pathQuery(selected));
+      renderHistory(result.messages, panel);
     } else if (action === 'health') {
       const service = await api('/api/ping');
-      display(`Rust service online · ${service.busy ? 'Running a turn' : 'Idle'}`);
-    }
+      display('Rust service online · ' + (service.busy ? 'Running a turn' : 'Idle'));
+    } else if (action === 'search' || action === 'trash' || action === 'find') {
+      await search(action === 'trash');
+    } else if (action === 'settings') await settings();
+    else if (action === 'manage') await manage();
+    else if (action === 'tools') await toolsPanel();
   } catch (e) { display(e.message); }
 }
-for (const key of ['files', 'git', 'history', 'health']) {
-  document.querySelector(`#${key}`).onclick = () => workbench(key);
+for (const key of ['files', 'git', 'history', 'health', 'search', 'settings', 'manage', 'trash', 'terminal', 'tools']) {
+  $(key).onclick = () => workbench(key);
 }
 window.freehandDesktop?.onCommand((command, value) => {
   if (command === 'workbench') workbench(value);
-  if (command === 'new') { wanted = ''; sessions.value = ''; task.focus(); }
-  if (command === 'find') sessions.focus();
+  else if (command === 'new') switchSession('').then(() => task.focus());
+  else if (command === 'find' || command === 'settings') workbench(command);
+  else if (command === 'folder' && value) {
+    editProject('open', value).then(done => openWorkspace(done.path)).catch(e => { status.textContent = e.message; });
+  }
 });
-
+api('/api/settings').then(data => theme(data.web_theme || 'system')).catch(() => {});
+projects().catch(e => { status.textContent = e.message; });
+switchSession('', false).catch(e => { status.textContent = e.message; });
 poll();
+stream();

@@ -1,0 +1,259 @@
+use anyhow::{Context, Result, ensure};
+use freehand_rs::{
+    agent::Agent,
+    config, context, instructions, mcp, models,
+    session::{self, Session},
+};
+use serde_json::{Value, json};
+use std::{env, ffi::OsStr, path::Path, process::Stdio};
+use tokio::{io::AsyncWriteExt, process::Command};
+
+pub fn text(item: &Value) -> String {
+    let content = &item["content"];
+    content.as_str().map(str::to_owned).unwrap_or_else(|| {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<String>()
+    })
+}
+
+fn edit_settings(home: &Path, key: &str, value: Value) -> Result<()> {
+    config::edit_document(home, |data| {
+        data.insert(key.into(), value);
+        Ok(())
+    })
+}
+
+pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
+    let (command, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    let arg = arg.trim();
+    let cwd = agent.session.info.cwd.clone();
+    let home = agent.session.home().to_owned();
+    let message = match command {
+        "/model" => {
+            if arg.is_empty() {
+                let mut found =
+                    models::discover(&home, &agent.http, &agent.store, &agent.session.config)
+                        .await?;
+                found.truncate(40);
+                let list = found
+                    .iter()
+                    .filter_map(|row| row["slug"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "{}\n\nUse /model NAME to change models.\n{list}",
+                    agent.session.config.model
+                )
+            } else {
+                let mut cfg = agent.session.config.clone();
+                cfg.model = arg.into();
+                cfg.context_window = models::context_window(&home, arg);
+                cfg.validate()?;
+                agent.session.config = cfg;
+                agent.session.save_config()?;
+                format!("Model: {arg}")
+            }
+        }
+        "/effort" => {
+            if arg.is_empty() {
+                format!(
+                    "Effort: {} · /effort none|low|medium|high|xhigh|max",
+                    agent
+                        .session
+                        .config
+                        .reasoning_effort
+                        .as_deref()
+                        .unwrap_or_default()
+                )
+            } else {
+                ensure!(
+                    ["none", "low", "medium", "high", "xhigh", "max"].contains(&arg),
+                    "invalid effort"
+                );
+                agent.session.config.reasoning_effort = Some(arg.into());
+                agent.session.save_config()?;
+                format!("Effort: {arg}")
+            }
+        }
+        "/status" | "/usage" => serde_json::to_string_pretty(&json!({
+            "model":agent.session.config.model,"provider":agent.session.config.provider,
+            "context":context::info(&agent.session),"usage":agent.session.info.usage,
+        }))?,
+        "/rename" => {
+            ensure!(!arg.is_empty(), "use /rename TITLE");
+            agent.session.info.title = Some(arg.chars().take(100).collect());
+            agent.session.save()?;
+            format!("Renamed to {arg}")
+        }
+        "/new" | "/clear" => {
+            agent.session = Session::create(&home, cwd, agent.session.config.clone())?;
+            format!("New session {}", agent.session.info.id)
+        }
+        "/fork" | "/branch" => {
+            agent.session = agent.session.fork_at(agent.session.items.len())?;
+            format!("Forked as {}", agent.session.info.id)
+        }
+        "/resume" => {
+            if arg.is_empty() {
+                session::list(&home, Some(&cwd))?
+                    .iter()
+                    .take(40)
+                    .map(|row| format!("{}\t{}", row.id, row.title.as_deref().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                let row = session::find(&home, &cwd, Some(arg))?;
+                if row.id != agent.session.info.id {
+                    agent.session = Session::open(&home, row)?;
+                }
+                format!("Opened {}", agent.session.info.id)
+            }
+        }
+        "/context" => {
+            let spec = env::var("VISUAL")
+                .or_else(|_| env::var("EDITOR"))
+                .unwrap_or_else(|_| "vi".into());
+            let mut parts = spec.split_whitespace();
+            let editor = parts.next().context("configure VISUAL or EDITOR")?;
+            let status = Command::new(editor)
+                .args(parts)
+                .arg(agent.session.dir.join("transcript.json"))
+                .status()
+                .await?;
+            ensure!(status.success(), "editor exited with {status}");
+            agent.session.reload_items()?;
+            "Reloaded transcript".into()
+        }
+        "/mcp" => {
+            let servers = mcp::servers(&home)?;
+            if arg.is_empty() {
+                servers.keys().cloned().collect::<Vec<_>>().join("\n")
+            } else {
+                let spec = servers.get(arg).context("unknown MCP server")?;
+                let mut connection = mcp::Connection::open(
+                    agent.http.clone(),
+                    spec.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .await?;
+                connection
+                    .tools()
+                    .await?
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "/thinking" => {
+            let value = if arg.is_empty() { "titles" } else { arg };
+            ensure!(
+                ["titles", "full", "off"].contains(&value),
+                "use /thinking titles|full|off"
+            );
+            edit_settings(&home, "show_thinking", json!(value))?;
+            format!("Thinking: {value}")
+        }
+        "/theme" => {
+            let value = if arg.is_empty() { "auto" } else { arg };
+            ensure!(
+                ["auto", "light", "dark"].contains(&value),
+                "use /theme auto|light|dark"
+            );
+            edit_settings(&home, "theme", json!(value))?;
+            format!("Theme: {value}")
+        }
+        "/copy" => {
+            let index = arg
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .unwrap_or_default();
+            let item = agent
+                .session
+                .items
+                .iter()
+                .rev()
+                .filter(|item| item["role"] == "assistant" && !text(item).is_empty())
+                .nth(index)
+                .context("no matching reply")?;
+            let answer = text(item);
+            let copy = if arg == "code" {
+                answer
+                    .split("```")
+                    .nth(1)
+                    .and_then(|code| code.split_once('\n'))
+                    .map_or(answer.as_str(), |(_, code)| code)
+            } else {
+                &answer
+            };
+            clipboard(copy).await?;
+            "Copied to the clipboard.".into()
+        }
+        "/export" => {
+            let filename = if arg.is_empty() {
+                "freehand-session.html"
+            } else {
+                arg
+            };
+            let path = cwd.join(filename);
+            session::write_atomic(&path, crate::html_export(&agent.session.items).as_bytes())?;
+            format!("Exported {}", path.display())
+        }
+        _ if input.starts_with('!') => {
+            let shell = input[1..].trim();
+            ensure!(!shell.is_empty(), "enter a shell command after !");
+            return agent.shell(shell, true).await.map(Some);
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(message))
+}
+
+pub fn visible(role: &str, content: &str) -> Option<String> {
+    if role == "user" {
+        let message = instructions::user_text(content);
+        (!message.starts_with("[harness]")).then(|| format!("user: {message}"))
+    } else if role == "assistant" {
+        Some(format!("assistant: {content}"))
+    } else {
+        None
+    }
+}
+
+async fn clipboard(text: &str) -> Result<()> {
+    let choices: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip.exe", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("clip.exe", &[]),
+        ]
+    };
+    for (command, args) in choices {
+        let Ok(mut child) = Command::new(OsStr::new(command))
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes()).await;
+        }
+        if child.wait().await.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("clipboard command is unavailable")
+}
