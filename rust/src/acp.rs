@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use freehand_rs::{
     agent::Agent,
@@ -297,12 +297,9 @@ fn turn_update(event: &Value, tool: &mut Option<String>, streamed: &mut String) 
             }
             text_chunk("agent_message_chunk", rest)
         }
-        "retry" => text_chunk(
+        "retry" | "transport_fallback" => text_chunk(
             "agent_message_chunk",
-            &format!(
-                "\n[Retrying: {}]\n",
-                event["reason"].as_str().unwrap_or_default()
-            ),
+            "\n\n[Retrying the model request; partial output may repeat.]\n\n",
         ),
         "tool_start" => {
             let tid = uuid::Uuid::new_v4().to_string();
@@ -410,6 +407,16 @@ impl Server {
                         return Err(BUSY);
                     }
                     let session = Session::open(&self.home, selected).map_err(|_| BUSY)?;
+                    if !self
+                        .store
+                        .has_api_credentials(&session.config)
+                        .map_err(|_| INTERNAL)?
+                    {
+                        return Err(RpcError(
+                            -32000,
+                            "Authentication required. Run `freehand-rs login` first.",
+                        ));
+                    }
                     #[cfg(unix)]
                     let broker = conversation.broker.clone();
                     self.start(
@@ -670,7 +677,7 @@ fn input() -> mpsc::Receiver<io::Result<Vec<u8>>> {
         loop {
             let mut data = Vec::new();
             let result = (&mut stdin)
-                .take((MAX_MESSAGE + 2) as u64)
+                .take((MAX_MESSAGE + 1) as u64)
                 .read_until(b'\n', &mut data);
             let data = match result {
                 Ok(0) => break,
@@ -778,9 +785,8 @@ pub async fn serve(
     })
     .await;
     drop(server);
-    ensure!(
-        timeout(Duration::from_secs(5), written).await.is_ok(),
-        "ACP client stopped reading"
-    );
+    // A disconnected client is a normal shutdown, even if the stdout thread is
+    // still waiting for its pipe to become writable.
+    let _ = timeout(Duration::from_secs(5), written).await;
     Ok(())
 }

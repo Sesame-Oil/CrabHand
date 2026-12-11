@@ -160,6 +160,46 @@ impl Store {
         self.save(&data)
     }
 
+    /// Check local credentials without refreshing a token or contacting a provider.
+    pub fn has_api_credentials(&self, cfg: &Config) -> Result<bool> {
+        if matches!(cfg.auth, Auth::None | Auth::Google) || cfg.provider == Provider::Copilot {
+            return Ok(true);
+        }
+        let data = self.read()?;
+        let key = Self::api_key(cfg, &data);
+        Ok(if Self::uses_plan(cfg, &data, key.is_some()) {
+            Self::active_plan(&data)
+        } else {
+            key.is_some() || !Self::requires_key(cfg)
+        })
+    }
+
+    fn api_key(cfg: &Config, data: &Value) -> Option<String> {
+        env::var(&cfg.api_key_env)
+            .ok()
+            .filter(|key| !key.is_empty())
+            .or_else(|| {
+                data["api_keys"][&cfg.api_key_env]
+                    .as_str()
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    fn uses_plan(cfg: &Config, data: &Value, has_key: bool) -> bool {
+        cfg.allows_plan_auth()
+            && (cfg.auth == Auth::Chatgpt
+                || (cfg.auth == Auth::Auto
+                    && Self::active_plan(data)
+                    && (cfg.api_key_env == cfg.provider.defaults().2 || !has_key)))
+    }
+
+    fn requires_key(cfg: &Config) -> bool {
+        cfg.auth == Auth::ApiKey
+            || cfg.provider == Provider::Anthropic
+            || cfg.api_base.trim_end_matches('/') == OPENAI_BASE
+    }
+
     pub async fn credential(&self, cfg: &Config, refresh: bool) -> Result<Credential> {
         #[cfg(test)]
         if self.fake_chatgpt {
@@ -196,42 +236,22 @@ impl Store {
             });
         }
         let data = self.read()?;
-        let env_key = || {
-            env::var(&cfg.api_key_env)
-                .ok()
-                .filter(|key| !key.is_empty())
-        };
-        let key = || {
-            env_key().or_else(|| {
-                data["api_keys"][&cfg.api_key_env]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            })
-        };
-        let plan = cfg.allows_plan_auth()
-            && (cfg.auth == Auth::Chatgpt
-                || (cfg.auth == Auth::Auto
-                    && Self::active_plan(&data)
-                    && (cfg.api_key_env == cfg.provider.defaults().2 || key().is_none())));
-        if plan {
+        let key = Self::api_key(cfg, &data);
+        if Self::uses_plan(cfg, &data, key.is_some()) {
             return Ok(Credential {
                 kind: Kind::Chatgpt,
                 token: Some(self.plan_token(&data, refresh).await?),
                 subject: Self::active(&data).map(|(subject, _)| subject.into()),
             });
         }
-        if let Some(token) = key() {
+        if let Some(token) = key {
             return Ok(Credential {
                 kind: Kind::ApiKey,
                 token: Some(token),
                 subject: None,
             });
         }
-        if cfg.auth == Auth::ApiKey
-            || cfg.provider == Provider::Anthropic
-            || cfg.api_base.trim_end_matches('/') == OPENAI_BASE
-        {
+        if Self::requires_key(cfg) {
             bail!(
                 "no API credential; set {} or sign in with `freehand-rs login`",
                 cfg.api_key_env
