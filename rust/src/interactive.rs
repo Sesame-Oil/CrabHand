@@ -69,6 +69,7 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
     let cwd = agent.session.info.cwd.clone();
     let home = agent.session.home().to_owned();
     let message = match command {
+        "/login" | "/logout" => crate::terminal_auth::command(agent, command, arg).await?,
         "/diff" => {
             let (all, path) = if arg == "all" {
                 (true, "")

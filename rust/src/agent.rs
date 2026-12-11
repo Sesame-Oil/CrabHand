@@ -482,7 +482,8 @@ impl Agent {
                 self.session.items.push(output);
                 self.session.save()?;
                 event(
-                    json!({"type":"tool_end", "name":call.name, "args":call.args, "result":result}),
+                    json!({"type":"tool_end", "name":call.name, "args":call.args, "result":result,
+                    "output_file":path}),
                 );
             }
             if cfg.runtime.status_line.unwrap_or(true) {

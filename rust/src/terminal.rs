@@ -11,10 +11,11 @@ use crossterm::{
 };
 use freehand_rs::{
     agent::{Agent, Steering, UserShell},
-    commands, snapshots,
+    commands,
 };
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -253,27 +254,26 @@ impl Picker {
                         .iter()
                         .rev()
                         .enumerate()
-                        .filter(|(_, line)| matches(line))
+                        .filter(|(_, line)| matches(&line.display(view.output_expanded)))
                         .nth(self.index)
                 };
                 if let Some((at, _)) = line {
                     let columns = terminal::size()
                         .map_or(80, |(cols, _)| usize::from(cols.saturating_sub(1)).max(5));
-                    let live = if view.live.is_empty() {
-                        0
-                    } else {
-                        wrap(&view.live, columns).len()
-                    };
+                    let live = view.live_text().map_or(0, |text| wrap(text, columns).len());
                     view.scroll = live
                         + view
                             .lines
                             .iter()
                             .rev()
                             .take(at)
-                            .map(|line| wrap(line, columns).len())
+                            .map(|line| wrap(&line.display(view.output_expanded), columns).len())
                             .sum::<usize>();
                 }
-                ("Find conversation", line.map(|(_, line)| line.clone()))
+                (
+                    "Find conversation",
+                    line.map(|(_, line)| line.display(view.output_expanded).into_owned()),
+                )
             }
             PickerKind::History => (
                 "Search input history",
@@ -389,6 +389,8 @@ impl Completion {
         {
             let mut names = [
                 "model",
+                "login",
+                "logout",
                 "connection",
                 "effort",
                 "context",
@@ -405,6 +407,7 @@ impl Completion {
                 "vim",
                 "diff",
                 "undo",
+                "rewind",
                 "skills",
                 "retry",
                 "help",
@@ -438,14 +441,68 @@ impl Completion {
     }
 }
 
+enum Scrollback {
+    Text(String),
+    Command {
+        summary: String,
+        output: String,
+        full_log: Option<PathBuf>,
+    },
+}
+
+fn saved_output(path: &Path) -> Option<String> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new();
+    file.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut buffer = Vec::new();
+    file.open(path)
+        .ok()?
+        .take(8_100_000)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    Some(clean(&String::from_utf8_lossy(&buffer)))
+}
+
+impl Scrollback {
+    fn display(&self, output_expanded: bool) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::Command { summary, .. } if !output_expanded => Cow::Borrowed(summary),
+            Self::Command {
+                output, full_log, ..
+            } => {
+                if let Some(full) = full_log.as_deref().and_then(saved_output) {
+                    let exit = output
+                        .lines()
+                        .last()
+                        .filter(|s| s.starts_with("[exit "))
+                        .unwrap_or("");
+                    Cow::Owned(format!("{}\n{exit}", full.trim_end_matches('\n')))
+                } else {
+                    Cow::Borrowed(output)
+                }
+            }
+        }
+    }
+}
+
 struct View {
     title: String,
-    lines: VecDeque<String>,
+    lines: VecDeque<Scrollback>,
     input: Composer,
     scroll: usize,
     dirty: bool,
     status: String,
     live: String,
+    tool_live: Option<String>,
+    output_expanded: bool,
     thinking: bool,
 }
 
@@ -465,6 +522,8 @@ impl View {
             dirty: true,
             status: "Ready".into(),
             live: String::new(),
+            tool_live: None,
+            output_expanded: false,
             thinking: settings(agent.session.home())["show_thinking"] == "full",
         };
         view.add("/help for commands · Ctrl+C cancels · Page Up/Down scrolls");
@@ -492,15 +551,52 @@ impl View {
         }
         view
     }
+    fn push(&mut self, line: Scrollback) {
+        self.lines.push_back(line);
+        if self.lines.len() > 500 {
+            self.lines.pop_front();
+        }
+        self.dirty = true;
+    }
     fn add(&mut self, text: &str) {
         let limited: String = text.chars().take(16_000).collect();
         for line in clean(&limited).split('\n') {
-            self.lines.push_back(line.to_owned());
-            if self.lines.len() > 500 {
-                self.lines.pop_front();
-            }
+            self.push(Scrollback::Text(line.to_owned()));
         }
-        self.dirty = true;
+    }
+    fn command_output(&mut self, output: &str, full_log: Option<PathBuf>) {
+        let output = clean(output).trim_matches('\n').to_owned();
+        let count = output.lines().count();
+        let last = output
+            .lines()
+            .last()
+            .filter(|s| s.starts_with("[exit "))
+            .unwrap_or("");
+        let summary = format!("Command output · {count} line(s) {last} · Ctrl+O to expand");
+        self.push(Scrollback::Command {
+            summary,
+            output,
+            full_log,
+        });
+    }
+    fn live_text(&self) -> Option<&str> {
+        if let Some(output) = self.tool_live.as_deref().filter(|s| !s.is_empty()) {
+            return Some(if self.output_expanded {
+                output
+            } else {
+                output.trim_end().lines().last().unwrap_or("")
+            });
+        }
+        (!self.live.is_empty()).then_some(self.live.as_str())
+    }
+    fn toggle_output(&mut self) {
+        self.output_expanded = !self.output_expanded;
+        self.scroll = 0;
+        self.status(if self.output_expanded {
+            "Command output expanded"
+        } else {
+            "Command output folded"
+        });
     }
     fn status(&mut self, status: &str) {
         self.status = clean(status).replace('\n', " ");
@@ -525,6 +621,7 @@ impl View {
             }
             Some("tool_start") => {
                 self.live.clear();
+                self.tool_live = Some(String::new());
                 self.status(
                     event["args"]["description"]
                         .as_str()
@@ -532,9 +629,8 @@ impl View {
                 );
             }
             Some("tool_output") => {
-                if self.live.len() < 64_000 {
-                    self.live
-                        .push_str(&clean(event["text"].as_str().unwrap_or_default()));
+                if let Some(output) = &mut self.tool_live {
+                    output.push_str(&clean(event["text"].as_str().unwrap_or_default()));
                     self.dirty = true;
                 }
             }
@@ -545,7 +641,14 @@ impl View {
                     self.dirty = true;
                 }
             }
-            Some("tool_end") => self.add(event["result"].as_str().unwrap_or_default()),
+            Some("tool_end") => {
+                self.tool_live = None;
+                let result = event["result"].as_str().unwrap_or_default();
+                let full = event["output_file"]
+                    .as_str()
+                    .filter(|_| result.contains("[output shortened; see "));
+                self.command_output(result, full.map(PathBuf::from));
+            }
             Some("retry") => self.status(&format!("Retrying in {}s…", event["wait_s"])),
             Some("transport_fallback") => self.add(event["reason"].as_str().unwrap_or_default()),
             Some("snapshot_error") => self.add(event["message"].as_str().unwrap_or_default()),
@@ -575,12 +678,16 @@ impl View {
         let available = usize::from(lines.saturating_sub(3));
         let mut scroll = self.scroll;
         let mut rendered = Vec::new();
-        let live = (!self.live.is_empty()).then_some(self.live.as_str());
-        for line in live
-            .into_iter()
-            .chain(self.lines.iter().rev().map(String::as_str))
-        {
-            for wrapped in wrap(line, w).into_iter().rev() {
+        for line in self.live_text().map(Cow::Borrowed).into_iter().chain(
+            self.lines
+                .iter()
+                .rev()
+                .map(|line| line.display(self.output_expanded)),
+        ) {
+            for wrapped in line
+                .rsplit('\n')
+                .flat_map(|part| wrap(part, w).into_iter().rev())
+            {
                 if scroll > 0 {
                     scroll -= 1;
                 } else {
@@ -740,6 +847,9 @@ pub async fn run(
             ));
         }
     }
+    let mut edit_prefix = false;
+    let mut escape = None::<std::time::Instant>;
+    let mut cleared_draft = None;
     let mut history_at = 0;
     let mut picker: Option<Picker> = None;
     let mut clipboard_files = Vec::new();
@@ -810,6 +920,9 @@ pub async fn run(
                     active = Some(begin(agent, Some(prompt), images, tx.clone()));
                 }
                 view.live.clear();
+                if let Some(output) = view.tool_live.take().filter(|s| !s.is_empty()) {
+                    view.command_output(&output, None);
+                }
                 view.status("Ready");
             }
             _ = tick.tick() => {
@@ -885,10 +998,47 @@ pub async fn run(
                     picker = Some(found);
                     continue;
                 }
+                let second_escape = if code == KeyCode::Esc {
+                    let old = escape.replace(std::time::Instant::now());
+                    old.is_some_and(|at| at.elapsed() < Duration::from_millis(650))
+                } else { escape = None; false };
+                if second_escape && active.is_none() && shell.is_none() {
+                    escape = None;
+                    if view.input.chars.is_empty() {
+                        if let Some(agent) = &mut agent {
+                            drop(screen);
+                            let result = crate::terminal_rewind::rewind(&mut agent.session).await;
+                            screen = Screen::enter()?;
+                            show_rewind(&mut view, agent, &mut images, &mut clipboard_files, result);
+                        }
+                    } else {
+                        cleared_draft = Some(std::mem::take(&mut view.input));
+                        view.status("Draft cleared · Up to put it back");
+                    }
+                    continue;
+                }
+                let external_editor = (ctrl && code == KeyCode::Char('g'))
+                    || (edit_prefix && ctrl && code == KeyCode::Char('e'));
+                edit_prefix = ctrl && code == KeyCode::Char('x');
+                if edit_prefix { continue; }
+                if external_editor {
+                    let text: String = view.input.chars.iter().collect();
+                    match screen.with_terminal(|| edit_draft(&text, &cwd)) {
+                        Ok(edited) => { view.input.set(&edited); view.status("Draft updated"); }
+                        Err(error) => view.status(&error.to_string()),
+                    }
+                    continue;
+                }
                 match code {
                     KeyCode::Esc if shell.is_some() => {
                         shell.take();
                         view.status("Shell stopped");
+                    }
+                    KeyCode::Esc if active.is_some() => {
+                        if let Some(cancel) = active.as_mut().and_then(|job| job.cancel.take()) {
+                            let _ = cancel.send(());
+                            view.status("Cancelling…");
+                        }
                     }
                     KeyCode::Esc if vim => { insert = false; view.status("Vim normal"); }
                     KeyCode::Char('i') if vim && !insert && !ctrl => { insert = true; view.status("Vim insert"); }
@@ -919,16 +1069,10 @@ pub async fn run(
                             }
                         }
                     }
-                    KeyCode::Char('g') if ctrl && active.is_none() => {
-                        if let Some(current) = agent.as_ref() {
-                            let text: String = view.input.chars.iter().collect();
-                            let cwd = &current.session.info.cwd;
-                            match screen.with_terminal(|| edit_draft(&text, cwd)) {
-                                Ok(edited) => { view.input.set(&edited); view.status("Draft updated"); }
-                                Err(error) => view.status(&error.to_string()),
-                            }
-                        }
-                    }
+                    KeyCode::Char('o') if ctrl => view.toggle_output(),
+                    KeyCode::Char('l') if ctrl => view.dirty = true,
+                    KeyCode::Char('j') if ctrl => { view.input.insert(['\n']); view.dirty = true; }
+                    KeyCode::End if view.scroll > 0 => { view.scroll = 0; view.dirty = true; }
                     KeyCode::Char('w') if ctrl => {
                         view.input.remove(view.input.previous_word(), view.input.cursor); view.dirty = true;
                     }
@@ -953,6 +1097,10 @@ pub async fn run(
                         view.dirty = true;
                     }
                     KeyCode::PageDown => { view.scroll = view.scroll.saturating_sub(10); view.dirty = true; }
+                    KeyCode::Up if view.input.chars.is_empty() && cleared_draft.is_some() => {
+                        view.input = cleared_draft.take().unwrap();
+                        view.dirty = true;
+                    }
                     KeyCode::Up | KeyCode::Down if active.is_none() => {
                         if let Some(current) = agent.as_ref() {
                             let history = history_read(&command_history(&home, &current.session.info.cwd));
@@ -1035,6 +1183,8 @@ pub async fn run(
                             "/help" => {
                                 view.add("/model · /effort · /resume · /rename · /fork · /new · /context · /usage\n\
                                     /mcp · /thinking · /theme · /copy · /export · /vim · /diff · /undo · /skills\n\
+                                    /login · /logout · Ctrl+O toggles command output\n\
+                                    /rewind or Esc Esc · pick a conversation turn\n\
                                     /retry · /quit · Ctrl+G edits draft · Ctrl+Enter queues · Ctrl+U withdraws · \
                                     Ctrl+C cancels\n\
                                     Ctrl+R input history · Ctrl+F conversation · Alt+P model · Ctrl+V image\n\
@@ -1055,17 +1205,26 @@ pub async fn run(
                                     view.add(&format!("{}  {}", skill.name, skill.description));
                                 }
                             }
-                            "/undo" => match snapshots::undo(&current.session).await {
-                                Ok(id) => view.add(&format!("Undid file changes in snapshot {id}.")),
-                                Err(e) => view.add(&e.to_string()),
-                            },
+                            "/undo" | "/rewind" => {
+                                drop(screen);
+                                if text == "/undo" {
+                                    let result = crate::terminal_rewind::undo(&current.session).await;
+                                    screen = Screen::enter()?;
+                                    view.add(&result.unwrap_or_else(|error| error.to_string()));
+                                } else {
+                                    let result = crate::terminal_rewind::rewind(&mut current.session).await;
+                                    screen = Screen::enter()?;
+                                    show_rewind(&mut view, current, &mut images, &mut clipboard_files, result);
+                                }
+                            }
                             "/retry" => {
                                 view.status("Retrying…");
                                 active = Some(begin(agent.take().unwrap(), None, Vec::new(), tx.clone()));
                             }
                             _ => {
                                 let old = current.session.info.id.clone();
-                                if text == "/context" {
+                                let command = text.split_whitespace().next().unwrap_or_default();
+                                if matches!(command, "/login" | "/logout" | "/context") {
                                     drop(screen);
                                     let result = crate::interactive::command(current, text).await;
                                     screen = Screen::enter()?;
@@ -1106,9 +1265,78 @@ pub async fn run(
     Ok(())
 }
 
+fn show_rewind(
+    view: &mut View,
+    agent: &Agent,
+    images: &mut Vec<PathBuf>,
+    clipboard_files: &mut Vec<tempfile::NamedTempFile>,
+    result: Result<crate::terminal_rewind::Rewind>,
+) {
+    match result {
+        Ok(rewind) => {
+            if let Some((text, files)) = rewind.draft {
+                *view = View::new(agent);
+                view.input.set(&text);
+                *images = files.iter().map(|file| file.path().to_owned()).collect();
+                *clipboard_files = files;
+            }
+            view.add(&rewind.message);
+        }
+        Err(error) => view.add(&error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_can_be_expanded_during_and_after_execution() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = freehand_rs::config::Config::new(Default::default(), Default::default(), false)
+            .unwrap();
+        let http = freehand_rs::auth::client().unwrap();
+        let agent = Agent {
+            session: freehand_rs::session::Session::create(
+                temp.path(),
+                temp.path().to_owned(),
+                cfg,
+            )
+            .unwrap(),
+            store: freehand_rs::auth::Store::new(temp.path(), http.clone()),
+            http,
+        };
+        let mut view = View::new(&agent);
+        view.on_event(serde_json::json!({"type":"tool_start","args":{}}));
+        view.on_event(serde_json::json!({"type":"tool_output","text":"first line\nlatest line\n"}));
+        assert_eq!(view.live_text(), Some("latest line"));
+        view.toggle_output();
+        assert_eq!(view.live_text(), Some("first line\nlatest line\n"));
+        view.on_event(
+            serde_json::json!({"type":"tool_end","result":"first line\nlatest line\n[exit 0]"}),
+        );
+        assert_eq!(view.live_text(), None);
+        assert!(
+            view.lines
+                .back()
+                .unwrap()
+                .display(view.output_expanded)
+                .contains("first line")
+        );
+        view.toggle_output();
+        let summary = view.lines.back().unwrap().display(view.output_expanded);
+        assert!(!summary.contains("first line"));
+        assert!(summary.contains("[exit 0]"));
+        let full = temp.path().join("tool-log");
+        std::fs::write(&full, "Complete output, not the model preview.").unwrap();
+        view.on_event(
+            serde_json::json!({"type":"tool_end","result":"[output shortened; see log]\n[exit 0]",
+            "output_file":full}),
+        );
+        let row = view.lines.back().unwrap();
+        assert!(!row.display(false).contains("Complete output"));
+        assert!(row.display(true).contains("Complete output"));
+    }
 
     #[test]
     fn composer_keeps_a_wide_cursor_in_view_and_removes_control_codes() {

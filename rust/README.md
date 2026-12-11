@@ -56,6 +56,8 @@ scrollback, command history, Tab completion and Ctrl+C cancellation. Press Ctrl+
 it, Ctrl+F searches visible scrollback, and Alt+P picks a model. Ctrl+V attaches a clipboard image on macOS and
 on Linux with `wl-paste` or `xclip`. `!` runs a command and shares its output with the next model request;
 `!!` runs it locally without sharing. Both work during a model turn; Escape stops just the shell command.
+Ctrl+O folds or expands commands' output, including output arriving live. `/login` opens the sign-in choices;
+`/logout` removes saved credentials without changing environment variables.
 Use `--line` for the line prompt and `/help` to list commands.
 
 ## What is implemented
@@ -77,7 +79,9 @@ Use `--line` for the line prompt and `/help` to list commands.
 - Vertex AI Gemini and Claude via Google Application Default Credentials. Run `gcloud auth application-default login`,
   then `freehand-rs login vertex --project PROJECT` or `freehand-rs login vertex-claude --project PROJECT`. Set a
   different model with `--model`. Rust supports user and service-account credential files and Google Cloud instance
-  credentials. Other credential file types use `gcloud` for token exchange. Access tokens stay in memory.
+  credentials. Federated credential files use the same optional Google SDK as Python: install the `vertex` extra
+  and point `FREEHAND_GOOGLE_PYTHON` at that environment's Python. No `gcloud` process is needed to refresh
+  configured credentials. Access tokens stay in memory.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.
   The client falls back to HTTP if WebSocket transport is unavailable.
@@ -112,11 +116,15 @@ Use `--line` for the line prompt and `/help` to list commands.
 - File snapshots are enabled in interactive terminal, browser, and ACP sessions. The first model request runs while
   the baseline is captured; Bash waits for it. Ambiguous file changes from overlapping turns in the same folder
   are not recorded. Use `--no-snapshots` or `"snapshots": false` to opt out, or `--snapshots` for headless jobs.
-  Compare current files with `/diff [all] [PATH]`, and undo with `/undo`. For a recorded turn use `snapshots diff`
-  and `snapshots undo`, or the local web UI. Undo does not rewind the conversation or change the project's Git
-  index. It refuses to apply if the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
-  to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude
-  ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
+  Compare current files with `/diff [all] [PATH]`; `/undo` lists affected files and asks before restoring them.
+  In the full-screen terminal, `/rewind` or Escape twice on an empty draft selects a turn, including archived ones.
+  You can restore files, the conversation, or both; restoring the conversation puts its text and images back in
+  the draft. For a recorded turn use `snapshots diff` and `snapshots undo`, or the local web UI. Undo does not
+  rewind the conversation or change the project's Git index. It refuses to apply if the reverse patch overlaps
+  current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE` to restrict a restore, or
+  `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude ignored files, nested
+  Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under
+  `$FREEHAND_HOME/rust-snapshots`.
   The web rewind panel can take back selected files or conversation turns, including archived turns. Rewinding
   into an archive removes later turns and their summaries from the model context, and returns the selected message
   and its images to the draft. Overlapping edits are marked before restore; force applies only to the selected
@@ -138,7 +146,6 @@ Use `--line` for the line prompt and `/help` to list commands.
 | --- | --- |
 | Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
 | Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
-| Vertex AI | Federated credential files use `gcloud` |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running

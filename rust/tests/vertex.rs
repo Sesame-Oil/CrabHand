@@ -8,7 +8,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    fs,
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output},
@@ -80,21 +80,24 @@ fn presets_preserve_unrelated_settings_and_reject_other_origins() {
 async fn routes_match_gemini_and_claude_and_401_fetches_adc_again() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_owned();
-    let gcloud = root.join("gcloud");
+    let adc = root.join("external.json");
+    fs::write(&adc, r#"{"type":"external_account"}"#).unwrap();
+    let python = root.join("google-python");
     fs::write(
-        &gcloud,
+        &python,
         r#"#!/bin/sh
 set -eu
-[ "$*" = 'auth application-default print-access-token --quiet' ]
+[ "$1" = '-I' ] && [ "$2" = '-c' ] && [ "$4" = "$GOOGLE_APPLICATION_CREDENTIALS" ]
+case "$3" in *load_credentials_from_file*) ;; *) exit 1 ;; esac
 count=0
 if [ -f "$TEST_VERTEX_COUNTER" ]; then read -r count < "$TEST_VERTEX_COUNTER"; fi
 count=$((count+1))
 printf '%s\n' "$count" > "$TEST_VERTEX_COUNTER"
-printf 'offline-placeholder-%s\n' "$count"
+printf 'offline-placeholder-%s' "$count"
 "#,
     )
     .unwrap();
-    fs::set_permissions(&gcloud, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let serve = |State(calls): State<Arc<AtomicUsize>>,
                  path: Uri,
@@ -139,13 +142,10 @@ printf 'offline-placeholder-%s\n' "$count"
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     tokio::task::spawn_blocking(move || {
-        let path = env::join_paths(
-            std::iter::once(root.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
         let run = |provider: &str, endpoint: &str, model: &str| {
             cmd(&root)
-                .env("PATH", &path)
+                .env("GOOGLE_APPLICATION_CREDENTIALS", &adc)
+                .env("FREEHAND_GOOGLE_PYTHON", &python)
                 .env("TEST_VERTEX_COUNTER", root.join("counter"))
                 .args([
                     "--provider",

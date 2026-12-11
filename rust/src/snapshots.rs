@@ -639,9 +639,9 @@ async fn reverse_patch(store: &Store, patch: &[u8]) -> Result<bool> {
 #[derive(Serialize)]
 pub struct PathPreview {
     pub path: String,
-    conflict: bool,
+    pub conflict: bool,
     keeps_edits: bool,
-    blocked: bool,
+    pub blocked: bool,
 }
 
 pub async fn preview_restore(session: &Session, id: &str) -> Result<Vec<PathPreview>> {

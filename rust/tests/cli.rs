@@ -108,6 +108,47 @@ fn responses(item: Value) -> String {
 }
 
 #[test]
+fn session_login_and_logout_keep_secret_input_out_of_the_conversation() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |input: &str| {
+        let mut child = cmd(temp.path())
+            .arg("--line")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        [out.stdout, out.stderr].concat()
+    };
+    let sentinel = "offline-input-that-must-not-be-echoed";
+    let output = String::from_utf8(run(&format!("/login openai\n{sentinel}\n/quit\n"))).unwrap();
+    assert!(output.contains("API key saved"));
+    assert!(!output.contains(sentinel));
+    let status = || {
+        let out = cmd(temp.path()).arg("status").output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(status()["api_keys_saved"], json!(["OPENAI_API_KEY"]));
+    let output = String::from_utf8(run("/logout\n/quit\n")).unwrap();
+    assert!(output.contains("Removed saved credentials"));
+    assert_eq!(status()["api_keys_saved"], json!([]));
+    let dir = temp.path().join("home/rust-sessions");
+    for row in std::fs::read_dir(dir).unwrap() {
+        let transcript = std::fs::read(row.unwrap().path().join("transcript.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&transcript).contains(sentinel));
+    }
+}
+
+#[test]
 fn native_resume_switches_provider_and_preserves_tool_history() {
     let home = tempfile::tempdir().unwrap();
     let first = server(
@@ -1969,6 +2010,29 @@ fn snapshots_undo_a_bash_turn_without_touching_the_index_or_later_edits() {
         String::from_utf8_lossy(&out.stdout).contains("\"type\":\"snapshot\""),
         "{}",
         String::from_utf8_lossy(&out.stdout)
+    );
+    let mut line = cmd(root)
+        .args(["-c", "--line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    line.stdin
+        .take()
+        .unwrap()
+        .write_all(b"/undo\n\n/quit\n")
+        .unwrap();
+    let line = line.wait_with_output().unwrap();
+    assert!(line.status.success());
+    let output = String::from_utf8_lossy(&line.stdout);
+    assert!(output.contains("Undo these changes?"));
+    assert!(output.contains("story.txt"));
+    assert!(output.contains("Kept the files."));
+    assert!(
+        std::fs::read_to_string(root.join("story.txt"))
+            .unwrap()
+            .starts_with("after\n")
     );
     let diff = cmd(root).args(["snapshots", "diff"]).output().unwrap();
     assert!(

@@ -170,6 +170,10 @@ pub fn get(name: &str) -> Result<Service> {
     })
 }
 
+pub fn names() -> impl Iterator<Item = &'static str> {
+    SERVICES.iter().map(|row| row.0)
+}
+
 pub fn key_names() -> impl Iterator<Item = &'static str> {
     SERVICES.iter().map(|row| row.2)
 }

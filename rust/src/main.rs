@@ -10,6 +10,8 @@ mod mcp_persistent;
 #[cfg(unix)]
 mod pty;
 mod terminal;
+mod terminal_auth;
+mod terminal_rewind;
 mod web;
 mod web_daemon;
 mod workbench;
@@ -517,7 +519,9 @@ async fn send_turn(
                     }
                     Some("model_call") => streamed.clear(),
                     Some("tool_end") => {
-                        event.as_object_mut().unwrap().remove("args");
+                        let event = event.as_object_mut().unwrap();
+                        event.remove("args");
+                        event.remove("output_file");
                     }
                     Some("compaction") => {
                         if let Some(id) = event["archive"].as_str() {
@@ -1199,8 +1203,8 @@ async fn run(args: Args) -> Result<ExitCode> {
                             continue;
                         }
                         "/undo" => {
-                            match snapshots::undo(&agent.session).await {
-                                Ok(id) => println!("Undid file changes in snapshot {id}."),
+                            match terminal_rewind::undo(&agent.session).await {
+                                Ok(message) => println!("{message}"),
                                 Err(error) => eprintln!("Error: {error}"),
                             }
                             continue;

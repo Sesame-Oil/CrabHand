@@ -326,43 +326,40 @@ pub async fn access_token() -> Result<String> {
         if let Some(token) = native_token(read_credentials(&path)?, TOKEN_URL).await? {
             return Ok(token);
         }
-        return gcloud_token().await;
+        return sdk_token(&path).await;
     }
-    match gcloud_token().await {
-        Ok(token) => Ok(token),
-        Err(gcloud_error) => metadata_token(METADATA_URL).await.or(Err(gcloud_error)),
-    }
+    metadata_token(METADATA_URL).await.context(
+        "Google credentials are not available. Set GOOGLE_APPLICATION_CREDENTIALS or set up ADC",
+    )
 }
 
-async fn gcloud_token() -> Result<String> {
-    #[cfg(windows)]
-    let exe = "gcloud.cmd";
-    #[cfg(not(windows))]
-    let exe = "gcloud";
-    let mut command = Command::new(exe);
+async fn sdk_token(path: &Path) -> Result<String> {
+    // Federated credentials have several subject-token sources. Use the same SDK as the Python backend.
+    let python = env::var_os("FREEHAND_GOOGLE_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let mut command = Command::new(python);
     command
-        .args([
-            "auth",
-            "application-default",
-            "print-access-token",
-            "--quiet",
-        ])
-        .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+        .args(["-I", "-c", include_str!("vertex_adc.py")])
+        .arg(path)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    let install =
+        "install the Python vertex extra and set FREEHAND_GOOGLE_PYTHON to its Python executable";
     let output = timeout(Duration::from_secs(30), command.output())
         .await
-        .context("gcloud timed out")?
-        .context("install gcloud and run `gcloud auth application-default login`")?;
+        .context("Google credential refresh timed out")?
+        .context(install)?;
+    if output.status.code() == Some(2) {
+        anyhow::bail!("{install}");
+    }
     ensure!(
         output.status.success(),
-        "Google credentials not available; run `gcloud auth application-default login`"
+        "Google application credentials could not be refreshed"
     );
-    let token = std::str::from_utf8(&output.stdout)
-        .context("gcloud returned an invalid access token")?
-        .trim();
-    valid_token(token)
+    let token =
+        std::str::from_utf8(&output.stdout).context("Google returned an invalid access token")?;
+    valid_token(token.trim())
 }
 
 pub fn wire_body(mut body: Value) -> Value {
