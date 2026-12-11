@@ -238,7 +238,7 @@ impl Session {
     }
 }
 
-fn read_items(dir: &Path) -> Result<Vec<Value>> {
+pub fn read_items(dir: &Path) -> Result<Vec<Value>> {
     #[derive(Deserialize)]
     struct Transcript {
         items: Vec<Value>,

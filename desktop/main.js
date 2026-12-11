@@ -21,7 +21,7 @@ const { createNotices } = require("./notice");
 const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
 let unseenTurns = 0;
-let serviceBin = null, restarting = null, serviceStale = false;
+let serviceBin = null, restarting = null, serviceStale = false, serviceRust = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
 
@@ -104,7 +104,7 @@ function startServer(bin) {
         const url = new URL(server.url);
         if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.searchParams.get("token"))
           throw new Error("The CLI returned an invalid local service address.");
-        resolve({ url: url.href, stale: server.stale === true });
+        resolve({ url: url.href, stale: server.stale === true, rust: server.backend === "rust" });
       } catch {
         reject(new Error(err.trim() || `freehand web --background exited with status ${code}`));
       }
@@ -173,7 +173,11 @@ function buildMenu() {
     { label: "File", submenu: [
       { label: "New Session", accelerator: accelerator("new", "Mod+N"), click: () => tell("new") },
       { label: "Open Folder…", accelerator: "CmdOrCtrl+O",
-        click: async () => { const folder = await pickFolder(); if (folder) tell("folder", folder); } },
+        click: async () => {
+          const folder = await pickFolder();
+          if (folder && serviceRust) await restartService(false).catch(() => {});
+          else if (folder) tell("folder", folder);
+        } },
       { label: "Go Anywhere…", accelerator: accelerator("switcher", "Mod+K"), click: () => tell("find") },
       ...(mac ? [] : [{ type: "separator" }, settings, { type: "separator" }, { role: "quit" }]),
     ] },
@@ -221,7 +225,7 @@ function createWindow(url) {
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
                       sandbox: true },
   });
-  if (!app.isPackaged) {
+  if (!app.isPackaged && !serviceRust) {
     require("./development").install(win.webContents.session,
       path.join(__dirname, "..", "src", "freehand", "web"), () => allowedOrigin);
   }
@@ -247,6 +251,16 @@ function createWindow(url) {
   });
   if (SMOKE) {
     win.webContents.once("did-finish-load", async () => {
+      if (serviceRust) {
+        const report = await win.webContents.executeJavaScript("new Promise(resolve => {const until = Date.now() + 10000; " +
+          "const check = () => document.body.dataset.ready || Date.now() > until ? resolve({ title: document.title, " +
+          "page: Boolean(document.getElementById('app')), ready: document.body.dataset.ready === 'true', " +
+          "bridge: typeof window.freehandDesktop?.pickFolder, signedIn: !location.search.includes('token=') " +
+          "}) : setTimeout(check, 100); check(); })");
+        console.log(JSON.stringify(report));
+        app.exit(report.page && report.ready && report.bridge === "function" ? 0 : 1);
+        return;
+      }
       await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
         "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
         "? resolve() : setTimeout(check, 100); check();})");
@@ -281,7 +295,7 @@ function createWindow(url) {
   win.webContents.on("did-navigate-in-page", (_event, target, isMainFrame) => {
     if (isMainFrame) {
       const url = new URL(target);
-      if (url.origin === allowedOrigin) remember({ session: url.hash });
+      if (!serviceRust && url.origin === allowedOrigin) remember({ session: url.hash });
     }
   });
   win.on("closed", () => { win = null; notices.close(); });
@@ -364,7 +378,7 @@ async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
   restarting = (async () => {
     const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
-    if (win) await win.webContents.executeJavaScript(
+    if (win && !serviceRust) await win.webContents.executeJavaScript(
       "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…'); " +
       "window.freehandStorage?.flush()");
     if (stop && address) {
@@ -373,14 +387,15 @@ async function restartService(stop = true, bin = serviceBin) {
     }
     const server = await startServer(bin);
     serviceStale = server.stale;
+    serviceRust = server.rust;
     if (server.stale && server.url === address) {
       showServiceUpdate();
       return;                                         // it became busy again: leave its page and stream in place
     }
     address = server.url;
     allowedOrigin = new URL(address).origin;
-    await replayRecovery();
-    if (win) await win.loadURL(address + hash);
+    if (!serviceRust) await replayRecovery();
+    if (win) await win.loadURL(address + (serviceRust ? "" : hash));
   })();
   try { await restarting; } finally {
     restarting = null;
@@ -396,8 +411,9 @@ async function launchWithRecovery() {
         const server = await startServer(serviceBin);
         address = server.url;
         serviceStale = server.stale;
-        await replayRecovery();
-        createWindow(address + (readState().session || ""));
+        serviceRust = server.rust;
+        if (!serviceRust) await replayRecovery();
+        createWindow(address + (serviceRust ? "" : readState().session || ""));
         keepServer(serviceBin);
         if (!DEVELOPMENT && !SMOKE) setTimeout(() => checkUpdates(), 15000);
         return;
@@ -450,6 +466,7 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 });
 let installedUpdates = null;
 async function checkUpdates() {
+  if (serviceRust) return { message: "Rust desktop builds are updated by rebuilding the local package." };
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
   if (!installedUpdates) {
     const metadata = require("./package.json");

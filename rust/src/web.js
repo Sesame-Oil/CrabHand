@@ -1,7 +1,15 @@
-const token = location.hash.slice(1);
+const params = new URLSearchParams(location.search);
+const queryToken = params.get('token');
+const token = queryToken || (/^#[0-9a-f]{64}$/.test(location.hash) ? location.hash.slice(1) : '')
+  || sessionStorage.getItem('freehand-rs-token');
+if (queryToken) {
+  sessionStorage.setItem('freehand-rs-token', queryToken);
+  history.replaceState(null, '', location.pathname);
+}
 const sessions = document.querySelector('#sessions');
 const status = document.querySelector('#status');
 const log = document.querySelector('#events');
+const live = document.querySelector('#live');
 const task = document.querySelector('#task');
 const run = document.querySelector('#run');
 const send = document.querySelector('#send');
@@ -42,6 +50,7 @@ sessions.onchange = () => { wanted = sessions.value; controls(); };
 async function poll() {
   try {
     const next = await api(`/api/status?after=${after}`);
+    document.body.dataset.ready = "true";
     busy = next.busy;
     steerable = next.steerable;
     activeSession = next.active_session;
@@ -57,12 +66,20 @@ async function poll() {
     for (const e of next.events) {
       after = e.sequence;
       if (e.type === 'user') add(`You: ${e.text}`);
+      if (e.type === 'text_delta') {
+        live.hidden = false;
+        if (live.textContent.length < 64000) live.textContent += e.text;
+      }
       if (e.type === 'text') add(e.text);
       if (e.type === 'transport_fallback') add(e.reason);
       if (e.type === 'snapshot_error') add(e.message);
       if (e.type === 'tool_start') add(`Running ${e.name}`);
       if (e.type === 'retry') { wait = e.retry_at; add(`${e.reason}. Retrying in ${Math.ceil(e.wait_s)}s.`); }
-      if (e.type === 'model_call' || e.type === 'result') wait = 0;
+      if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
+        live.textContent = '';
+        live.hidden = true;
+        wait = 0;
+      }
       if (e.type === 'result' && e.error) add(e.error);
     }
     status.textContent = wait ? `Retry in ${Math.max(0, Math.ceil(wait - Date.now() / 1000))}s` : busy ? 'Running…' : 'Ready';
@@ -107,5 +124,65 @@ async function snapshot(restore) {
 }
 diff.onclick = () => snapshot(false);
 undo.onclick = () => snapshot(true);
+
+const panel = document.querySelector('#workbench');
+const display = text => {
+  const pre = document.createElement('pre');
+  pre.textContent = text;
+  panel.replaceChildren(pre);
+};
+const button = (name, select) => {
+  const item = document.createElement('button');
+  item.type = 'button';
+  item.textContent = name;
+  item.onclick = select;
+  return item;
+};
+async function workbench(action, path = '') {
+  panel.hidden = false;
+  try {
+    if (action === 'files') {
+      const state = await api(`/api/workbench/files?path=${encodeURIComponent(path)}`);
+      panel.replaceChildren();
+      const header = document.createElement('h2');
+      header.textContent = state.path || 'Workspace files';
+      panel.append(header);
+      const entries = document.createElement('ul');
+      panel.append(entries);
+      const addEntry = (name, select) => {
+        const row = document.createElement('li');
+        row.append(button(name, select));
+        entries.append(row);
+      };
+      if (path) addEntry('Parent folder', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/')));
+      for (const f of state.files) {
+        addEntry(f.kind === 'directory' ? `${f.name}/` : f.name,
+          () => workbench(f.kind === 'directory' ? 'files' : 'file', f.path));
+      }
+      if (state.truncated) panel.append(document.createTextNode('Showing up to 600 entries.'));
+    } else if (action === 'file') {
+      const result = await api(`/api/workbench/file?path=${encodeURIComponent(path)}`);
+      display(result.text + (result.truncated ? '\n[Preview truncated]' : ''));
+      panel.prepend(button('Back to files', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/'))));
+    } else if (action === 'git') {
+      display((await api('/api/workbench/git')).status);
+    } else if (action === 'history') {
+      if (!sessions.value) { display('Choose a saved session first.'); return; }
+      const result = await api(`/api/history?session=${encodeURIComponent(sessions.value)}`);
+      display(result.messages.map(m => `${m.role}: ${m.text}`).join('\n\n') || 'No saved messages.');
+    } else if (action === 'health') {
+      const service = await api('/api/ping');
+      display(`Rust service online · ${service.busy ? 'Running a turn' : 'Idle'}`);
+    }
+  } catch (e) { display(e.message); }
+}
+for (const key of ['files', 'git', 'history', 'health']) {
+  document.querySelector(`#${key}`).onclick = () => workbench(key);
+}
+window.freehandDesktop?.onCommand((command, value) => {
+  if (command === 'workbench') workbench(value);
+  if (command === 'new') { wanted = ''; sessions.value = ''; task.focus(); }
+  if (command === 'find') sessions.focus();
+});
 
 poll();

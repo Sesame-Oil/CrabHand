@@ -46,7 +46,9 @@ turn. This is not a clone of the Python TUI.
 
 ## What is implemented
 
-- Rust CLI, terminal interaction, headless execution and JSONL events; a loopback-only browser server with run/stop.
+- Rust CLI, terminal interaction, headless execution and JSONL events. The loopback-only browser UI supports run/stop,
+  session history, a workspace file browser with text previews, Git status, and service health. The Electron shell
+  can [bundle the Rust backend](../desktop/README.md#bundle-the-rust-backend-local-builds).
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   image attachments through `--image FILE`, and tool call results.
 - GitHub Copilot via the optional official SDK adapter. Install the [Copilot extra](../docs/copilot.md), point
@@ -78,8 +80,11 @@ turn. This is not a clone of the Python TUI.
   Preview or undo the last recorded files with `/diff` and `/undo`, `snapshots diff` and `snapshots undo`, or the
   local web UI. Undo does not rewind the conversation or change the project's Git index. It refuses to apply if
   the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
-  to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude ignored files, nested Git repositories, files over
-  1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
+  to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude
+  ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
+- Manual context management: `context info` estimates the input size, `context trim --keep-turns N` archives older
+  messages at safe turn boundaries, and `context restore ARCHIVE` restores that archive if no new messages were added.
+  Context overflow is reported without automatically modifying the transcript or sending a summary prompt.
 - ChatGPT plan reset: after a recognized plan-limit error, wait for the reported reset or poll every 60 seconds if no
   reset was reported. Wait at most 5 hours 5 minutes (or `retry_budget_s`, if lower). Only the blocked request is
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not
@@ -91,11 +96,11 @@ The Rust edition is not a drop-in replacement for the Python edition:
 
 | Area | Still missing or different |
 | --- | --- |
-| Terminal, web and desktop | Native terminal and minimal web UI; no original workbench or desktop packaging |
+| Terminal, web and desktop | Native workbench and optional Electron bundle; not all original panels or release features |
 | ACP | Unix-only editor-supplied MCP connections last for the active turn |
 | MCP and skills | CLI and explicit skill commands only; no automatic announcements in model context |
 | Git | Worktrees and advanced snapshot operations are CLI-only |
-| Agent and providers | Advanced context management |
+| Context | Explicit trim and restore, not the Python edition’s automatic summarization |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running

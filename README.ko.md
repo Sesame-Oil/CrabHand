@@ -282,8 +282,8 @@ ChatGPT 로그인으로 작업 중 사용 한도에 걸리면, Freehand가 리�
 
 [Rust 구현과 빌드 방법](rust/README.md)을 참고하세요. `freehand-rs`는 Python 없이 실행되는 별도 실행 파일이며,
 기존 Python 버전과 세션을 분리합니다. `--tui` 전체 화면 터미널, 로컬 웹 화면, MCP·ACP, 스킬과 슬래시 명령,
-Git 워크트리, 선택형 파일 스냅샷·되돌리기, Vertex AI를 지원합니다. 원본 웹 워크벤치와 데스크톱 패키징,
-Copilot, WebSocket 조향 등은 아직 포팅되지 않았습니다.
+Git 워크트리, 파일 스냅샷·되돌리기, Vertex AI, 선택형 Copilot SDK 연결, WebSocket 조향, 수동 컨텍스트 관리를
+지원합니다. 로컬 Electron 패키지에는 Rust 백엔드를 번들할 수 있습니다. 원본 웹의 모든 패널을 제공하지는 않습니다.
 
 저장소 루트에서 빌드하고 사용자 경로에 설치하면, 어느 폴더에서든 `freehand-rs`로 실행할 수 있습니다.
 

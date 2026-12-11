@@ -382,6 +382,37 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let files = format!("{url}api/workbench/files");
+    assert_eq!(http.get(&files).send().await.unwrap().status(), 403);
+    let listing: Value = http
+        .get(&files)
+        .header("x-freehand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        listing["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "web.txt")
+    );
+    let history: Value = http
+        .get(format!("{url}api/history?session={sid}"))
+        .header("x-freehand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        history["messages"].as_array().unwrap().last().unwrap()["text"],
+        "web worked"
+    );
     let snapshot = format!("{url}api/snapshots?session={sid}");
     assert_eq!(http.get(&snapshot).send().await.unwrap().status(), 403);
     let diff: Value = http

@@ -82,6 +82,19 @@ A reply that finishes while the app is in the background is announced by Freehan
 corner (`notice.js`, `notice.html`), not a system notification: macOS delivers none to a build without an Apple
 team signature. A click on the card opens its session.
 
+### Bundle the Rust backend (local builds)
+
+Build on the host with Rust, a C toolchain, and Bash. The standard Python package is unchanged.
+
+```bash
+FREEHAND_DESKTOP_BACKEND=rust npm run app
+# or run the source Electron shell against an already built executable:
+FREEHAND_BIN="$(realpath ../rust/target/release/freehand-rs)" npm start
+```
+
+The Rust package uses the native Rust browser UI and its separate sessions. It is not published through the Python
+package's update feed. Optional providers with external SDKs or credential helpers must be configured separately.
+
 ## Build installers
 
 Build on the target OS/architecture so the bundled CLI matches Electron. Linux builds also need `rpmbuild` and xz:

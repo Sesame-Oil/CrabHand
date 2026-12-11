@@ -20,6 +20,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::oneshot};
 use uuid::Uuid;
@@ -35,6 +36,9 @@ struct Web {
     http: reqwest::Client,
     job: Arc<Mutex<Job>>,
     workspace: Arc<tokio::sync::Mutex<()>>,
+    activity: Arc<Mutex<Instant>>,
+    shutdown: Arc<tokio::sync::Notify>,
+    background: bool,
 }
 
 #[derive(Default)]
@@ -58,16 +62,21 @@ impl Job {
     }
 }
 
+pub struct Options {
+    pub port: u16,
+    pub no_browser: bool,
+    pub daemon: bool,
+}
+
 pub async fn serve(
     home: PathBuf,
     cwd: PathBuf,
     cfg: Config,
     store: Store,
     http: reqwest::Client,
-    port: u16,
-    no_browser: bool,
+    options: Options,
 ) -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = TcpListener::bind(("127.0.0.1", options.port)).await?;
     let host = listener.local_addr()?.to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let url = format!("http://{host}/#{token}");
@@ -81,26 +90,62 @@ pub async fn serve(
         http,
         job: Arc::default(),
         workspace: Arc::default(),
+        activity: Arc::new(Mutex::new(Instant::now())),
+        shutdown: Arc::default(),
+        background: options.daemon,
     };
     let router = Router::new()
         .route("/", get(page))
         .route("/app.js", get(script))
         .route("/api/status", get(status))
+        .route("/api/ping", get(ping))
+        .route("/api/shutdown", post(shutdown))
         .route("/api/run", post(run))
         .route("/api/stop", post(stop))
         .route("/api/steer", post(steer))
+        .route("/api/workbench/files", get(files))
+        .route("/api/workbench/file", get(file))
+        .route("/api/workbench/git", get(git))
+        .route("/api/history", get(history))
         .route("/api/snapshots", get(snapshot_diff))
         .route("/api/snapshots/undo", post(snapshot_undo))
-        .with_state(web);
-    eprintln!("Freehand Rust browser UI: {url}");
-    if !no_browser {
-        open_browser(&url);
+        .with_state(web.clone());
+    let endpoint = if options.daemon {
+        let url = format!("http://{}/?token={}", web.host, web.token);
+        Some(crate::web_daemon::publish(&web.home, &web.cwd, url)?)
+    } else {
+        eprintln!("Freehand Rust browser UI: {url}");
+        if !options.no_browser {
+            open_browser(&url);
+        }
+        None
+    };
+    let idle = web.clone();
+    let result = axum::serve(listener, router).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = idle.shutdown.notified() => (),
+            _ = async {
+                if !idle.background { std::future::pending::<()>().await; }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if !idle.job.lock().unwrap().busy && idle.activity.lock().unwrap().elapsed() > Duration::from_secs(600) {
+                        break;
+                    }
+                }
+            } => (),
+        }
+    }).await;
+    // The endpoint belongs to this instance only; never unlink a newer service's address.
+    if let Some(file) = endpoint {
+        if std::fs::read_to_string(&file)
+            .ok()
+            .is_some_and(|body| body.contains(&web.token))
+        {
+            let _ = std::fs::remove_file(file);
+        }
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    result?;
     Ok(())
 }
 
@@ -113,11 +158,38 @@ fn host(web: &Web, headers: &HeaderMap) -> bool {
 }
 
 fn authorized(web: &Web, headers: &HeaderMap) -> bool {
-    host(web, headers)
-        && headers
-            .get("x-freehand-token")
-            .and_then(|v| v.to_str().ok())
-            == Some(web.token.as_str())
+    let token = headers
+        .get("x-freehand-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())?
+                .strip_prefix("Bearer ")
+        });
+    let valid = host(web, headers) && token == Some(web.token.as_str());
+    if valid {
+        *web.activity.lock().unwrap() = Instant::now();
+    }
+    valid
+}
+
+async fn ping(State(web): State<Web>, headers: HeaderMap) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    Json(json!({"busy":web.job.lock().unwrap().busy,"backend":"rust"})).into_response()
+}
+
+async fn shutdown(State(web): State<Web>, headers: HeaderMap) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    let Ok(_workspace) = web.workspace.try_lock() else {
+        return error(StatusCode::CONFLICT, "workspace is still in use");
+    };
+    web.shutdown.notify_one();
+    Json(json!({"ok":true})).into_response()
 }
 
 async fn page(State(web): State<Web>, headers: HeaderMap) -> Response {
@@ -259,6 +331,63 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
         Json(json!({"session":id,"steerable":steerable})),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+}
+
+fn workbench_json(web: &Web, headers: &HeaderMap, get: impl FnOnce() -> Result<Value>) -> Response {
+    if !authorized(web, headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    panel_response(get())
+}
+
+fn panel_response(result: Result<Value>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+async fn files(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(query): Query<FileQuery>,
+) -> Response {
+    workbench_json(&web, &headers, || {
+        crate::workbench::files(&web.cwd, &web.home, &query.path)
+    })
+}
+
+async fn file(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(query): Query<FileQuery>,
+) -> Response {
+    workbench_json(&web, &headers, || {
+        crate::workbench::preview(&web.cwd, &web.home, &query.path)
+    })
+}
+
+async fn git(State(web): State<Web>, headers: HeaderMap) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    panel_response(crate::workbench::git(&web.cwd).await)
+}
+
+async fn history(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(query): Query<SnapshotTarget>,
+) -> Response {
+    workbench_json(&web, &headers, || {
+        crate::workbench::history(&web.home, &web.cwd, &query.session)
+    })
 }
 
 #[derive(Deserialize)]

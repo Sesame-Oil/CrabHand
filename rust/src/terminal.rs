@@ -150,6 +150,7 @@ struct View {
     scroll: usize,
     dirty: bool,
     status: String,
+    live: String,
 }
 
 impl View {
@@ -167,6 +168,7 @@ impl View {
             scroll: 0,
             dirty: true,
             status: "Ready".into(),
+            live: String::new(),
         };
         view.add("/help for commands · Ctrl+C cancels · Page Up/Down scrolls");
         for item in agent
@@ -210,8 +212,21 @@ impl View {
     }
     fn on_event(&mut self, event: Value) {
         match event["type"].as_str() {
-            Some("text") => self.add(event["text"].as_str().unwrap_or_default()),
-            Some("model_call") => self.status("Waiting for model…"),
+            Some("text") => {
+                self.live.clear();
+                self.add(event["text"].as_str().unwrap_or_default());
+            }
+            Some("text_delta") => {
+                let text = event["text"].as_str().unwrap_or_default();
+                if self.live.len() < 64_000 {
+                    self.live.push_str(&clean(text));
+                }
+                self.dirty = true;
+            }
+            Some("model_call") => {
+                self.live.clear();
+                self.status("Waiting for model…");
+            }
             Some("tool_start") => self.status("Running Bash…"),
             Some("tool_end") => self.add(event["result"].as_str().unwrap_or_default()),
             Some("retry") => self.status(&format!("Retrying in {}s…", event["wait_s"])),
@@ -243,7 +258,11 @@ impl View {
         let available = usize::from(lines.saturating_sub(3));
         let mut scroll = self.scroll;
         let mut rendered = Vec::new();
-        for line in self.lines.iter().rev() {
+        let live = (!self.live.is_empty()).then_some(self.live.as_str());
+        for line in live
+            .into_iter()
+            .chain(self.lines.iter().rev().map(String::as_str))
+        {
             for wrapped in wrap(line, w).into_iter().rev() {
                 if scroll > 0 {
                     scroll -= 1;
@@ -343,6 +362,7 @@ pub async fn run(home: PathBuf, agent: Agent, mut images: Vec<PathBuf>) -> Resul
                 let (completed, result) = result?;
                 agent = Some(completed);
                 if let Err(error) = result { view.add(&format!("Error: {error:#}")); }
+                view.live.clear();
                 view.status("Ready");
             }
             _ = tick.tick() => {

@@ -1,0 +1,49 @@
+use freehand_rs::{
+    config::{Config, Settings},
+    context,
+    provider::ApiError,
+    session::Session,
+};
+use serde_json::{Value, json};
+
+#[test]
+fn trim_keeps_complete_tool_roundtrips_and_requires_unchanged_context_to_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = Config::new(Settings::default(), Settings::default(), false).unwrap();
+    let mut session = Session::create(root.path(), root.path().to_owned(), cfg).unwrap();
+    let user = |text: &str| json!({"role":"user","content":[{"type":"input_text","text":text}]});
+    let old = vec![
+        user("old"),
+        json!({"type":"function_call","call_id":"old_call"}),
+        json!({"type":"function_call_output","call_id":"old_call","output":"finished"}),
+        user("new"),
+        json!({"type":"function_call","call_id":"new_call"}),
+        json!({"type":"function_call_output","call_id":"new_call","output":"finished"}),
+    ];
+    session.items = old.clone();
+    session.save().unwrap();
+    let trim = context::trim(&mut session, 1).unwrap();
+    let archive = trim["archive"].as_str().unwrap();
+    assert_eq!(session.items, old[3..]);
+    context::restore(&mut session, archive).unwrap();
+    assert_eq!(session.items, old);
+    let again = context::trim(&mut session, 1).unwrap();
+    session.items.push(user("later"));
+    session.save().unwrap();
+    assert!(context::restore(&mut session, again["archive"].as_str().unwrap()).is_err());
+    assert_eq!(session.items.last(), Some(&user("later")));
+}
+
+#[test]
+fn context_errors_are_distinguished_from_rate_limits() {
+    let body = json!({"error":{"code":"context_length_exceeded"}});
+    let err = |status: u16, body: Value| ApiError {
+        status,
+        body,
+        retry_after: None,
+    };
+    assert!(err(400, body.clone()).context_full());
+    assert!(err(413, Value::Null).context_full());
+    assert!(!err(429, body).context_full());
+    assert!(!err(400, json!({"error":{"message":"Bad model path"}})).context_full());
+}

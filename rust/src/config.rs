@@ -83,6 +83,7 @@ pub struct Settings {
     pub bash_timeout_s: Option<u64>,
     pub max_turns: Option<usize>,
     pub max_output_tokens: Option<u64>,
+    pub context_window: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,6 +104,8 @@ pub struct Config {
     pub bash_timeout_s: u64,
     pub max_turns: usize,
     pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<usize>,
     pub trusted: bool,
 }
 
@@ -146,6 +149,7 @@ impl Config {
             bash_timeout_s: settings.bash_timeout_s.unwrap_or(120).max(1),
             max_turns: settings.max_turns.unwrap_or(1000).max(1),
             max_output_tokens: settings.max_output_tokens,
+            context_window: settings.context_window,
             trusted,
         };
         config.validate()?;

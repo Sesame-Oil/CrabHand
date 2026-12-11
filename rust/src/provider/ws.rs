@@ -141,6 +141,7 @@ pub async fn send(
     credential: &Credential,
     body: &Value,
     inbox: &mut Steering,
+    mut on_delta: impl FnMut(&str),
 ) -> Result<Reply> {
     let endpoint = format!("{}/responses", cfg.api_base.trim_end_matches('/'));
     let mut url = reqwest::Url::parse(&endpoint)?;
@@ -234,7 +235,13 @@ pub async fn send(
                     size <= MAX_RESPONSE,
                     "WebSocket model response exceeded 32 MB"
                 );
-                let data = serde_json::from_str(&data).context("invalid WebSocket model event")?;
+                let data: Value =
+                    serde_json::from_str(&data).context("invalid WebSocket model event")?;
+                if data["type"] == "response.output_text.delta" {
+                    if let Some(delta) = data["delta"].as_str() {
+                        on_delta(delta);
+                    }
+                }
                 if chain.event(data, inbox)? {
                     break;
                 }

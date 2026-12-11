@@ -534,6 +534,8 @@ impl Server {
             }
             let stop_reason = if cancelled {
                 Ok("cancelled")
+            } else if agent.session.info.status == "context_full" {
+                Ok("max_tokens")
             } else {
                 match result {
                     Ok(_) => Ok("end_turn"),

@@ -50,6 +50,7 @@ async fn accepted_steer_is_recorded_in_order_and_rejected_steer_sent_on_followup
                     return;
                 }
                 event(&mut socket, json!({"type":"response.created","response":{"id":"first"}})).await;
+                event(&mut socket, json!({"type":"response.output_text.delta","delta":"partial"})).await;
                 ready.notify_one();
                 assert_eq!(read(&mut socket).await,
                     json!({"type":"response.steer","previous_response_id":"first","input":"take accepted"}));
@@ -75,7 +76,14 @@ async fn accepted_steer_is_recorded_in_order_and_rejected_steer_sent_on_followup
         let http = auth::client().unwrap();
         let mut agent = Agent { session, store: auth::Store::new(temp.path(), http.clone()), http };
         let task = tokio::spawn(async move {
-            agent.run_steerable(Some(("initial", &[])), |_| {}, std::future::pending(), steering).await.unwrap();
+            let mut partial = String::new();
+            let observe = |event: Value| {
+                if event["type"] == "text_delta" {
+                    partial.push_str(event["text"].as_str().unwrap());
+                }
+            };
+            agent.run_steerable(Some(("initial", &[])), observe, std::future::pending(), steering).await.unwrap();
+            assert_eq!(partial, "partial");
             agent.session.items
         });
         test_ready.notified().await;

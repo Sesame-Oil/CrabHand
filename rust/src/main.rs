@@ -6,6 +6,8 @@ mod mcp_cli;
 mod mcp_persistent;
 mod terminal;
 mod web;
+mod web_daemon;
+mod workbench;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -141,6 +143,13 @@ enum Action {
         #[command(subcommand)]
         action: Option<Sessions>,
     },
+    /// Inspect or explicitly trim a session's model context.
+    Context {
+        #[arg(long)]
+        session: Option<String>,
+        #[command(subcommand)]
+        action: ContextAction,
+    },
     /// List, preview, or undo recorded file changes for a Rust session.
     Snapshots {
         #[arg(long)]
@@ -156,11 +165,28 @@ enum Action {
         port: u16,
         #[arg(long)]
         no_browser: bool,
+        /// Start or reuse the local background web service, printing its address as JSON.
+        #[arg(long, conflicts_with = "daemon")]
+        background: bool,
+        #[arg(long, hide = true)]
+        daemon: bool,
     },
     /// Sum locally recorded token counts.
     Stats {
         #[arg(long)]
         all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextAction {
+    Info,
+    Trim {
+        #[arg(long)]
+        keep_turns: usize,
+    },
+    Restore {
+        archive: String,
     },
 }
 
@@ -616,6 +642,28 @@ async fn run(args: Args) -> Result<ExitCode> {
                 println!("Moved {} to Rust session trash.", s.info.id);
             }
         },
+        Some(Action::Context {
+            session: id,
+            action,
+        }) => {
+            use freehand_rs::context;
+            let mut target = Session::open(&home, session::find(&home, &cwd, id.as_deref())?)?;
+            match action {
+                ContextAction::Info => {
+                    println!("{}", serde_json::to_string_pretty(&context::info(&target))?)
+                }
+                ContextAction::Trim { keep_turns } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&context::trim(&mut target, keep_turns)?)?
+                    );
+                }
+                ContextAction::Restore { archive } => {
+                    context::restore(&mut target, &archive)?;
+                    println!("Restored context archive {archive}.");
+                }
+            }
+        }
         Some(Action::Snapshots {
             session: id,
             action,
@@ -645,9 +693,30 @@ async fn run(args: Args) -> Result<ExitCode> {
             let file = home.join("rust-sessions").join(s.id).join("trace.jsonl");
             io::copy(&mut fs::File::open(file)?, &mut io::stdout().lock())?;
         }
-        Some(Action::Web { port, no_browser }) => {
+        Some(Action::Web {
+            port,
+            no_browser,
+            background,
+            daemon,
+        }) => {
             let cfg = Config::new(config::settings(&home)?, overrides, args.trust_project)?;
-            web::serve(home, cwd, cfg, store, http, port, no_browser).await?;
+            if background {
+                web_daemon::start(&home, &cwd).await?;
+            } else {
+                web::serve(
+                    home,
+                    cwd,
+                    cfg,
+                    store,
+                    http,
+                    web::Options {
+                        port,
+                        no_browser,
+                        daemon,
+                    },
+                )
+                .await?;
+            }
         }
         Some(Action::Stats { all }) => println!(
             "{}",

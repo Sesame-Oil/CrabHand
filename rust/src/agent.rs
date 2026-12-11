@@ -60,6 +60,13 @@ impl Steering {
         }
     }
 
+    fn close(&mut self) {
+        if let Some(rx) = &mut self.rx {
+            rx.close();
+        }
+        self.drain();
+    }
+
     pub(crate) fn consumed(&mut self, used: &[usize]) {
         self.queued = std::mem::take(&mut self.queued)
             .into_iter()
@@ -163,6 +170,7 @@ impl Agent {
                 Err(error) => Err(error),
             },
         };
+        steering.close();
         if let Some(snapshot) = snapshot {
             match tokio::time::timeout(Duration::from_secs(40), snapshot.finish(&self.session))
                 .await
@@ -174,23 +182,32 @@ impl Agent {
                 ),
             }
         }
-        let usage_limit = result
+        let api_error = result
             .as_ref()
             .err()
-            .and_then(|e| e.downcast_ref::<ApiError>())
-            .is_some_and(ApiError::plan_limit);
+            .and_then(|e| e.downcast_ref::<ApiError>());
+        let usage_limit = api_error.is_some_and(ApiError::plan_limit);
+        let context_full = api_error.is_some_and(ApiError::context_full);
         self.session.info.status = if result.is_ok() {
             "done"
         } else if usage_limit {
             "stopped_usage_limit"
+        } else if context_full {
+            "context_full"
         } else {
             "error"
         }
         .into();
         provider::repair(cfg.provider, &mut self.session.items);
+        let waiting_message = !steering.queued.is_empty();
         steering.save(&mut self.session)?;
-        self.session.info.unfinished = result.is_err();
+        self.session.info.unfinished = result.is_err() || waiting_message;
         self.session.save()?;
+        if context_full {
+            return result.context(
+                "context window is full; inspect or trim the session with `freehand-rs context`",
+            );
+        }
         result
     }
 
@@ -301,7 +318,11 @@ impl Agent {
                 .trace(&json!({"type":"request", "call":turn, "body":body}))?;
             event(json!({"type":"model_call", "turn":turn}));
             let transport = if !steering.http_only && steering.rx.is_some() {
-                match provider::ws::send(&cfg, &credential, &body, steering).await {
+                match provider::ws::send(&cfg, &credential, &body, steering, |delta| {
+                    event(json!({"type":"text_delta","text":delta}))
+                })
+                .await
+                {
                     Err(error) if error.downcast_ref::<ApiError>().is_none() => {
                         steering.http_only = true;
                         event(

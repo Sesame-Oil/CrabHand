@@ -31,6 +31,35 @@ impl ApiError {
             .and_then(Value::as_str)
             .or_else(|| error.as_str())
     }
+    pub fn context_full(&self) -> bool {
+        if self.status == 429 || self.plan_limit() {
+            return false;
+        }
+        if self.status == 413
+            || matches!(
+                self.code(),
+                Some("context_length_exceeded" | "model_context_window_exceeded")
+            )
+        {
+            return true;
+        }
+        let error = self.body.get("error").unwrap_or(&self.body);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        (400..500).contains(&self.status)
+            && [
+                "maximum context length",
+                "maximum context window",
+                "prompt is too long",
+                "prompt too long",
+                "exceeded the model's context size",
+            ]
+            .iter()
+            .any(|s| message.contains(s))
+    }
     pub fn plan_limit(&self) -> bool {
         matches!(self.code(), Some(PLAN_ERROR | "usage_limit_reached"))
     }
