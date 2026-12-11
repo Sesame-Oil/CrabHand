@@ -1,3 +1,6 @@
+//! Cross the executable boundary to test exit codes, emitted events, and durable session changes.
+//! Provider replies are scripted on loopback so failures and retries can be checked deterministically.
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},

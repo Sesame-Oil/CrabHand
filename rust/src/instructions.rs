@@ -1,3 +1,6 @@
+//! First-turn context assembly. Trusted instructions and the environment description are
+//! added at a single boundary so interactive, headless, and editor front ends agree.
+
 use crate::{commands, mcp};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};

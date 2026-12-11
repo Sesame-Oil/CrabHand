@@ -1,3 +1,6 @@
+//! Exercise OAuth against a local callback and token server. A fake exchange makes state and
+//! PKCE validation observable without real account credentials.
+
 use axum::{Form, Json, Router, extract::State, routing::post};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use reqwest::{Client, StatusCode, Url};

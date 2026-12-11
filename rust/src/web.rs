@@ -1,3 +1,6 @@
+//! Loopback HTTP server and active-turn coordination. Authenticate service requests centrally
+//! and scope jobs and events to the selected workspace.
+
 #[path = "web_state.rs"]
 mod state;
 
@@ -83,6 +86,7 @@ impl FromRequestParts<Web> for Workspace {
             .find(|(key, _)| key == "path")
             .map(|(_, path)| PathBuf::from(path.as_ref()))
             .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid workspace"))?;
+        // Request scope changes the workspace view, not the shared authentication token or service identity.
         if path == web.cwd {
             return Ok(Self(web.clone()));
         }
@@ -171,6 +175,7 @@ pub async fn serve(
 ) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", options.port)).await?;
     let host = listener.local_addr()?.to_string();
+    // Use a fragment for foreground browser launches so the token is not sent as part of the initial HTTP URL.
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let url = format!("http://{host}/#{token}");
     let primary = Project::default();
@@ -345,6 +350,7 @@ fn host(web: &Web, headers: &HeaderMap) -> bool {
     headers.get("host").and_then(|v| v.to_str().ok()) == Some(web.host.as_str())
 }
 
+// Check Host alongside the token so requests addressed to another host are rejected even if they reach loopback.
 fn service_token_matches(web: &Web, headers: &HeaderMap) -> bool {
     let token = headers
         .get("x-freehand-token")

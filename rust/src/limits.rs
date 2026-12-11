@@ -1,3 +1,6 @@
+//! Codex app-server client for ChatGPT-plan usage. Delegate authentication to the installed
+//! CLI rather than reading the Codex credential store ourselves.
+
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
@@ -59,6 +62,7 @@ impl Codex {
     }
 
     async fn start(path: PathBuf) -> Result<Self> {
+        // Inherit CODEX_HOME and the selected CLI's environment instead of opening its authentication files.
         let mut command = Command::new(path);
         command.arg("app-server");
         Self::open_command(command).await
@@ -112,6 +116,7 @@ impl Codex {
         if let Some(params) = params {
             request["params"] = params;
         }
+        // The app server can interleave notifications with replies; wait only for the matching request ID.
         self.send(&request).await?;
         loop {
             let line = self

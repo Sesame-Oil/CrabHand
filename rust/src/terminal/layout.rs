@@ -1,3 +1,6 @@
+//! Terminal presentation helpers. Keep cell measurement and layout out of input handling so
+//! clipping, responsive footers, and Markdown rows can be tested without opening a terminal.
+
 use super::{clean, truncate, width};
 use crossterm::style::Color;
 use freehand_rs::{agent::Agent, config::Provider};

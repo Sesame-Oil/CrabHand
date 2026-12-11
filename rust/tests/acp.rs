@@ -1,3 +1,6 @@
+//! Exercise ACP over stdio rather than calling internal handlers so editor-visible replay,
+//! cancellation, and turn-scoped MCP access are checked across the real protocol boundary.
+
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, sync::Arc, time::Duration};

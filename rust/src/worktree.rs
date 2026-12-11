@@ -1,3 +1,6 @@
+//! Lifecycle for linked Git worktrees. Check repository state around creation, merge, and
+//! removal so a convenience command does not discard unrelated local work.
+
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -157,6 +160,7 @@ async fn clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// Check the worktrees before merging because a failed convenience operation must not absorb unrelated edits.
 pub async fn merge_back(cwd: &Path) -> Result<Value> {
     let current = root(cwd).await?;
     let worktrees = git(&current, ["worktree", "list", "--porcelain", "-z"]).await?;

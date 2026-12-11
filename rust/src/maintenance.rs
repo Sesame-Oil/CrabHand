@@ -1,3 +1,6 @@
+//! Local diagnostics, cleanup, and usage reports. Maintenance stays outside the agent loop so
+//! reporting and reclamation do not change how a model turn runs.
+
 use anyhow::{Result, ensure};
 use freehand_rs::usage::{ReportPrices, Total, from_wire};
 use freehand_rs::{config::Config, services, session};

@@ -1,3 +1,6 @@
+//! Terminal selection and confirmation for rewind. File and conversation restoration stay
+//! separate so choosing one does not implicitly change the other.
+
 use crate::{
     terminal_auth::{choose, printable},
     workbench,

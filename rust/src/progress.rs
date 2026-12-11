@@ -1,3 +1,6 @@
+//! Turn-local progress reminders. Time and silence thresholds avoid sending another reminder
+//! on every model call during a long-running task.
+
 use tokio::time::{Duration, Instant};
 
 pub(crate) const PROMPT: &str = "

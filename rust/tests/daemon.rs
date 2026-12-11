@@ -1,3 +1,6 @@
+//! Exercise the background service through its launcher. An endpoint is reusable only if its
+//! health check and build identity still match the new client.
+
 use serde_json::Value;
 use std::{path::Path, process::Command};
 

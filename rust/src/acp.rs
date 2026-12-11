@@ -1,3 +1,6 @@
+//! Agent Client Protocol adapter. It maps editor requests and updates onto the same agent and
+//! session types as the CLI so an editor session can be reopened without a separate transcript format.
+
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use freehand_rs::{

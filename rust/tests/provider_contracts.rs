@@ -1,3 +1,6 @@
+//! Test the outgoing wire body without contacting a provider. This catches differences in
+//! reasoning settings and tool-call formatting that a shared request type could otherwise hide.
+
 use freehand_rs::{
     config::{Config, Provider, Settings},
     provider,

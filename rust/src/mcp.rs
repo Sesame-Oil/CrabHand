@@ -1,3 +1,6 @@
+//! MCP client transports and configuration. Keep stdio and HTTP framing behind one connection
+//! interface so the CLI and editor broker can share request handling.
+
 use crate::{config, wire};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{

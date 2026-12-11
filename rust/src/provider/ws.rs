@@ -1,3 +1,6 @@
+//! Responses WebSocket transport for mid-turn steering. Track which queued items reached the
+//! server so items the connection did not accept can still be handled by the agent.
+
 use super::{ApiError, Delta, MAX_RESPONSE, Reply, decode, responses_delta, retry_header};
 use crate::{
     agent::Steering,

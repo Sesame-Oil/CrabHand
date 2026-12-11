@@ -1,3 +1,6 @@
+//! Named provider profiles and saved model lists. Retain compatibility with flat settings
+//! while keeping model choices tied to the connection that actually supplied them.
+
 use crate::config::{self, Auth, Config, Settings};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -189,6 +192,7 @@ pub fn identity(config: &Config) -> Value {
     ])
 }
 
+// A connection's saved choices must not be reused when the session is routed to a different account or endpoint.
 pub fn saved_models(home: &Path, cfg: &Config) -> Option<Vec<String>> {
     let id = cfg.connection_id.as_deref()?;
     let (_, profiles) = profiles(&config::document(home).ok()?);

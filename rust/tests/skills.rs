@@ -1,3 +1,6 @@
+//! Make personal and project sources compete in a temporary workspace to test precedence and
+//! ensure that project trust controls which files can influence a command.
+
 use std::{fs, path::Path, process::Command};
 
 fn write(root: &Path, file: &str, text: &str) {

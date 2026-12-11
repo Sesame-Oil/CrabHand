@@ -1,3 +1,6 @@
+//! Auxiliary title and follow-up generation. These requests do not add messages or tools to the
+//! main conversation.
+
 use crate::{auth, config::Config, provider};
 use anyhow::{Result, ensure};
 use reqwest::Client;

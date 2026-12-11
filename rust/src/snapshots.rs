@@ -1,3 +1,6 @@
+//! Turn-level file checkpoints using a private Git store. Rehearse restoration away from the
+//! user's Git index so a conflicting path does not leave a partially applied restore plan.
+
 use crate::session::{self, Session};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -769,8 +772,10 @@ pub async fn restore_selected(
     let previous_index = fs::read(index(session))?;
     let store = Store::open(session)?;
     store.initialize().await?;
+    // Base the reverse patches on the current workspace so unrelated later edits can survive.
     let current = store.capture().await?;
     let mut changed = false;
+    // Undo newest changes first in the private index, then apply a single checked patch to the workspace.
     for entry in entries[at..].iter_mut().rev() {
         let paths = store.selected(entry, only).await?;
         if paths.is_empty() {

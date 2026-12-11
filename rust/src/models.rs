@@ -1,3 +1,6 @@
+//! Model discovery and cached capability metadata. Separate an offered model list from known
+//! limits and effort choices so a refresh does not discard unrelated metadata.
+
 use crate::{
     auth::Store,
     config::{self, Auth, Config, Provider},
@@ -292,6 +295,7 @@ impl From<reqwest::Error> for DiscoveryError {
     }
 }
 
+// Saved lists provide a stable picker; an explicit refresh can bypass the list to discover changes upstream.
 pub async fn offered(
     home: &Path,
     http: &Client,

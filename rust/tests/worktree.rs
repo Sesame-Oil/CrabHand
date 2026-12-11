@@ -1,3 +1,6 @@
+//! Use temporary repositories to verify that worktree operations preserve dirty files and
+//! abort only merges initiated by CrabHand.
+
 use serde_json::Value;
 use std::{
     fs,

@@ -1,3 +1,6 @@
+//! Provider credential selection and ChatGPT sign-in. Token rotation and on-disk updates are
+//! serialized so concurrent sessions can share the credential store without overwriting a refresh.
+
 use crate::config::{Auth, Config, OPENAI_BASE, Provider};
 use crate::session::{now, private_dir, private_file, write_atomic, write_json};
 use anyhow::{Context, Result, bail};
@@ -276,6 +279,7 @@ impl Store {
         }
         let _lock = self.lock().await?;
         let mut data = self.read()?;
+        // Check the reloaded account under the lock: a concurrent CLI may already have rotated the credential.
         let (current, acct) = Self::active(&data).context("sign in with `crabhand login` first")?;
         if current != subject || !Self::active_plan(&data) {
             bail!("ChatGPT sign-in changed; retry the task manually");

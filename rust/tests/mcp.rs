@@ -1,3 +1,6 @@
+//! Exercise MCP clients through fake stdio and HTTP peers so pagination, tool output, and
+//! persistent process lifetime can be checked without external servers.
+
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::{fs, io::Write, process::Stdio};

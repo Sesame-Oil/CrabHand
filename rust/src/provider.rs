@@ -1,3 +1,6 @@
+//! Provider request construction and reply normalization. Transport details and model-specific
+//! wire formats should not leak into the tool loop or front-end event handlers.
+
 mod chat;
 mod transcript;
 pub(crate) mod ws;
@@ -297,6 +300,7 @@ pub(crate) fn strip_images(items: &mut [Value]) -> bool {
     changed
 }
 
+// Edited or truncated history can leave orphaned tool messages that providers reject before they start a turn.
 pub fn repair(provider: Provider, items: &mut Vec<Value>) {
     let saved = std::mem::take(items);
     let mut pending: Vec<String> = Vec::new();
@@ -698,6 +702,7 @@ struct Sse {
 }
 
 impl Sse {
+    // Network reads are not SSE event boundaries, so incomplete frames must carry over to the next read.
     fn push(&mut self, bytes: &[u8], mut event: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         self.pending.extend_from_slice(bytes);
         let mut start = 0;

@@ -1,3 +1,6 @@
+//! Use local catalog and provider replies to distinguish saved choices, live discovery, and
+//! cached reasoning capabilities across connection switches.
+
 use axum::{Json, Router, http::StatusCode, routing::get};
 use freehand_rs::{config, session::Session};
 use reqwest::{Client, RequestBuilder, header::HeaderMap};

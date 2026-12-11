@@ -1,3 +1,6 @@
+//! Workspace-scoped file and Git operations used by the browser. Resolve requested paths and
+//! Git actions on the server instead of treating the browser's input as trusted local paths.
+
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -57,6 +60,7 @@ pub fn file_matches(cwd: &Path, home: &Path, query: &str) -> Vec<String> {
     matches
 }
 
+// Resolve existing symlinks before allowing a requested file to reach the preview or action handlers.
 fn inspect(cwd: &Path, home: &Path, requested: &str) -> Result<(PathBuf, PathBuf)> {
     let relative = Path::new(requested);
     let mut path = cwd.to_owned();

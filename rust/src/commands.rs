@@ -1,3 +1,6 @@
+//! Discovery for skills and slash commands. Personal and trusted project files are searched
+//! separately so entering a directory does not make all of its instructions available by default.
+
 use std::{
     collections::BTreeMap,
     fs,

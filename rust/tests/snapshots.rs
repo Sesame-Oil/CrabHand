@@ -1,3 +1,6 @@
+//! Use a real temporary Git workspace to check restore atomicity, per-file selection, and
+//! recovery without depending on the developer's repository state.
+
 #![cfg(unix)]
 use freehand_rs::{
     config::{Config, Settings},

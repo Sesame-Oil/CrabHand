@@ -1,3 +1,6 @@
+//! Chat Completions request shaping. Keep narrow provider and model compatibility rules separate
+//! from the shared Responses and Anthropic wire paths.
+
 use crate::config::Config;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

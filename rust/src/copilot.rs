@@ -1,3 +1,6 @@
+//! Adapter for the optional Copilot SDK bridge. The subprocess owns SDK interaction while
+//! CrabHand keeps responsibility for the transcript and local tool calls.
+
 use crate::{config, session, wire};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};

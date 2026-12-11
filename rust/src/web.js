@@ -1,3 +1,5 @@
+// The browser retains view state; the loopback backend owns projects, sessions, and turn execution.
+// Keeping the two separate lets users navigate away from a conversation while its turn continues.
 const $ = id => document.getElementById(id);
 const fromUrl = new URLSearchParams(location.search).get('token')
   || (/^#[0-9a-f]{64}$/.test(location.hash) ? location.hash.slice(1) : '');

@@ -1,3 +1,6 @@
+//! Durable session state shared across front ends. Store provider-native transcripts and keep
+//! filesystem operations for save, fork, rewind, and trash in one place.
+
 use crate::config::{Config, Provider};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
@@ -56,6 +59,7 @@ pub fn private_file(path: &Path, create_new: bool) -> std::io::Result<File> {
     opts.open(path)
 }
 
+// Replacing a sibling temporary file keeps readers from seeing a partially written session document.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_file_name(format!(".write-{}.tmp", Uuid::new_v4()));
     let result = (|| -> Result<()> {
@@ -489,6 +493,7 @@ impl Session {
         self.fork_context(items, self.info.context_archives.clone(), None)
     }
 
+    // Keep the archived prefix alongside the fork so a compacted session can still replay its earlier history.
     pub fn fork_after_turn(&self, turn: usize) -> Result<Self> {
         let count = self.rewind_points()?.len();
         anyhow::ensure!(turn < count, "choose a conversation turn");

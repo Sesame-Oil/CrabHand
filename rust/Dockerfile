@@ -1,3 +1,4 @@
+# Keep the toolchain in the build stage so the runtime image needs only the executable and its tools.
 FROM rust:bookworm AS build
 WORKDIR /src
 COPY rust/Cargo.toml rust/Cargo.lock rust/

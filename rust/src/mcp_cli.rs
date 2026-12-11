@@ -1,3 +1,6 @@
+//! The shell-facing MCP command. Model calls still use Bash; the command invokes an MCP server
+//! without adding its tool descriptions to the model's tool list.
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use freehand_rs::{

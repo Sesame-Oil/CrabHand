@@ -1,3 +1,6 @@
+//! Token and cost accounting plus waits for recoverable plan limits. Keep pricing and retry timing
+//! shared rather than deriving different totals or deadlines in individual front ends.
+
 use crate::{provider::ApiError, session::Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

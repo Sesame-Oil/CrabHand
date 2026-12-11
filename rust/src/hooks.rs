@@ -1,3 +1,6 @@
+//! Lifecycle hooks from user settings. Run hooks separately from model tools so local user scripts
+//! do not become part of the provider's tool interface.
+
 use crate::{config, session};
 use anyhow::Result;
 use serde_json::{Value, json};

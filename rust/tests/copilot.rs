@@ -1,3 +1,6 @@
+//! Drive the SDK bridge with a fake subprocess so history and tool ownership can be
+//! checked without signing in to Copilot or contacting its backend.
+
 #![cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 

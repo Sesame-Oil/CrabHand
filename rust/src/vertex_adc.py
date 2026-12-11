@@ -1,4 +1,6 @@
 """Refresh federated credentials with the Google SDK, without writing a token to disk."""
+# The SDK handles federated ADC flows that the native client does not implement.
+# Keep this adapter optional so native credentials do not require Python or the Google SDK.
 import sys
 
 try:

@@ -1,3 +1,6 @@
+//! Interactive terminal state and input routing. Render a local view of agent events while
+//! keeping draft editing and terminal lifetimes independent of persisted conversation content.
+
 mod layout;
 
 use anyhow::{Context, Result, ensure};
@@ -62,6 +65,7 @@ impl Screen {
         Ok(())
     }
 
+    // Temporarily release terminal modes so external editors and prompts can use the normal screen.
     fn with_terminal<T>(&mut self, action: impl FnOnce() -> Result<T>) -> Result<T> {
         let mouse = self.1;
         self.mouse(false)?;
@@ -188,6 +192,7 @@ impl Composer {
         self.chars.iter().collect()
     }
 
+    // Use terminal cell widths for layout; byte or character counts can put the cursor inside a wide glyph.
     fn display(&self, columns: usize, height: usize) -> (Vec<String>, usize, usize) {
         let columns = columns.max(1);
         let mut rows = vec![String::new()];
@@ -1244,6 +1249,7 @@ fn other_services() -> Vec<String> {
         .collect()
 }
 
+// Model discovery may be unavailable, so retain a picker path that allows manual entry.
 async fn model_choices(agent: &Agent, home: &Path, view: &mut View) -> Vec<String> {
     match freehand_rs::models::offered(home, &agent.http, &agent.store, &agent.session.config).await {
         Ok((models, _)) => models

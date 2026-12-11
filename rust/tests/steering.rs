@@ -1,3 +1,6 @@
+//! Use a controlled WebSocket peer to distinguish steering accepted during a response from
+//! input the agent must send on the next request.
+
 use axum::{
     Router,
     extract::ws::{Message, WebSocket, WebSocketUpgrade},

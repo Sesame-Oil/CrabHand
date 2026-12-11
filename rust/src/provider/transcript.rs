@@ -1,3 +1,6 @@
+//! Transcript conversion between provider formats. Pass through a common message representation
+//! so switching providers does not require a bespoke conversion for every pair.
+
 use crate::config::Provider;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -59,6 +62,7 @@ fn message(output: &mut Vec<Value>, role: &str, content: Vec<Value>) {
     }
 }
 
+// The intermediate representation keeps provider switches from depending on every pair of wire formats.
 fn neutral(provider: Provider, items: &[Value]) -> Result<Vec<Value>> {
     let mut output = Vec::new();
     for item in items {

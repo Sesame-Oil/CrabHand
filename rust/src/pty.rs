@@ -1,3 +1,6 @@
+//! Unix pseudo-terminals for the web workbench. Keep browser terminal I/O separate from the
+//! agent's shell tool so user-entered terminal output is not part of the model transcript.
+
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{

@@ -1,3 +1,6 @@
+//! Shared runtime for the CLI, editor adapter, terminal, and browser.
+//! Front ends translate input and events; this crate owns provider calls, transcripts, and workspace operations.
+
 pub mod agent;
 pub mod auth;
 pub mod commands;

@@ -1,3 +1,6 @@
+//! Check Vertex route and credential refresh behavior with local fixtures so provider-specific
+//! requests can be verified without a Google account or live endpoint.
+
 #![cfg(unix)]
 use axum::{
     Json, Router,

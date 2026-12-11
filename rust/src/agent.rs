@@ -1,3 +1,6 @@
+//! Turn orchestration shared by all front ends. Persistence, provider retries, and tool execution
+//! are separate checkpoints to keep a retry from replaying effects that have already happened.
+
 pub use crate::tool::UserShell;
 use crate::{
     auth::{Kind, Store},
@@ -260,6 +263,7 @@ impl Agent {
         } else if !self.session.info.unfinished {
             bail!("this session has no unfinished turn");
         }
+        // Save the pending turn before any provider call so an interruption leaves something to resume.
         self.session.info.unfinished = true;
         self.session.info.status = "running".into();
         self.session.save()?;
@@ -462,6 +466,8 @@ impl Agent {
             }
             self.session.items.extend(reply.items);
             self.session.save()?;
+            // Checkpoint preparation may overlap the model call, but Bash must not write before the baseline is
+            // captured.
             for (index, call) in reply.calls.iter().enumerate() {
                 if call.name == "bash" {
                     snapshot.wait(event).await;
@@ -834,6 +840,7 @@ impl Agent {
                 refreshed = true;
                 continue;
             }
+            // Wait for subscription limits separately from ordinary retryable HTTP errors or API-key quota failures.
             if let Some(limit) = api.filter(|e| e.plan_limit()) {
                 if limit.status == 429
                     && credential.kind == Kind::Chatgpt

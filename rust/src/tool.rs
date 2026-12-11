@@ -1,3 +1,6 @@
+//! Bash execution, environment filtering, and output capture. Surface bounded output to the
+//! agent while keeping process cleanup and platform shell discovery local to this module.
+
 use crate::{
     provider::ToolCall,
     session::{ACP_MCP_ENV, Session, write_atomic},
@@ -341,6 +344,7 @@ impl UserShell {
     }
 }
 
+// A user or model command does not need the agent's credentials in its child process environment.
 fn strip_keys(cmd: &mut Command, key: &str) {
     for name in [
         key,

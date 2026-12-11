@@ -1,3 +1,6 @@
+//! Provider presets for sign-in and connection setup. Centralize origin templates and key names
+//! so terminal and web setup do not derive different endpoints for the same service.
+
 use crate::config::{self, Auth, Provider, Settings};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;

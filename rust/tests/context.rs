@@ -1,3 +1,6 @@
+//! Check context trimming, restoration, and rewind against persisted sessions. Tool-call pairs
+//! must survive archive boundaries even after the active provider changes.
+
 use freehand_rs::{
     config::{Config, Provider, Settings},
     context,

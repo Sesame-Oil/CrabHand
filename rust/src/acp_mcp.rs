@@ -1,3 +1,6 @@
+//! Broker for MCP servers supplied by an ACP client. The broker limits editor-owned server
+//! access to active turns so transient editor configuration does not leak into personal MCP settings.
+
 use anyhow::{Context, Result, bail, ensure};
 use freehand_rs::{
     mcp::{self, Connection, Spec},

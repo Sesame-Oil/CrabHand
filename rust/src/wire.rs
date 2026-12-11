@@ -1,3 +1,6 @@
+//! Bounded line framing for local IPC. A peer that does not send a newline must not be able to
+//! grow the receiver's buffer without limit.
+
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 

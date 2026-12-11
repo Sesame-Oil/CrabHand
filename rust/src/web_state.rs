@@ -1,3 +1,6 @@
+//! Web workbench state and settings handlers. Keep persistent user data here rather than relying
+//! on a browser tab to own projects, drafts, or session metadata.
+
 use super::{Web, Workspace, authorized, decode_pictures, error};
 use anyhow::Context;
 use axum::{
@@ -419,6 +422,7 @@ pub(super) struct Draft {
     images: Vec<super::Picture>,
 }
 
+// Keep drafts scoped to their workspace and selected session so switching views does not overwrite another draft.
 fn draft_path(web: &Web, selected: Option<&str>) -> anyhow::Result<PathBuf> {
     let key = format!(
         "{:x}",
@@ -1356,6 +1360,7 @@ pub(super) async fn limits(
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
+    // Return local opt-in and redemption state separately so the Codex quota cache cannot hide a setting change.
     let attach = |mut value: Value| {
         value["reset_automation"] = crate::codex_reset::state(&web.home);
         Json(value).into_response()

@@ -1,3 +1,6 @@
+//! Opt-in scheduler for earned Codex reset credits. Codex owns authentication and redemption;
+//! CrabHand retains consent and retry state so restarting it does not create a new redemption attempt.
+
 use crate::limits::Codex;
 use anyhow::{Context, Result, ensure};
 use freehand_rs::{config, session};
@@ -12,6 +15,7 @@ const SETTING: &str = "rust_codex_auto_reset_account";
 const FILE: &str = "codex-reset-automation.json";
 const READ: &str = "account/rateLimits/read";
 const REDEEM: &str = "account/rateLimitResetCredit/consume";
+// Schedule against the earned credit's expiry, not the usage window's natural reset.
 const LEAD_S: i64 = 300;
 const POLL: Duration = Duration::from_secs(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,6 +35,7 @@ fn available(limits: &Value) -> Vec<Credit> {
     if summary["availableCount"].as_i64().unwrap_or(0) <= 0 {
         return Vec::new();
     }
+    // A count alone cannot identify which credit will expire. Never let the server pick one for us.
     summary["credits"]
         .as_array()
         .into_iter()
@@ -76,6 +81,7 @@ fn identity(account: &Value, limits: &Value) -> Result<String> {
     let (Some(workspace), Some(user)) = (workspace, user) else {
         anyhow::bail!("Codex did not identify the active ChatGPT account and workspace.");
     };
+    // Bind consent to both the user and the workspace without storing either identifier directly.
     session::fingerprint(&json!([workspace, user]))
 }
 
@@ -87,6 +93,7 @@ async fn inspect_client(mut codex: Codex) -> Result<(Codex, String, Value)> {
         account["account"]["type"] == "chatgpt",
         "Sign in to the Codex CLI with ChatGPT first."
     );
+    // Keep this app-server connection for redemption so it uses the same Codex login context.
     let limits = codex.result(READ, None).await?;
     let binding = identity(&account, &limits)?;
     Ok((codex, binding, limits))
@@ -205,6 +212,7 @@ async fn check(
         return Ok(POLL);
     };
     let wait = expires - now - LEAD_S;
+    // Poll for account or credit changes, but wake sooner if the redemption window is about to open.
     if wait > 0 {
         return Ok(POLL.min(Duration::from_secs(wait as u64)));
     }
@@ -226,6 +234,7 @@ async fn check(
     let key = entry.key.clone();
     // Keep the same request key if Codex times out or CrabHand is stopped after submission.
     ledger.save(home)?;
+    // The credit may have expired or consent may have been withdrawn while we saved the attempt.
     if session::now() >= expires as f64 || binding(home)?.as_deref() != Some(enrolled) {
         return Ok(POLL);
     }
@@ -268,6 +277,7 @@ pub(crate) fn start(home: &Path) -> Worker {
         let mut leader = None;
         loop {
             let delay = if let Ok(Some(account)) = binding(&home) {
+                // A browser backend and a terminal can share one home; only one should redeem credits.
                 if leader.is_none() {
                     leader =
                         session::private_file(&home.join("codex-reset-automation.lock"), false)

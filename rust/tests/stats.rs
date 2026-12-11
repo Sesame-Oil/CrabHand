@@ -1,3 +1,6 @@
+//! Use synthetic Codex and Claude Code logs so usage aggregation can distinguish cumulative
+//! snapshots, duplicate messages, and damaged rows without reading personal history.
+
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path, process::Command, time::SystemTime};
 

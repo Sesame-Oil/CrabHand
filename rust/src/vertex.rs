@@ -1,3 +1,6 @@
+//! Vertex AI credential and request adapter. Use native ADC flows where supported and delegate
+//! federated credentials to the optional Google SDK bridge.
+
 use crate::config::{self, Provider};
 use anyhow::{Context, Result, ensure};
 use base64::{

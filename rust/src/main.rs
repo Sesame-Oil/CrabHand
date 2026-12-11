@@ -1,3 +1,6 @@
+//! CLI entry point and session selection. Command parsing and output formatting stay here so the same
+//! agent runtime can serve terminal, browser, headless, and ACP callers.
+
 mod acp;
 #[cfg(unix)]
 mod acp_mcp;

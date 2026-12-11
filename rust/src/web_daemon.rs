@@ -1,3 +1,6 @@
+//! Background web service discovery and reuse. Check the published endpoint and build before
+//! reusing a daemon so a new CLI does not attach to the wrong service.
+
 use anyhow::{Context, Result, bail, ensure};
 use freehand_rs::session;
 use reqwest::{Client, Url};
@@ -121,6 +124,7 @@ async fn read(folder: &Path, client: &Client) -> Option<(Endpoint, Url, String, 
     Some((endpoint, url, token, health))
 }
 
+// Serialize concurrent launchers so they agree on one service to reuse or replace.
 pub async fn start(home: &Path, cwd: &Path) -> Result<()> {
     let folder = root(home, cwd);
     session::private_dir(&folder)?;

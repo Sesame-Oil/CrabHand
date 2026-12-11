@@ -1,3 +1,4 @@
+# The binary and integration tests share the freehand_rs runtime library.
 [package]
 name = "crabhand"
 version = "0.1.0"

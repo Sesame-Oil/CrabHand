@@ -1,3 +1,6 @@
+//! Settings and their resolution into a session configuration. Resolve overrides and trust at
+//! the boundary so a running turn can use one configuration consistently.
+
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -468,6 +471,7 @@ pub fn document(home: &std::path::Path) -> Result<serde_json::Map<String, serde_
     }
 }
 
+// Lock the full read-modify-write so a concurrent command does not silently drop unrelated settings.
 pub fn edit_document(
     home: &std::path::Path,
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,

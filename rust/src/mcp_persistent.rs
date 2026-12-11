@@ -1,3 +1,6 @@
+//! Unix proxy for persistent stdio MCP servers. Give separate CLI invocations access to the
+//! same child without changing the one-shot HTTP or stdio clients.
+
 use anyhow::{Context, Result, bail, ensure};
 use freehand_rs::{
     mcp::{Connection, RequestError, Spec},

@@ -1,3 +1,6 @@
+//! Context estimates, compaction archives, and conversation rewind. Keep discarded transcript
+//! prefixes outside model context without losing the ability to inspect or restore them.
+
 use crate::{
     config::Provider,
     session::{self, Session},
@@ -95,6 +98,7 @@ fn chars(value: &Value) -> usize {
     }
 }
 
+// A cheap, provider-independent estimate is enough to decide when to prepare a compaction request.
 pub(crate) fn estimate(items: &[Value]) -> usize {
     items.iter().map(chars).sum::<usize>().div_ceil(4)
 }

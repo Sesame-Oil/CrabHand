@@ -1,3 +1,6 @@
+//! Terminal sign-in prompts and credential commands. Keep prompts and secret input outside
+//! the conversation so using a terminal command does not share a credential with the model.
+
 use crate::{line, read_key};
 use anyhow::{Context, Result};
 use freehand_rs::{

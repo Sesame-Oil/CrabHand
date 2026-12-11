@@ -1,3 +1,6 @@
+//! Slash commands shared by line-based and full-screen interfaces. Session edits and exports
+//! live here so different input widgets do not acquire different command semantics.
+
 use anyhow::{Context, Result, ensure};
 use freehand_rs::{
     agent::Agent,
