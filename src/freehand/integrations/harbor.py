@@ -61,6 +61,8 @@ class FreehandAgent(BaseAgent):
                          load_trajectory=load_trajectory, environment_logs_dir=environment_logs_dir)
         self.overrides: dict[str, Any] = dict(kwargs)
         self.root = str(self.overrides.pop("session_root", "/freehand"))
+        binary = self.overrides.pop("rust_binary", None)
+        self.rust_binary = Path(binary).expanduser().resolve() if binary else None
         self._user = "root"
         self._context: AgentContext | None = None
         self._t0 = 0.0
@@ -133,6 +135,13 @@ class FreehandAgent(BaseAgent):
         self._user = (u.stdout or "").strip() or "an unknown user"
         await self._pick_root(environment)
         q = shlex.quote(self.root)
+        if self.rust_binary:
+            if not self.rust_binary.is_file():
+                raise RuntimeError(f"Rust Freehand binary not found: {self.rust_binary}")
+            r = await environment.exec(f"mkdir -p {q}/log && command -v bash")
+            if r.return_code != 0:
+                raise RuntimeError("Rust Freehand needs bash inside the task container")
+            return
         r = await environment.exec(f"mkdir -p {q}/src {q}/log {q}/.state && python3 --version")
         if r.return_code != 0:
             log.info("freehand: no python3 in the image, installing it with the distro package manager")
@@ -148,6 +157,9 @@ class FreehandAgent(BaseAgent):
         self._context = context
         self._t0 = time.time()
         cfg = self._config()
+        if self.rust_binary:
+            await self._run_rust(instruction, environment, cfg)
+            return
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             (tmp / "config.json").write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
@@ -207,6 +219,44 @@ class FreehandAgent(BaseAgent):
             except Exception:  # noqa: BLE001
                 log.warning("freehand: could not download the harness dir", exc_info=True)
 
+    async def _run_rust(self, instruction: str, environment: BaseEnvironment, cfg: dict[str, Any]) -> None:
+        q = shlex.quote(self.root)
+        remote = f"{self.root}/upload"
+        await environment.exec(f"mkdir -p {shlex.quote(remote)}")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            shutil.copyfile(self.rust_binary, tmp / "freehand-rs")
+            (tmp / "freehand-rs").chmod(0o755)
+            settings = {k: v for k, v in cfg.items() if v is not None and k not in ("_doc", "workdir")}
+            (tmp / "config.json").write_text(json.dumps(settings) + "\n", encoding="utf-8")
+            (tmp / "task.md").write_text(instruction.strip() + "\n", encoding="utf-8")
+            for name in ("config.json", "task.md", "freehand-rs"):
+                if name != "freehand-rs":
+                    (tmp / name).chmod(0o644)
+                await environment.upload_file(tmp / name, f"{remote}/{name}")
+        stage = shlex.quote(remote)
+        install = (f"cp {stage}/config.json {stage}/task.md {stage}/freehand-rs {q}/ && "
+                   f"chmod 700 {q}/freehand-rs && {q}/freehand-rs --version")
+        ready = await environment.exec(install)
+        if ready.return_code != 0:
+            raise RuntimeError("Rust binary cannot run in this container. Build for the container OS and architecture.")
+        poller = asyncio.create_task(self._poll_meta(environment))
+        try:
+            r = await environment.exec(f"{q}/freehand-rs -p - --json < {q}/task.md > {q}/log/events.jsonl",
+                                       cwd=str(cfg["workdir"]), env={"FREEHAND_HOME": self.root})
+            log.info("freehand-rs exited %s", r.return_code)
+        finally:
+            poller.cancel()
+            try:
+                await poller
+            except asyncio.CancelledError:
+                pass
+            try:
+                await self._refresh(environment)
+                await environment.download_dir(self.root, self.logs_dir / "harness")
+            except Exception:  # noqa: BLE001
+                log.warning("freehand: could not download the Rust harness dir", exc_info=True)
+
     # ------------------------------------------------------------------ #
     async def _poll_meta(self, environment: BaseEnvironment) -> None:
         while True:
@@ -217,10 +267,15 @@ class FreehandAgent(BaseAgent):
                 log.debug("freehand: meta poll failed", exc_info=True)
 
     async def _refresh(self, environment: BaseEnvironment) -> None:
-        r = await environment.exec(f"cat {self.root}/.state/meta.json 2>/dev/null")
+        q = shlex.quote(self.root)
+        command = (f'for f in {q}/rust-sessions/*/session.json; do if [ -r "$f" ]; then cat "$f"; break; fi; done'
+                   if self.rust_binary else f"cat {q}/.state/meta.json 2>/dev/null")
+        r = await environment.exec(command)
         if r.return_code != 0 or not (r.stdout or "").strip():
             return
         meta = json.loads(r.stdout)
+        if self.rust_binary:
+            meta = {**meta, **(meta.get("usage") or {})}
         ctx = self._context
         if ctx is None:
             return
@@ -228,5 +283,6 @@ class FreehandAgent(BaseAgent):
         ctx.n_cache_tokens = int(meta.get("cached_tokens") or 0)
         ctx.n_output_tokens = int(meta.get("output_tokens") or 0)
         ctx.cost_usd = float(meta.get("cost_usd") or 0.0)
-        ctx.metadata = {"harness": "freehand", "version": freehand.__version__, **{k: v for k, v in meta.items() if k not in ("t0",)},
+        ctx.metadata = {"harness": "freehand-rs" if self.rust_binary else "freehand", "version": freehand.__version__,
+                        **{k: v for k, v in meta.items() if k not in ("t0",)},
                         "run_elapsed_s": round(time.time() - self._t0, 1), "logs": str(self.logs_dir / "harness")}

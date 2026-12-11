@@ -554,6 +554,78 @@ def test_harbor_adapter_points_at_the_packaged_runtime():
     assert adapter.FreehandAgent.name() == "freehand"
 
 
+def test_harbor_can_run_a_native_binary_without_bootstrapping_python(tmp_path, monkeypatch):
+    import asyncio
+    import importlib.util
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+    from types import ModuleType, SimpleNamespace
+
+    class BaseAgent:
+        def __init__(self, logs_dir, model_name, logger, *_args, **_kwargs):
+            self.logs_dir = logs_dir
+            self.model_name = model_name
+            self.logger = logger
+
+    for name, attribute, value in [
+        ("harbor.agents.base", "BaseAgent", BaseAgent),
+        ("harbor.environments.base", "BaseEnvironment", object),
+        ("harbor.models.agent.context", "AgentContext", object),
+    ]:
+        module = ModuleType(name)
+        setattr(module, attribute, value)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    import freehand
+    path = Path(freehand.__file__).parent / "integrations" / "harbor.py"
+    spec = importlib.util.spec_from_file_location("test_native_harbor_adapter", path)
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    binary = tmp_path / "mock-freehand-rs"
+    binary.write_text(
+        '#!/bin/sh\n'
+        '[ "$1" = "--version" ] && { echo "freehand-rs test"; exit 0; }\n'
+        'test "$1 $2 $3" = "-p - --json" || exit 1\n'
+        'test "$(cat)" = "Benchmark prompt" || exit 2\n'
+        'mkdir -p "$FREEHAND_HOME/rust-sessions/1"\n'
+        'echo \'{"usage":{"input_tokens":17,"cached_tokens":3,"output_tokens":5,"cost_usd":0.01}}\' '
+        '> "$FREEHAND_HOME/rust-sessions/1/session.json"\n'
+        'echo \'{"type":"result","status":"done"}\'\n'
+    )
+    binary.chmod(0o755)
+
+    class Container:
+        async def exec(self, command, cwd=None, env=None):
+            import os
+            assert "python3 --version" not in command
+            out = subprocess.run(command, shell=True, cwd=cwd, env={**os.environ, **(env or {})},
+                                 text=True, capture_output=True, timeout=5)
+            return SimpleNamespace(return_code=out.returncode, stdout=out.stdout, stderr=out.stderr)
+
+        async def upload_file(self, source, target):
+            shutil.copy2(source, target)
+
+        async def download_dir(self, source, target):
+            shutil.copytree(source, target)
+
+    trial = adapter.FreehandAgent(tmp_path / "logs", "gpt-6-astra", rust_binary=binary,
+                                  session_root=tmp_path / "session", workdir=tmp_path)
+    context = SimpleNamespace()
+
+    async def run():
+        container = Container()
+        await trial.setup(container)
+        await trial.run("Benchmark prompt", container, context)
+
+    asyncio.run(run())
+    assert (context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens) == (17, 3, 5)
+    assert context.cost_usd == 0.01
+    assert context.metadata["harness"] == "freehand-rs"
+    assert (tmp_path / "logs" / "harness" / "log" / "events.jsonl").is_file()
+
+
 def test_the_context_estimate_after_an_edit_counts_images_not_their_bytes(tmp_path):
     mod = load_runtime(tmp_path / "s")
     text = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x" * 4000}]}]
