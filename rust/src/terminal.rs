@@ -7,7 +7,9 @@ use crossterm::{
     },
     execute, queue,
     style::{Attribute, Print, SetAttribute},
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        self, Clear, ClearType, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use freehand_rs::{
     agent::{Agent, Steering, UserShell},
@@ -54,7 +56,13 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = execute!(self.0, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            self.0,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen,
+            EnableLineWrap
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -829,7 +837,7 @@ pub async fn run(
     let mut active: Option<Active> = None;
     let (tx, mut rx) = mpsc::channel(128);
     if let Some(initial) = initial {
-        view.add(&format!("You: {initial}"));
+        view.add(&format!("› {initial}"));
         if let Some(agent) = agent.take() {
             crate::interactive::include_images(&agent.session.info.cwd, &initial, &mut images);
             let prompt = commands::expand(
@@ -911,7 +919,7 @@ pub async fn run(
                         view.input.set(&std::mem::take(&mut queued).into_iter().collect::<Vec<_>>().join("\n"));
                     }
                 } else if let Some(text) = queued.pop_front() {
-                    view.add(&format!("You: {text}"));
+                    view.add(&format!("› {text}"));
                     let agent = agent.take().unwrap();
                     let mut images = Vec::new();
                     crate::interactive::include_images(&agent.session.info.cwd, &text, &mut images);
@@ -1247,7 +1255,7 @@ pub async fn run(
                                 let text = if text.is_empty() { "(see the image)" } else { text };
                                 let prompt = commands::expand(&home, &current.session.info.cwd,
                                     current.session.config.trusted, text).unwrap_or_else(|| text.to_owned());
-                                view.add(&format!("You: {text}"));
+                                view.add(&format!("› {text}"));
                                 view.status("Starting…");
                                 running_clipboard_files = std::mem::take(&mut clipboard_files);
                                 let mut images = std::mem::take(&mut images);
@@ -1260,6 +1268,23 @@ pub async fn run(
                     _ => (),
                 }
             }
+        }
+    }
+    drop(screen);
+    if agent
+        .as_ref()
+        .is_some_and(|agent| agent.session.info.calls > 0)
+    {
+        let mut out = io::stdout().lock();
+        for line in &view.lines {
+            writeln!(out, "{}", line.display(false))?;
+        }
+        if let Some(agent) = agent {
+            writeln!(
+                out,
+                "Session saved. Resume with: freehand-rs --resume {}",
+                agent.session.info.id
+            )?;
         }
     }
     Ok(())

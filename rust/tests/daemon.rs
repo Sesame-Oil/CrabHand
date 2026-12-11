@@ -25,10 +25,16 @@ async fn daemon_reuses_an_authenticated_loopback_service_until_shutdown() {
     };
     let first = start();
     assert_eq!(first["backend"], "rust");
+    assert_eq!(first["reused"], false);
     let address = reqwest::Url::parse(first["url"].as_str().unwrap()).unwrap();
     assert_eq!(address.host_str(), Some("127.0.0.1"));
     let token = address.query_pairs().find(|(k, _)| k == "token").unwrap().1;
-    assert!(start() == first, "the service should be reused");
+    let reused = start();
+    assert_eq!(reused["reused"], true);
+    assert!(
+        reused["url"] == first["url"],
+        "the service should be reused"
+    );
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let ping = address.join("api/ping").unwrap();
     assert_eq!(client.get(ping.clone()).send().await.unwrap().status(), 403);
@@ -74,7 +80,9 @@ async fn starting_a_new_build_replaces_the_idle_daemon() {
     let first = start("previous-test-build");
     let second = start("next-test-build");
     assert!(first["url"] != second["url"]);
-    assert!(start("next-test-build") == second);
+    let reused = start("next-test-build");
+    assert_eq!(reused["reused"], true);
+    assert!(reused["url"] == second["url"]);
     let address = reqwest::Url::parse(second["url"].as_str().unwrap()).unwrap();
     let token = address
         .query_pairs()

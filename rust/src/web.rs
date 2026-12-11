@@ -293,9 +293,15 @@ pub async fn serve(
             _ = idle.shutdown.notified() => (),
             _ = async {
                 if !idle.background { std::future::pending::<()>().await; }
+                let limit = std::env::var("FREEHAND_WEB_IDLE_S").ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(Duration::from_secs(600));
+                let interval = (limit / 2).clamp(Duration::from_millis(50), Duration::from_secs(30));
                 loop {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    if idle.activity.lock().unwrap().elapsed() > Duration::from_secs(600) && mark_closing(&idle) {
+                    tokio::time::sleep(interval).await;
+                    if idle.activity.lock().unwrap().elapsed() > limit && mark_closing(&idle) {
                         break;
                     }
                 }
@@ -334,7 +340,7 @@ fn host(web: &Web, headers: &HeaderMap) -> bool {
     headers.get("host").and_then(|v| v.to_str().ok()) == Some(web.host.as_str())
 }
 
-fn authorized(web: &Web, headers: &HeaderMap) -> bool {
+fn service_token_matches(web: &Web, headers: &HeaderMap) -> bool {
     let token = headers
         .get("x-freehand-token")
         .and_then(|v| v.to_str().ok())
@@ -344,7 +350,11 @@ fn authorized(web: &Web, headers: &HeaderMap) -> bool {
                 .and_then(|v| v.to_str().ok())?
                 .strip_prefix("Bearer ")
         });
-    let valid = host(web, headers) && token == Some(web.token.as_str());
+    host(web, headers) && token == Some(web.token.as_str())
+}
+
+fn authorized(web: &Web, headers: &HeaderMap) -> bool {
+    let valid = service_token_matches(web, headers);
     if valid {
         *web.activity.lock().unwrap() = Instant::now();
     }
@@ -352,7 +362,7 @@ fn authorized(web: &Web, headers: &HeaderMap) -> bool {
 }
 
 async fn ping(State(web): State<Web>, headers: HeaderMap) -> Response {
-    if !authorized(&web, &headers) {
+    if !service_token_matches(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
     Json(

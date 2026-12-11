@@ -17,7 +17,11 @@ use tokio::time::{Instant, sleep};
 struct Endpoint {
     url: String,
     backend: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    reused: bool,
+    #[serde(default)]
     stale: bool,
 }
 
@@ -25,13 +29,17 @@ struct Endpoint {
 struct Health {
     #[serde(default)]
     build: String,
+    #[serde(default)]
+    version: String,
     busy: bool,
 }
 
 pub fn build() -> &'static str {
     static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BUILD.get_or_init(|| {
-        if let Ok(value) = env::var("FREEHAND_RUST_WEB_BUILD") {
+        if let Ok(value) =
+            env::var("FREEHAND_RUST_WEB_BUILD").or_else(|_| env::var("FREEHAND_WEB_BUILD"))
+        {
             return value;
         }
         let identity = env::current_exe()
@@ -69,6 +77,8 @@ pub fn publish(home: &Path, cwd: &Path, url: String) -> Result<PathBuf> {
         &Endpoint {
             url,
             backend: "rust".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            reused: false,
             stale: false,
         },
     )?;
@@ -133,23 +143,28 @@ pub async fn start(home: &Path, cwd: &Path) -> Result<()> {
         .timeout(Duration::from_millis(350))
         .build()?;
     if let Some((mut endpoint, url, token, health)) = read(&folder, &client).await {
+        endpoint.reused = true;
+        endpoint.version = health.version;
         if health.build == build() || health.busy {
             endpoint.stale = health.build != build();
             println!("{}", serde_json::to_string(&endpoint)?);
             return Ok(());
         }
-        let accepted = client
+        let response = client
             .post(url.join("api/shutdown")?)
             .bearer_auth(token)
             .json(&serde_json::json!({}))
             .send()
-            .await
-            .is_ok_and(|response| response.status().is_success());
-        if !accepted {
-            endpoint.stale = true;
-            println!("{}", serde_json::to_string(&endpoint)?);
-            return Ok(());
+            .await;
+        if let Ok(response) = response {
+            if response.status() == reqwest::StatusCode::CONFLICT {
+                endpoint.stale = true;
+                println!("{}", serde_json::to_string(&endpoint)?);
+                return Ok(());
+            }
+            response.error_for_status()?;
         }
+        // The old process may have closed the listener before sending the reply.
         while Instant::now() < until && read(&folder, &client).await.is_some() {
             sleep(Duration::from_millis(60)).await;
         }

@@ -390,7 +390,28 @@ fn line(label: &str) -> Result<Option<String>> {
     Ok(Some(input.trim().into()))
 }
 
-fn find_config(home: &Path, cwd: &Path, args: &Args, overrides: Settings) -> Result<Session> {
+#[derive(Debug)]
+struct MissingApiCredentials(String);
+
+impl std::fmt::Display for MissingApiCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Not signed in. Set ${} or run `freehand-rs login`.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for MissingApiCredentials {}
+
+fn find_config(
+    home: &Path,
+    cwd: &Path,
+    args: &Args,
+    overrides: Settings,
+    store: &Store,
+) -> Result<Session> {
     if args.latest || args.resume.is_some() || args.resume_pending {
         let explicit = args.resume.as_deref();
         let choice;
@@ -480,6 +501,9 @@ fn find_config(home: &Path, cwd: &Path, args: &Args, overrides: Settings) -> Res
     };
     let cfg =
         Config::new(config::settings(home)?, overrides, trusted)?.interactive(args.print.is_none());
+    if args.print.is_some() && !store.has_api_credentials(&cfg)? {
+        return Err(MissingApiCredentials(cfg.api_key_env).into());
+    }
     Session::create(home, cwd.into(), cfg)
 }
 
@@ -1137,8 +1161,22 @@ async fn run(args: Args) -> Result<ExitCode> {
             serde_json::to_string_pretty(&maintenance::stats(&home, &cwd, all, days, by_model)?)?
         ),
         None => {
+            let session = match find_config(&home, &cwd, &args, overrides, &store) {
+                Err(error) if error.is::<MissingApiCredentials>() => {
+                    eprintln!("{error}");
+                    if args.json {
+                        emit(
+                            json!({"type":"result", "status":"error", "summary":error.to_string()}),
+                            true,
+                            false,
+                        );
+                    }
+                    return Ok(ExitCode::from(2));
+                }
+                result => result?,
+            };
             let mut agent = Agent {
-                session: find_config(&home, &cwd, &args, overrides)?,
+                session,
                 store,
                 http,
             };

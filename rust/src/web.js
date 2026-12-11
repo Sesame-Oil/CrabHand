@@ -118,15 +118,32 @@ function saveView() {
   const hash = view.toString() ? '#' + view.toString() : '';
   if (location.hash !== hash) history.replaceState(null, '', location.pathname + hash);
 }
+const draftBackupKey = (id, place) => 'freehand-rs-draft:' + JSON.stringify([place, id || '']);
+function stageDraft(data, place) {
+  const key = draftBackupKey(data.session, place);
+  // Keep the most recent keystrokes even if navigation cancels the debounced request.
+  try { sessionStorage.setItem(key, JSON.stringify({ text: data.text, images: data.images })); }
+  catch (_) {
+    try { sessionStorage.setItem(key, JSON.stringify({ text: data.text })); } catch (_) { /* quota */ }
+  }
+  return sessionStorage.getItem(key);
+}
 function remember(data, place = workspace) {
-  writeDraft = writeDraft.catch(() => {}).then(() => api('/api/draft', 'POST', data, place));
+  const key = draftBackupKey(data.session, place);
+  const backup = stageDraft(data, place);
+  writeDraft = writeDraft.catch(() => {}).then(async () => {
+    const result = await api('/api/draft', 'POST', data, place);
+    if (sessionStorage.getItem(key) === backup) sessionStorage.removeItem(key);
+    return result;
+  });
   return writeDraft;
 }
 function editedDraft() {
   $('suggestion').hidden = true;
   clearTimeout(draftTimer);
-  const data = draftData();
-  draftTimer = setTimeout(() => remember(data).catch(e => { status.textContent = e.message; }), 180);
+  const data = draftData(), place = workspace;
+  stageDraft(data, place);
+  draftTimer = setTimeout(() => remember(data, place).catch(e => { status.textContent = e.message; }), 180);
 }
 async function auxiliary(id) {
   const place = workspace;
@@ -195,8 +212,11 @@ async function switchSession(id, save = true) {
     if (savePrevious) await remember(previous);
     const data = await api('/api/draft?session=' + pathQuery(id));
     if (revision !== draftRevision) return;
+    const backup = sessionStorage.getItem(draftBackupKey(id, workspace));
+    if (backup) Object.assign(data, JSON.parse(backup));
     task.value = data.text || '';
     pictures = Array.isArray(data.images) ? data.images : [];
+    if (backup) remember(draftData()).catch(e => { status.textContent = e.message; });
     renderAttachments();
     log.replaceChildren();
     live.textContent = '';

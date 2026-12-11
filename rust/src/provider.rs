@@ -640,8 +640,25 @@ pub(crate) async fn send(
         let data = stream(resp, cfg, retry_after, on_delta).await?;
         decode(cfg.provider, data)
     } else {
-        let data =
-            serde_json::from_slice(&bounded_body(resp).await?).context("decode model response")?;
+        let data: Value =
+            serde_json::from_slice(&bounded_body(resp).await?).map_err(|_| StreamInterrupted)?;
+        if data.get("error").is_none_or(Value::is_null) {
+            // A successful HTTP status does not mean that the upstream finished the answer.
+            let complete = match cfg.provider {
+                Provider::OpenaiResponses => {
+                    matches!(data["status"].as_str(), Some("completed" | "incomplete"))
+                        && data.get("output").is_none_or(Value::is_array)
+                }
+                Provider::OpenaiChat | Provider::Copilot => {
+                    let choice = &data["choices"][0];
+                    choice["message"].is_object() && !choice["finish_reason"].is_null()
+                }
+                Provider::Anthropic => data["content"].is_array(),
+            };
+            if !complete {
+                return Err(StreamInterrupted.into());
+            }
+        }
         decode(cfg.provider, data)
     }
 }
@@ -1019,10 +1036,7 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
                 bail!("model reported a failed response");
             }
             reply.incomplete = data["status"] == "incomplete";
-            for item in data["output"]
-                .as_array()
-                .context("missing Responses output")?
-            {
+            for item in array(&data["output"]) {
                 match item["type"].as_str() {
                     Some("function_call") => {
                         reply
