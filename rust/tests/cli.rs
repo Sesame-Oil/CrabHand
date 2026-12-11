@@ -1092,6 +1092,37 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     })
     .await
     .unwrap();
+    let activity = || async {
+        send("activity", None)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert!(
+        activity().await["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == *second && row["unread"] == true)
+    );
+    let mark: Value = send("activity", Some(json!({"session":second})))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mark["read"], true);
+    assert!(
+        !activity().await["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == *second && row["unread"] == true)
+    );
     backend.abort();
 }
 

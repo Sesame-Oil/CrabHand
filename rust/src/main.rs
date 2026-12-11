@@ -936,9 +936,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                         .and_then(|p| p.extension())
                         .is_some_and(|ext| ext == "html")
                 {
-                    html_export(&s.items)
+                    html_export(&s.history_items()?)
                 } else {
-                    markdown(&s.items)
+                    markdown(&s.history_items()?)
                 };
                 emit_output(output.as_deref(), &data)?;
             }

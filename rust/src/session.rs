@@ -86,6 +86,8 @@ pub struct Info {
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) context_archives: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript_hash: Option<String>,
 }
@@ -220,6 +222,7 @@ impl Session {
             usage: crate::usage::Total::default(),
             pinned: false,
             archived: false,
+            context_archives: Vec::new(),
             transcript_hash: None,
         };
         write_json(&dir.join("config.json"), &config)?;
@@ -333,6 +336,10 @@ impl Session {
             .map(|(index, _)| index)
     }
 
+    pub fn history_items(&self) -> Result<Vec<Value>> {
+        crate::context::history(&self.dir, &self.info, self.items.clone())
+    }
+
     pub fn rename(&mut self, title: &str) -> Result<()> {
         let title = title.trim();
         anyhow::ensure!(!title.is_empty(), "session title must not be empty");
@@ -362,6 +369,18 @@ impl Session {
                 .as_ref()
                 .map(|title| format!("{title} (fork)"));
             copy.info.title_set_by_user = copy.info.title.is_some();
+            if !self.info.context_archives.is_empty() {
+                let folder = copy.dir.join("context-archives");
+                private_dir(&folder)?;
+                for id in &self.info.context_archives {
+                    let source = crate::context::archive_file(&self.dir, id)?;
+                    let destination = crate::context::archive_file(&copy.dir, id)?;
+                    write_atomic(&destination, &fs::read(source)?)?;
+                }
+                copy.info
+                    .context_archives
+                    .clone_from(&self.info.context_archives);
+            }
             copy.info.status = "idle".into();
             copy.save()
         })();

@@ -457,7 +457,9 @@ pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
         selected.id == id && selected.cwd == cwd,
         "session is not in this workspace"
     );
-    let items = freehand_rs::session::read_items(&home.join("rust-sessions").join(id))?;
+    let dir = home.join("rust-sessions").join(id);
+    let items =
+        freehand_rs::context::history(&dir, &selected, freehand_rs::session::read_items(&dir)?)?;
     let mut messages = Vec::new();
     let mut available = 16_000_000;
     for item in items.iter().rev().take(120).rev() {
@@ -468,6 +470,14 @@ pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
             } else {
                 ""
             });
+        let role = if role == "user"
+            && item["content"].as_array().is_some_and(|blocks| {
+                !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
+            }) {
+            "tool"
+        } else {
+            role
+        };
         if !matches!(role, "user" | "assistant" | "tool") {
             continue;
         }

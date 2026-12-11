@@ -73,16 +73,13 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
     match action.action.as_str() {
         "export" => {
             let format = action.format.as_deref().unwrap_or("md");
+            let items = target.history_items()?;
             match format {
                 "md" => {
-                    return Ok(
-                        json!({"contents":crate::markdown(&target.items),"extension":format}),
-                    );
+                    return Ok(json!({"contents":crate::markdown(&items),"extension":format}));
                 }
                 "html" => {
-                    return Ok(
-                        json!({"contents":crate::html_export(&target.items),"extension":format}),
-                    );
+                    return Ok(json!({"contents":crate::html_export(&items),"extension":format}));
                 }
                 _ => anyhow::bail!("unknown export format"),
             }
@@ -245,6 +242,76 @@ pub(super) async fn search(
             }
         }
         Ok(json!({"hits":hits}))
+    })())
+}
+
+const READ_SESSIONS: &str = "rust_read_sessions";
+
+fn finished(status: &str) -> bool {
+    matches!(status, "done" | "error" | "context_full") || status.starts_with("stopped_")
+}
+
+pub(super) async fn activity(State(web): State<Web>, headers: HeaderMap) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result((|| {
+        let seen = config::document(&web.home)?
+            .remove(READ_SESSIONS)
+            .unwrap_or_default();
+        let projects = known_projects(&web);
+        let sessions = session::list(&web.home, None)?;
+        let states = web.projects.lock().unwrap();
+        let mut unread = 0;
+        let mut items = Vec::new();
+        for row in sessions.into_iter().filter(|row| !row.archived) {
+            let Some(project) = projects.iter().find(|project| project.path == row.cwd) else {
+                continue;
+            };
+            let running = states
+                .get(&row.cwd)
+                .is_some_and(|state| state.job.lock().unwrap().active.contains_key(&row.id));
+            let unseen = !running
+                && finished(&row.status)
+                && row.calls > 0
+                && seen[&row.id] != json!(row.calls);
+            unread += usize::from(unseen);
+            if items.len() < 100 {
+                items.push(json!({"id":row.id,"title":row.title,"project":project.name,"workspace":project.path,
+                    "updated":row.updated,"status":row.status,"running":running,"unread":unseen}));
+            }
+        }
+        Ok(json!({"sessions":items,"unread":unread}))
+    })())
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReadSession {
+    session: String,
+}
+
+pub(super) async fn mark_read(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<ReadSession>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result((|| {
+        let selected = find(&web, &input.session)?;
+        if !finished(&selected.status) || selected.calls == 0 {
+            return Ok(json!({"read":false}));
+        }
+        config::edit_document(&web.home, |document| {
+            let entry = document.entry(READ_SESSIONS).or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            entry[&input.session] = json!(selected.calls);
+            Ok(())
+        })?;
+        Ok(json!({"read":true}))
     })())
 }
 

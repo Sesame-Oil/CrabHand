@@ -226,7 +226,10 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                 arg
             };
             let path = cwd.join(filename);
-            session::write_atomic(&path, crate::html_export(&agent.session.items).as_bytes())?;
+            session::write_atomic(
+                &path,
+                crate::html_export(&agent.session.history_items()?).as_bytes(),
+            )?;
             format!("Exported {}", path.display())
         }
         _ if input.starts_with('!') => {

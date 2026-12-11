@@ -216,6 +216,7 @@ pub async fn serve(
         .route("/api/events", get(state::events))
         .route("/api/sessions", post(state::session_action))
         .route("/api/search", get(state::search))
+        .route("/api/activity", get(state::activity).post(state::mark_read))
         .route(
             "/api/draft",
             get(state::draft)

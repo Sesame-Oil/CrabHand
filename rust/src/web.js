@@ -39,6 +39,7 @@ let suggestionEnabled = false;
 let titleEnabled = false;
 let completionVersion = 0;
 const pageOpenedAt = Date.now() / 1000;
+const marked = new Map();
 
 const pathQuery = value => encodeURIComponent(value || '');
 async function request(path, method = 'GET', data, place = workspace) {
@@ -273,6 +274,13 @@ async function poll() {
       renderAttachments(); editedDraft(); controls();
     })));
     controls();
+    const row = rows.find(row => row.id === selected);
+    if (row && !busy && document.hasFocus() && row.calls && marked.get(row.id) !== row.calls
+        && (['done', 'error', 'context_full'].includes(row.status) || row.status.startsWith('stopped_'))) {
+      marked.set(row.id, row.calls);
+      api('/api/activity', 'POST', { session: row.id }, place)
+        .then(refreshInbox).catch(() => marked.delete(row.id));
+    }
     status.textContent = waitUntil ? 'Retry in ' + Math.max(0, Math.ceil(waitUntil - Date.now() / 1000)) + 's'
       : busy ? 'Running…' : 'Ready';
   } catch (e) { status.textContent = e.message; }
@@ -816,6 +824,27 @@ async function usage() {
   }
   panel.replaceChildren(total, table, button('ChatGPT plan limits', () => planLimits(false)));
 }
+async function refreshInbox() {
+  const data = await api('/api/activity', 'GET', undefined, '');
+  $('tasks').textContent = data.unread ? 'Inbox (' + data.unread + ')' : 'Inbox';
+  return data;
+}
+async function inbox() {
+  const [data, catalog] = await Promise.all([refreshInbox(), projects()]);
+  const list = document.createElement('ul');
+  for (const row of data.sessions) {
+    const item = document.createElement('li');
+    const state = row.running ? 'Running' : row.unread ? 'Unread' : row.status.replaceAll('_', ' ');
+    item.append(button(row.title || row.id, async () => {
+      await openWorkspace(row.workspace === catalog.cwd ? '' : row.workspace);
+      await switchSession(row.id);
+    }), ` ${row.project} · ${state}`);
+    list.append(item);
+  }
+  panel.replaceChildren(button('Refresh', inbox));
+  if (list.childElementCount) panel.append(list);
+  else panel.append(document.createTextNode('No sessions yet.'));
+}
 async function planLimits(fresh) {
   const data = await api('/api/limits' + (fresh ? '?fresh=true' : ''));
   const heading = document.createElement('p');
@@ -990,6 +1019,8 @@ async function workbench(action, path = '') {
     } else if (action === 'health') {
       const service = await api('/api/ping');
       display('Rust service online · ' + (service.busy ? 'Running a turn' : 'Idle'));
+    } else if (action === 'tasks') {
+      await inbox();
     } else if (action === 'search' || action === 'trash' || action === 'find') {
       await search(action === 'trash');
     } else if (action === 'settings') await settings();
@@ -1000,7 +1031,8 @@ async function workbench(action, path = '') {
   } catch (e) { display(e.message); }
 }
 for (const key of [
-  'files', 'git', 'history', 'health', 'search', 'settings', 'manage', 'trash', 'terminal', 'tools', 'usage', 'preview',
+  'files', 'git', 'history', 'health', 'tasks', 'search', 'settings', 'manage', 'trash', 'terminal', 'tools', 'usage',
+  'preview',
 ]) {
   $(key).onclick = () => workbench(key);
 }
@@ -1034,5 +1066,7 @@ async function restoreView() {
   catch (_) { await switchSession('', false); }
 }
 restoreView().catch(e => { status.textContent = e.message; });
+refreshInbox().catch(() => {});
+setInterval(() => refreshInbox().catch(() => {}), 15000);
 poll();
 stream();

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -271,6 +272,38 @@ struct Archive {
     retained: String,
     status: String,
     unfinished: bool,
+    #[serde(default)]
+    cut: Option<usize>,
+    #[serde(default)]
+    summary: Option<Value>,
+    #[serde(default)]
+    provider: Option<Provider>,
+    #[serde(default)]
+    previous: Vec<String>,
+}
+
+pub(crate) fn archive_file(dir: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid context archive ID"
+    );
+    Ok(dir.join("context-archives").join(format!("{id}.json")))
+}
+
+fn read_archive(dir: &Path, id: &str) -> Result<Archive> {
+    serde_json::from_slice(&fs::read(archive_file(dir, id)?)?).context("invalid context archive")
+}
+
+pub fn history(dir: &Path, info: &session::Info, current: Vec<Value>) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    for id in &info.context_archives {
+        let mut archive = read_archive(dir, id)?;
+        archive.items.truncate(archive.cut.unwrap_or_default());
+        items.extend(archive.items);
+    }
+    items.extend(current);
+    items.retain(|item| !text(item).starts_with(PREFIX));
+    Ok(items)
 }
 
 fn fingerprint(items: &[Value]) -> Result<String> {
@@ -336,9 +369,18 @@ fn replace(session: &mut Session, after: Vec<Value>, cut: usize, event: &str) ->
         retained: fingerprint(&after)?,
         status: session.info.status.clone(),
         unfinished: session.info.unfinished,
+        cut: Some(cut),
+        summary: if event == "compaction" {
+            after.first().cloned()
+        } else {
+            None
+        },
+        provider: Some(session.config.provider),
+        previous: session.info.context_archives.clone(),
     };
-    session::write_json(&folder.join(format!("{id}.json")), &archive)?;
+    session::write_json(&archive_file(&session.dir, &id)?, &archive)?;
     session.items = after;
+    session.info.context_archives.push(id.clone());
     session.save()?;
     session.trace(&json!({"type":event,"archive":id,"removed":cut}))?;
     Ok(
@@ -347,25 +389,31 @@ fn replace(session: &mut Session, after: Vec<Value>, cut: usize, event: &str) ->
 }
 
 pub fn restore(session: &mut Session, id: &str) -> Result<()> {
-    ensure!(
-        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid context archive ID"
-    );
     session.reload_items()?;
-    let archive: Archive = serde_json::from_slice(&fs::read(
-        session
-            .dir
-            .join("context-archives")
-            .join(format!("{id}.json")),
-    )?)
-    .context("invalid context archive")?;
+    let archive = read_archive(&session.dir, id)?;
+    let target = session.config.provider;
+    let source = archive.provider.unwrap_or(target);
+    let unchanged = if source.transcript() != target.transcript() {
+        let cut = archive.cut.context("missing context archive boundary")?;
+        let mut retained: Vec<_> = archive.summary.into_iter().collect();
+        retained.extend_from_slice(
+            archive
+                .items
+                .get(cut..)
+                .context("invalid context archive boundary")?,
+        );
+        crate::provider::convert(&retained, source, target)? == session.items
+    } else {
+        archive.retained == fingerprint(&session.items)?
+    };
     ensure!(
-        archive.retained == fingerprint(&session.items)?,
+        unchanged,
         "session has changed since the trim; restore would delete later messages"
     );
-    session.items = archive.items;
+    session.items = crate::provider::convert(&archive.items, source, target)?;
     session.info.status = archive.status;
     session.info.unfinished = archive.unfinished;
+    session.info.context_archives = archive.previous;
     session.save()?;
     session.trace(&json!({"type":"context_restore","archive":id}))?;
     Ok(())

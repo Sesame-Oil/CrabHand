@@ -1,5 +1,5 @@
 use freehand_rs::{
-    config::{Config, Settings},
+    config::{Config, Provider, Settings},
     context,
     provider::ApiError,
     session::Session,
@@ -25,13 +25,43 @@ fn trim_keeps_complete_tool_roundtrips_and_requires_unchanged_context_to_restore
     let trim = context::trim(&mut session, 1).unwrap();
     let archive = trim["archive"].as_str().unwrap();
     assert_eq!(session.items, old[3..]);
+    assert_eq!(session.history_items().unwrap(), old);
+    let fork = session.fork_at(session.items.len()).unwrap();
+    assert_eq!(fork.history_items().unwrap(), old);
     context::restore(&mut session, archive).unwrap();
     assert_eq!(session.items, old);
+    assert_eq!(session.history_items().unwrap(), old);
     let again = context::trim(&mut session, 1).unwrap();
     session.items.push(user("later"));
     session.save().unwrap();
     assert!(context::restore(&mut session, again["archive"].as_str().unwrap()).is_err());
     assert_eq!(session.items.last(), Some(&user("later")));
+}
+
+#[test]
+fn trim_can_be_restored_after_switching_a_native_session_provider() {
+    let home = tempfile::tempdir().unwrap();
+    let initial = Config::new(Settings::default(), Settings::default(), false).unwrap();
+    let mut session = Session::create(home.path(), home.path().to_owned(), initial).unwrap();
+    let original: Vec<_> = ["First question", "Second question"]
+        .into_iter()
+        .map(|text| freehand_rs::provider::user_body(Provider::OpenaiResponses, text, &[]))
+        .collect();
+    session.items = original.clone();
+    session.save().unwrap();
+    let trimmed = context::trim(&mut session, 1).unwrap();
+    let settings = Settings {
+        provider: Some(Provider::Anthropic),
+        ..Settings::default()
+    };
+    let changed = session.config.with_overrides(settings).unwrap();
+    session.switch_config(changed).unwrap();
+    context::restore(&mut session, trimmed["archive"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        session.items,
+        freehand_rs::provider::convert(&original, Provider::OpenaiResponses, Provider::Anthropic)
+            .unwrap()
+    );
 }
 
 #[test]
