@@ -106,6 +106,8 @@ async fn exec(
         "ANTHROPIC_API_KEY",
         "GITHUB_TOKEN",
         "GH_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+        "GITHUB_COPILOT_API_TOKEN",
     ] {
         cmd.env_remove(name);
     }

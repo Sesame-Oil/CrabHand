@@ -101,7 +101,7 @@ pub fn image_mime(data: &[u8]) -> Option<&'static str> {
 }
 
 pub fn user_body(provider: Provider, text: &str, images: &[(&str, Vec<u8>)]) -> Value {
-    if provider == Provider::OpenaiChat && images.is_empty() {
+    if provider.transcript() == Provider::OpenaiChat && images.is_empty() {
         return json!({"role":"user", "content":text});
     }
     let text_type = if provider == Provider::OpenaiResponses {
@@ -114,7 +114,7 @@ pub fn user_body(provider: Provider, text: &str, images: &[(&str, Vec<u8>)]) -> 
         let encoded = STANDARD.encode(data);
         content.push(match provider {
             Provider::OpenaiResponses => json!({"type":"input_image", "image_url":format!("data:{kind};base64,{encoded}")}),
-            Provider::OpenaiChat => json!({"type":"image_url", "image_url":{"url":format!("data:{kind};base64,{encoded}")}}),
+            Provider::OpenaiChat | Provider::Copilot => json!({"type":"image_url", "image_url":{"url":format!("data:{kind};base64,{encoded}")}}),
             Provider::Anthropic => json!({"type":"image", "source":{"type":"base64","media_type":kind,"data":encoded}}),
         });
     }
@@ -130,7 +130,9 @@ pub fn tool_result(provider: Provider, id: &str, output: &str) -> Value {
         Provider::OpenaiResponses => {
             json!({"type":"function_call_output","call_id":id,"output":output})
         }
-        Provider::OpenaiChat => json!({"role":"tool","tool_call_id":id,"content":output}),
+        Provider::OpenaiChat | Provider::Copilot => {
+            json!({"role":"tool","tool_call_id":id,"content":output})
+        }
         Provider::Anthropic => {
             json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":output}]})
         }
@@ -151,7 +153,7 @@ pub fn repair(provider: Provider, items: &mut Vec<Value>) {
             Provider::OpenaiResponses if item["type"] == "function_call_output" => {
                 pending.retain(|id| item["call_id"] != id.as_str());
             }
-            Provider::OpenaiChat if item["role"] == "tool" => {
+            Provider::OpenaiChat | Provider::Copilot if item["role"] == "tool" => {
                 pending.retain(|id| item["tool_call_id"] != id.as_str())
             }
             Provider::Anthropic
@@ -168,7 +170,7 @@ pub fn repair(provider: Provider, items: &mut Vec<Value>) {
                 for id in pending.drain(..) {
                     items.push(tool_result(provider, &id, note));
                 }
-                if provider == Provider::OpenaiChat {
+                if provider.transcript() == Provider::OpenaiChat {
                     pending.extend(
                         array(&item["tool_calls"])
                             .iter()
@@ -202,6 +204,10 @@ const DESCRIPTION: &str = "Run a bash command (bash -lc) in the working director
 
 pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan: bool) -> Value {
     let parameters = tool_parameters();
+    if cfg.provider == Provider::Copilot {
+        return json!({"model":cfg.model,"prompt":prompt,"items":items,"effort":cfg.reasoning_effort,
+            "tools":[{"name":"bash","description":DESCRIPTION,"parameters":parameters}]});
+    }
     let mut body = match cfg.provider {
         Provider::OpenaiResponses => {
             let items: Vec<_> = items
@@ -224,7 +230,7 @@ pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan:
                 "store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":session,
                 "tools":[{"type":"function","name":"bash","description":DESCRIPTION,"parameters":parameters}]})
         }
-        Provider::OpenaiChat => {
+        Provider::OpenaiChat | Provider::Copilot => {
             let mut messages = vec![json!({"role":"system","content":prompt})];
             messages.extend_from_slice(items);
             json!({"model":cfg.model,"messages":messages,"stream":cfg.stream,
@@ -251,14 +257,16 @@ pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan:
     if let Some(effort) = cfg.reasoning_effort.as_deref().filter(|e| *e != "none") {
         match cfg.provider {
             Provider::OpenaiResponses => body["reasoning"] = json!({"effort":effort}),
-            Provider::OpenaiChat => body["reasoning_effort"] = json!(effort),
+            Provider::OpenaiChat | Provider::Copilot => body["reasoning_effort"] = json!(effort),
             Provider::Anthropic => (),
         }
     }
     if let Some(tokens) = cfg.max_output_tokens.filter(|_| !plan) {
         match cfg.provider {
             Provider::OpenaiResponses => body["max_output_tokens"] = json!(tokens),
-            Provider::OpenaiChat => body["max_completion_tokens"] = json!(tokens),
+            Provider::OpenaiChat | Provider::Copilot => {
+                body["max_completion_tokens"] = json!(tokens)
+            }
             Provider::Anthropic => (),
         }
     }
@@ -269,17 +277,35 @@ pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan:
     }
 }
 
+pub(crate) async fn send_copilot(home: &std::path::Path, body: Value) -> Result<Reply> {
+    let reply = crate::copilot::invoke(home, "call", body, |_| {}).await?;
+    if reply["refusal"].is_object() {
+        bail!("Copilot declined the request");
+    }
+    if !reply["output"].is_object() {
+        bail!("Copilot returned no assistant message");
+    }
+    decode(
+        Provider::OpenaiChat,
+        json!({"choices":[{"message":reply["output"],
+        "finish_reason":if reply["status"] == "incomplete" { "length" } else { "stop" }}],"usage":reply["usage"]}),
+    )
+}
+
 pub async fn send(
     http: &Client,
     cfg: &Config,
     credential: &Credential,
     body: &Value,
 ) -> Result<Reply> {
+    if cfg.provider == Provider::Copilot {
+        bail!("Copilot must be reached through the SDK adapter");
+    }
     let google = cfg.auth == Auth::Google;
     let vertex_claude = google && cfg.provider == Provider::Anthropic;
     let suffix = match cfg.provider {
         Provider::OpenaiResponses => "/responses".into(),
-        Provider::OpenaiChat => "/chat/completions".into(),
+        Provider::OpenaiChat | Provider::Copilot => "/chat/completions".into(),
         Provider::Anthropic if vertex_claude => {
             let action = if body["stream"] == true {
                 "streamRawPredict"
@@ -424,7 +450,7 @@ fn append(target: &mut Value, delta: &Value) {
 impl Assembly {
     fn event(&mut self, provider: Provider, data: &[u8], retry_after: Option<f64>) -> Result<()> {
         if data == b"[DONE]" {
-            if provider == Provider::OpenaiChat {
+            if provider.transcript() == Provider::OpenaiChat {
                 self.complete = true;
             }
             return Ok(());
@@ -464,7 +490,7 @@ impl Assembly {
                 }
                 _ => (),
             },
-            Provider::OpenaiChat => {
+            Provider::OpenaiChat | Provider::Copilot => {
                 if !event["usage"].is_null() {
                     self.usage = event["usage"].clone();
                 }
@@ -558,7 +584,7 @@ impl Assembly {
                 }
                 response
             }
-            Provider::OpenaiChat => {
+            Provider::OpenaiChat | Provider::Copilot => {
                 let mut message = self.message;
                 if !output.is_empty() {
                     message["tool_calls"] = json!(output);
@@ -678,7 +704,7 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
                 }
             }
         }
-        Provider::OpenaiChat => {
+        Provider::OpenaiChat | Provider::Copilot => {
             let choice = array(&data["choices"])
                 .first()
                 .context("missing Chat Completions choice")?;

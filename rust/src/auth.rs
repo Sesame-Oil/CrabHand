@@ -170,7 +170,7 @@ impl Store {
                 subject: Some("test".into()),
             });
         }
-        if cfg.auth == Auth::None {
+        if cfg.auth == Auth::None || cfg.provider == Provider::Copilot {
             return Ok(Credential {
                 kind: Kind::None,
                 token: None,

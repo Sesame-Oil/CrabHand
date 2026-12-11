@@ -49,6 +49,9 @@ turn. This is not a clone of the Python TUI.
 - Rust CLI, terminal interaction, headless execution and JSONL events; a loopback-only browser server with run/stop.
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   image attachments through `--image FILE`, and tool call results.
+- GitHub Copilot via the optional official SDK adapter. Install the [Copilot extra](../docs/copilot.md), point
+  `FREEHAND_COPILOT_PYTHON` at that environment's Python, then run
+  `freehand-rs login copilot --allow-plaintext --default`. All other agent providers run without this adapter.
 - Vertex AI Gemini and Claude via Google Application Default Credentials. Run `gcloud auth application-default login`,
   then `freehand-rs login vertex --project PROJECT` or `freehand-rs login vertex-claude --project PROJECT`. Set a
   different model with `--model`. Rust uses `gcloud` to obtain the token; it does not store it in `auth.json`.
@@ -92,7 +95,7 @@ The Rust edition is not a drop-in replacement for the Python edition:
 | ACP | Unix-only editor-supplied MCP connections last for the active turn |
 | MCP and skills | CLI and explicit skill commands only; no automatic announcements in model context |
 | Git | Worktrees and advanced snapshot operations are CLI-only |
-| Agent and providers | Copilot and advanced context management |
+| Agent and providers | Advanced context management |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running

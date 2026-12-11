@@ -88,7 +88,7 @@ struct Args {
 enum Action {
     /// Sign in with ChatGPT, save an API key, or configure Google Vertex AI.
     Login {
-        #[arg(value_parser = ["openai", "anthropic", "vertex", "vertex-claude"])]
+        #[arg(value_parser = ["openai", "anthropic", "vertex", "vertex-claude", "copilot"])]
         api_key: Option<String>,
         /// Google Cloud project ID for vertex or vertex-claude.
         #[arg(long)]
@@ -102,10 +102,16 @@ enum Action {
         no_browser: bool,
         #[arg(long)]
         new_account: bool,
+        /// Permit the Copilot SDK to save the sign-in in its local credential file.
+        #[arg(long)]
+        allow_plaintext: bool,
+        /// Make the Copilot connection the default for new sessions.
+        #[arg(long)]
+        default: bool,
     },
     /// Remove a saved API key, or revoke and clear the active ChatGPT sign-in.
     Logout {
-        #[arg(value_parser = ["openai", "anthropic"])]
+        #[arg(value_parser = ["openai", "anthropic", "copilot"])]
         api_key: Option<String>,
     },
     /// Serve an Agent Client Protocol v1 endpoint on stdio.
@@ -431,8 +437,19 @@ async fn run(args: Args) -> Result<ExitCode> {
             api_key: Some(provider),
             project,
             location,
+            allow_plaintext,
+            default,
+            no_browser,
             ..
         }) => {
+            if provider == "copilot" {
+                freehand_rs::copilot::login(&home, allow_plaintext, no_browser, default).await?;
+                println!("Signed in to GitHub Copilot.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            if allow_plaintext || default {
+                bail!("--allow-plaintext and --default are only for Copilot");
+            }
             if matches!(provider.as_str(), "vertex" | "vertex-claude") {
                 freehand_rs::vertex::configure(
                     &home,
@@ -471,7 +488,11 @@ async fn run(args: Args) -> Result<ExitCode> {
             store.login(port, new_account, no_browser).await?;
         }
         Some(Action::Logout { api_key }) => {
-            if let Some(provider) = api_key {
+            if api_key.as_deref() == Some("copilot") {
+                let result =
+                    freehand_rs::copilot::invoke(&home, "logout", json!({}), |_| {}).await?;
+                freehand_rs::copilot::remember(&home, &result)?;
+            } else if let Some(provider) = api_key {
                 store.save_key(key_name(&provider), None).await?;
             } else {
                 store.logout().await?;
@@ -484,9 +505,27 @@ async fn run(args: Args) -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Some(Action::Status) => println!("{}", serde_json::to_string_pretty(&store.status()?)?),
+        Some(Action::Status) => {
+            if args.provider == Some(Provider::Copilot) {
+                let result =
+                    freehand_rs::copilot::invoke(&home, "status", json!({}), |_| {}).await?;
+                println!("Copilot authenticated: {}", result["authenticated"] == true);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&store.status()?)?);
+            }
+        }
         Some(Action::Models) => {
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
+            if cfg.provider == Provider::Copilot {
+                let result =
+                    freehand_rs::copilot::invoke(&home, "models", json!({}), |_| {}).await?;
+                for model in result["models"].as_array().into_iter().flatten() {
+                    if let Some(slug) = model["slug"].as_str() {
+                        println!("{slug}");
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             if cfg.auth == Auth::Google {
                 bail!(
                     "Vertex AI does not list models from this endpoint; set --model to the model ID"

@@ -12,13 +12,23 @@ pub enum Provider {
     OpenaiResponses,
     OpenaiChat,
     Anthropic,
+    Copilot,
 }
 
 impl Provider {
+    pub fn transcript(self) -> Self {
+        if self == Self::Copilot {
+            Self::OpenaiChat
+        } else {
+            self
+        }
+    }
+
     pub fn defaults(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::OpenaiResponses => (OPENAI_BASE, "gpt-6.2-sol", "OPENAI_API_KEY"),
             Self::OpenaiChat => (OPENAI_BASE, "gpt-6.2-sol", "OPENAI_API_KEY"),
+            Self::Copilot => (crate::copilot::BASE, "auto", "COPILOT_GITHUB_TOKEN"),
             Self::Anthropic => (
                 "https://api.anthropic.com/v1",
                 "claude-opus-5-5",
@@ -152,6 +162,16 @@ impl Config {
             || url.host().is_none()
         {
             bail!("API base must be an HTTP(S) URL without credentials, query, or fragment");
+        }
+        if self.provider == Provider::Copilot
+            && (self.auth != Auth::Auto
+                || self.api_base.trim_end_matches('/') != crate::copilot::BASE
+                || self.api_key_env != "COPILOT_GITHUB_TOKEN"
+                || self.max_output_tokens.is_some())
+        {
+            bail!(
+                "Copilot requires the official SDK without custom endpoints, authentication or output limits"
+            );
         }
         if self.auth == Auth::Google {
             crate::vertex::validate(&url, self.provider, &self.model)?;

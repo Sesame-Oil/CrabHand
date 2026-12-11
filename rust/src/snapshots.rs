@@ -328,10 +328,7 @@ impl Store {
                 match target.join(OsStr::new(".git")).symlink_metadata() {
                     Ok(_) => bail!("snapshot path is in a nested Git repository"),
                     Err(e)
-                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-                    {
-                        ()
-                    }
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
                     Err(e) => return Err(e.into()),
                 }
             }

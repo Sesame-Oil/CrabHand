@@ -311,6 +311,14 @@ impl Agent {
                     }
                     result => result,
                 }
+            } else if cfg.provider == crate::config::Provider::Copilot {
+                let home = self
+                    .session
+                    .dir
+                    .parent()
+                    .and_then(std::path::Path::parent)
+                    .context("missing Freehand home")?;
+                provider::send_copilot(home, body).await
             } else {
                 provider::send(&self.http, &cfg, &credential, &body).await
             };
