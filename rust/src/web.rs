@@ -118,6 +118,7 @@ impl FromRequestParts<Web> for Workspace {
 struct Job {
     active: BTreeMap<String, Running>,
     queued: BTreeMap<String, VecDeque<Queued>>,
+    returned: BTreeMap<String, VecDeque<Queued>>,
     events: VecDeque<(u64, Value)>,
     seq: u64,
 }
@@ -248,7 +249,19 @@ pub async fn serve(
             "/api/projects",
             get(state::projects).post(state::edit_project),
         )
+        .route(
+            "/api/workspaces",
+            get(state::workspaces).post(state::change_workspace),
+        )
+        .route(
+            "/api/workbench/scripts",
+            get(state::scripts).post(state::save_scripts),
+        )
         .route("/api/queue/remove", post(remove_queued))
+        .route(
+            "/api/queue/return",
+            post(state::return_queue).layer(DefaultBodyLimit::max(44 * 1024 * 1024)),
+        )
         .route("/api/snapshots", get(snapshot_diff))
         .route("/api/snapshots/undo", post(snapshot_undo));
     #[cfg(unix)]
@@ -456,9 +469,10 @@ async fn status(
         .map(|(session, running)| (session, json!({"steerable":running.steer.is_some()})))
         .collect();
     let latest = job.latest();
+    let returned: Vec<_> = job.returned.keys().collect();
     Json(json!({"busy":job.busy(),"steerable":latest.is_some_and(|(_, running)| running.steer.is_some()),
         "active_session":latest.map(|(id, _)| id),"active_sessions":active,
-        "events":events,"sessions":sessions,"queued":queue})).into_response()
+        "events":events,"sessions":sessions,"queued":queue,"returned":returned})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -473,7 +487,7 @@ struct Input {
     images: Vec<Picture>,
 }
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 struct Picture {
     data: String,
     name: Option<String>,
@@ -483,6 +497,20 @@ struct Queued {
     id: String,
     text: String,
     images: Vec<(&'static str, Vec<u8>)>,
+    names: Vec<Option<String>>,
+}
+
+impl Queued {
+    fn pictures(&self) -> Vec<Picture> {
+        self.images
+            .iter()
+            .zip(&self.names)
+            .map(|((_, data), name)| Picture {
+                data: STANDARD.encode(data),
+                name: name.clone(),
+            })
+            .collect()
+    }
 }
 
 fn decode_pictures(pictures: &[Picture]) -> Result<Vec<(&'static str, Vec<u8>)>> {
@@ -529,8 +557,9 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             .as_ref()
             .filter(|id| job.active.contains_key(*id))
         {
+            let returned = job.returned.get(selected).map_or(0, VecDeque::len);
             let queue = job.queued.entry(selected.clone()).or_default();
-            if queue.len() >= 8 {
+            if queue.len() + returned >= 8 {
                 return error(StatusCode::CONFLICT, "the queue already has eight messages");
             }
             let id = Uuid::new_v4().simple().to_string();
@@ -538,6 +567,11 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                 id: id.clone(),
                 text,
                 images,
+                names: input
+                    .images
+                    .into_iter()
+                    .map(|picture| picture.name)
+                    .collect(),
             });
             return (
                 StatusCode::ACCEPTED,
@@ -674,7 +708,16 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                 }
             }
             job.active.remove(&running);
-            job.queued.retain(|_, queue| !queue.is_empty());
+            if let Some(mut queue) = job
+                .queued
+                .remove(&running)
+                .filter(|queue| !queue.is_empty())
+            {
+                job.returned
+                    .entry(running.clone())
+                    .or_default()
+                    .append(&mut queue);
+            }
             break;
         }
     });
@@ -707,12 +750,7 @@ async fn remove_queued(
         return error(StatusCode::NOT_FOUND, "message already sent or removed");
     };
     job.queued.retain(|_, queue| !queue.is_empty());
-    let images: Vec<_> = item
-        .images
-        .iter()
-        .map(|(_, data)| json!({"data":STANDARD.encode(data)}))
-        .collect();
-    Json(json!({"text":item.text,"images":images})).into_response()
+    Json(json!({"text":item.text,"images":item.pictures()})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -782,7 +820,7 @@ async fn git(Workspace(web): Workspace, headers: HeaderMap) -> Response {
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
-    panel_response(crate::workbench::git(&web.cwd).await)
+    panel_response(crate::workbench::git(&web.cwd, &web.home).await)
 }
 
 async fn file_action(
@@ -810,7 +848,7 @@ async fn git_action(
             "wait until the current task has finished",
         );
     };
-    panel_response(crate::workbench::git_action(&web.cwd, input).await)
+    panel_response(crate::workbench::git_action(&web.cwd, &web.home, input).await)
 }
 
 async fn history(

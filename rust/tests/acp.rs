@@ -164,6 +164,17 @@ async fn acp_create_prompt_cancel_and_replay() {
     assert_eq!(response["id"], 5);
     assert_eq!(response["result"]["stopReason"], "cancelled");
     editor.close().await;
+    let home = cwd.join("home");
+    {
+        let info = freehand_rs::session::find(&home, &cwd, Some(sid)).unwrap();
+        let mut saved = freehand_rs::session::Session::open(&home, info).unwrap();
+        freehand_rs::context::trim(&mut saved, 1).unwrap();
+        assert!(
+            saved.rewind_points().unwrap()[0]["archived"]
+                .as_bool()
+                .unwrap()
+        );
+    }
     let mut editor = Editor::start(&cwd, &api);
     editor
         .req(7, "initialize", json!({"protocolVersion":1}))

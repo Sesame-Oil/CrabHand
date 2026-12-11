@@ -180,7 +180,7 @@ enum Action {
         #[arg(long, default_value = "low", value_parser = ["low", "medium", "high"])]
         effort: String,
     },
-    /// Reclaim space from expired Rust session trash.
+    /// Reclaim space from expired Rust trash, old tool output and orphaned data.
     Gc {
         #[arg(long, default_value_t = 30.0)]
         days: f64,

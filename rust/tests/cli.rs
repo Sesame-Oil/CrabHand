@@ -256,12 +256,24 @@ fn api_rejected_edit_is_recovered_without_discarding_the_users_latest_message() 
         .join("home/rust-sessions")
         .join(id)
         .join("transcript.json");
+    let before = freehand_rs::session::read_items(transcript.parent().unwrap())
+        .unwrap()
+        .len();
     let raw = std::fs::read_to_string(&transcript)
         .unwrap()
         .replace("accepted reply", "invalid edit");
     std::fs::write(transcript, raw).unwrap();
     let result = run(&["-c", "-p", "follow up", "--json"]);
-    assert!(result.contains("transcript_revert"));
+    let edits: Vec<Value> = result
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["type"] == "context_edit")
+        .collect();
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0]["when"], "between turns");
+    assert_eq!(edits[0]["before"], before);
+    assert_eq!(edits[0]["after"], before);
+    assert_eq!(edits[1]["reason"], "transcript_revert");
     let calls = mock.task.join().unwrap();
     assert!(calls[1]["input"].to_string().contains("invalid edit"));
     let recovered = calls[2]["input"].to_string();
@@ -832,7 +844,7 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
     let out = http
         .post(format!("{url}api/run"))
         .header("x-freehand-token", token)
-        .json(&json!({"text":"/check the website"}))
+        .json(&json!({"text":"/check the website","images":[{"name":"site.png","data":"iVBORw0KGgo="}]}))
         .send()
         .await
         .unwrap();
@@ -933,8 +945,52 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         .await
         .unwrap();
     assert_eq!(files["paths"], json!(["web.txt"]));
-    action(json!({"session":sid,"action":"rewind","turn":0,"what":"both","title":checkpoint,"paths":["web.txt"]}))
-        .send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(files["files"][0]["conflict"], false);
+    let fork: Value = action(json!({"session":sid,"action":"fork","turn":0}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fork_info: Value = action(json!({"session":fork["id"],"action":"snapshots"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fork_info["snapshots"][0]["id"], checkpoint);
+    let compaction = json!({"enabled":true,"threshold_tokens":10000,"keep_recent_tokens":2000});
+    let saved: Value =
+        action(json!({"session":fork["id"],"action":"compaction","compaction":compaction}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(saved["compaction"]["threshold_tokens"], 10000);
+    let rewound: Value = action(
+        json!({"session":sid,"action":"rewind","turn":0,"what":"both",
+        "title":checkpoint,"paths":["web.txt"]}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(rewound["text"], "Check the website.");
+    assert_eq!(rewound["images"][0]["data"], "iVBORw0KGgo=");
     assert!(!temp.path().join("web.txt").exists());
     let empty: Value = http
         .get(format!("{url}api/history?session={sid}"))
@@ -1009,7 +1065,7 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
 
 #[tokio::test]
 async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_turn() {
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
     use std::sync::Arc;
     use tokio::{net::TcpListener as AsyncListener, sync::Semaphore, time::timeout};
 
@@ -1029,6 +1085,13 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
                 async move {
                     requests.add_permits(1);
                     release.acquire().await.unwrap().forget();
+                    if body.to_string().contains("Fail this turn") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error":{"message":"test failure"}})),
+                        )
+                            .into_response();
+                    }
                     let text = if body.to_string().contains("Second task") {
                         "Second completed"
                     } else {
@@ -1038,6 +1101,7 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
                         [("content-type", "text/event-stream")],
                         responses(message(text)),
                     )
+                        .into_response()
                 }
             }),
         )
@@ -1116,6 +1180,12 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     let [first, second] = sessions.as_slice() else {
         unreachable!()
     };
+    let pending = json!({"session":first,"queue":true,"text":"Unstarted follow-up",
+        "images":[{"name":"queued.png","data":"iVBORw0KGgo="}]});
+    assert_eq!(
+        send("run", Some(pending)).send().await.unwrap().status(),
+        202
+    );
     assert_eq!(
         send(&format!("stop?session={first}"), Some(json!({})))
             .send()
@@ -1129,6 +1199,8 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
             let current = view().await;
             if current["active_sessions"][first].is_null() {
                 assert_eq!(current["active_sessions"][second]["steerable"], true);
+                assert_eq!(current["returned"], json!([first]));
+                assert_eq!(current["queued"], json!([]));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1136,6 +1208,37 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     })
     .await
     .unwrap();
+    let current_draft = json!({"session":first,"text":"Keep this draft"});
+    let returned: Value = send("queue/return", Some(current_draft.clone()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        returned["draft"]["text"],
+        "Unstarted follow-up\n\nKeep this draft"
+    );
+    assert_eq!(returned["draft"]["images"][0]["name"], "queued.png");
+    let saved: Value = send(&format!("draft?session={first}"), None)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(returned["draft"], saved);
+    let claimed: Value = send("queue/return", Some(current_draft))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(claimed["claimed"], 0);
     release.add_permits(2);
     timeout(Duration::from_secs(5), async {
         loop {
@@ -1189,6 +1292,52 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
             .iter()
             .any(|row| row["id"] == *second && row["unread"] == true)
     );
+    while let Ok(permit) = release.try_acquire() {
+        permit.forget();
+    }
+    let failed: Value = send("run", Some(json!({"text":"Fail this turn"})))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let failed = failed["session"].as_str().unwrap();
+    timeout(Duration::from_secs(5), requests.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(
+        send(
+            "run",
+            Some(json!({"session":failed,"queue":true,"text":"Unstarted after failure"}))
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        202
+    );
+    release.add_permits(1);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if view().await["returned"] == json!([failed]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let returned: Value = send("queue/return", Some(json!({"session":failed,"text":""})))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(returned["draft"]["text"], "Unstarted after failure");
     backend.abort();
 }
 
@@ -1268,6 +1417,7 @@ printf '%s\n' 'https://github.com/owner/project/pull/42'
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
     let arguments = root.join("arguments");
     let mut child = cmd(&project)
+        .env("FREEHAND_HOME", root.join("home"))
         .env("PATH", &bin)
         .env("GH_TEST_ARGS", &arguments)
         .args(["--auth", "none", "web", "--no-open"])
@@ -1360,6 +1510,40 @@ printf '%s\n' 'https://github.com/owner/project/pull/42'
             .unwrap()
             .ends_with("--fill\n")
     );
+    git(&["push", "origin", "HEAD:refs/heads/mirrored/name"]);
+    git(&[
+        "config",
+        "branch.feature/part.merge",
+        "refs/heads/mirrored/name",
+    ]);
+    fs::write(project.join("included.txt"), "include this change\n").unwrap();
+    assert_eq!(
+        create(json!({"action":"create-pr","message":"Stage all"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(git(&["status", "--porcelain"]).contains("?? included.txt"));
+    create(json!({"action":"create-pr","confirm":true,"title":"Mirrored","message":"Stage all"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(
+        fs::read_to_string(&arguments)
+            .unwrap()
+            .contains("--head\nmirrored/name\n")
+    );
+    assert_eq!(git(&["show", "HEAD:included.txt"]), "include this change\n");
+    assert!(
+        git(&[
+            "ls-remote",
+            bare.to_str().unwrap(),
+            "refs/heads/mirrored/name"
+        ])
+        .starts_with(git(&["rev-parse", "HEAD"]).trim())
+    );
     fs::remove_file(gh).unwrap();
     let fallback: Value = create(json!({"action":"create-pr","confirm":true}))
         .await
@@ -1371,7 +1555,7 @@ printf '%s\n' 'https://github.com/owner/project/pull/42'
         .unwrap();
     assert_eq!(
         fallback,
-        json!({"url":"https://github.com/owner/project/compare/trunk...feature%2Fpart?expand=1",
+        json!({"url":"https://github.com/owner/project/compare/trunk...mirrored%2Fname?expand=1",
         "created":false})
     );
 }
@@ -1520,24 +1704,85 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
     .await
     .unwrap();
     assert_eq!(stage.status(), 200);
-    let start: Value = send("workbench/terminals", Some(json!({"action":"start"})), true)
+    let standalone: Value = send("projects", Some(json!({"action":"standalone"})), false)
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let id = start["id"].as_str().unwrap();
-    send(
+    let folder = Path::new(standalone["path"].as_str().unwrap());
+    let folder_id = folder.file_name().unwrap().to_str().unwrap();
+    std::fs::write(folder.join("artifact"), "content").unwrap();
+    let catalog: Value = send("workspaces", None, false)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["workspaces"][0]["bytes"], 7);
+    let cfg =
+        freehand_rs::config::Config::new(Default::default(), Default::default(), false).unwrap();
+    let owned =
+        freehand_rs::session::Session::create(&root.join("home"), project.clone(), cfg).unwrap();
+    let sid = owned.info.id.clone();
+    owned.trash().unwrap();
+    let purge = |title| {
+        send(
+            "sessions",
+            Some(json!({"action":"purge","session":sid,"title":title})),
+            true,
+        )
+    };
+    assert_eq!(purge("incorrect").send().await.unwrap().status(), 400);
+    assert_eq!(purge(&sid).send().await.unwrap().status(), 200);
+    let move_to = root.join("new-project");
+    let op = |action, confirm| {
+        send(
+            "workspaces",
+            Some(json!({"action":action,"id":folder_id,"confirm":confirm,
+        "destination":move_to})),
+            false,
+        )
+    };
+    assert_eq!(op("move", "incorrect").send().await.unwrap().status(), 400);
+    assert_eq!(op("move", folder_id).send().await.unwrap().status(), 200);
+    assert_eq!(
+        std::fs::read_to_string(move_to.join("artifact")).unwrap(),
+        "content"
+    );
+    assert!(folder.is_dir());
+    assert_eq!(op("remove", folder_id).send().await.unwrap().status(), 200);
+    assert!(!folder.exists());
+
+    let command = "echo $((9+7)); exit";
+    assert_eq!(
+        send(
+            "workbench/scripts",
+            Some(json!({"items":[{"name":"Total","command":command}]})),
+            true
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let start: Value = send(
         "workbench/terminals",
-        Some(json!({"action":"send","id":id,"text":"echo $((9+7))\nexit\n"})),
+        Some(json!({"action":"start","script":0,"text":command})),
         true,
     )
     .send()
     .await
     .unwrap()
     .error_for_status()
+    .unwrap()
+    .json()
+    .await
     .unwrap();
+    let id = start["id"].as_str().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         let terminal: Value = send(&format!("workbench/terminals?id={id}"), None, true)
@@ -1722,6 +1967,60 @@ fn snapshots_undo_a_bash_turn_without_touching_the_index_or_later_edits() {
 }
 
 #[test]
+fn gc_cleans_old_outputs_and_unowned_snapshot_repositories_without_deleting_history() {
+    use freehand_rs::{config::Config, session, snapshots};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let home = cwd.join("home");
+    let session = session::Session::create(
+        &home,
+        cwd.clone(),
+        Config::new(Default::default(), Default::default(), false).unwrap(),
+    )
+    .unwrap();
+    let path = session.dir.clone();
+    drop(session);
+    let info = path.join("session.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&info).unwrap()).unwrap();
+    record["updated"] = json!(1);
+    fs::write(&info, record.to_string()).unwrap();
+    let output = path.join("outputs/1.txt");
+    fs::create_dir(output.parent().unwrap()).unwrap();
+    fs::write(&output, "old output").unwrap();
+    let store = |workspace: &Path| {
+        let parent = home
+            .join("rust-snapshots")
+            .join(snapshots::store_key(workspace));
+        fs::create_dir_all(parent.join("git")).unwrap();
+        session::write_json(&parent.join("workspace.json"), &workspace).unwrap();
+        parent.join("git")
+    };
+    let owned = store(&cwd);
+    let orphan = store(&cwd.join("gone"));
+    let trace = home.join("rust-trace/old-trace");
+    fs::create_dir_all(&trace).unwrap();
+    let gc = |dry| {
+        let mut process = cmd(&cwd);
+        process.args(["gc", "--days", "0"]);
+        if dry {
+            process.arg("--dry-run");
+        }
+        let out = process.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    gc(true);
+    assert!(output.exists() && orphan.exists() && trace.exists());
+    gc(false);
+    assert!(!output.exists() && !orphan.exists() && !trace.exists());
+    assert!(owned.exists() && path.join("transcript.json").is_file());
+}
+
+#[test]
 #[cfg(unix)]
 fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     use std::{
@@ -1766,7 +2065,26 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
         -1
     );
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    if cfg!(target_os = "linux") {
+        use std::os::unix::fs::PermissionsExt;
+        let clipboard = bin.join("wl-paste");
+        std::fs::write(
+            &clipboard,
+            b"#!/bin/sh
+cat 'sample image.png'
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut child = cmd(root.path())
+        .env("PATH", path)
         .env("VISUAL", r#"sh -c 'printf "from editor\n" >> "$1"' --"#)
         .env("TERM", "xterm")
         .args(["--api-base", &mock.url, "--auth", "none"])
@@ -1795,30 +2113,66 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     }
     let mut rendered = Vec::new();
     let started = screen(&mut master, &mut rendered, b"Freehand Rust");
-    let answered = started
+    let edited = started
         && master.write_all(b"/help\r").is_ok()
         && screen(&mut master, &mut rendered, b"Ctrl+G edits draft")
+        && master.write_all(b"\x12help").is_ok()
+        && screen(&mut master, &mut rendered, b"Search input history")
+        && master.write_all(b"\r\x03").is_ok()
+        && master.write_all(b"\x1bpoffline-choice\r").is_ok()
+        && screen(&mut master, &mut rendered, b"offline-choice")
+        && master.write_all(b"!!printf private-local\r").is_ok()
+        && screen(&mut master, &mut rendered, b"private-local")
         && master
             .write_all(b"\x1b[200~from draft\n\x1b[201~\x1b[A\x1b[B\x07")
             .is_ok()
-        && screen(&mut master, &mut rendered, b"Draft updated")
+        && screen(&mut master, &mut rendered, b"Draft updated");
+    let attached = edited
+        && (!cfg!(target_os = "linux")
+            || (master.write_all(b"\x16").is_ok()
+                && screen(&mut master, &mut rendered, b"Clipboard image attached")));
+    rendered.clear();
+    let answered = attached
         && master
             .write_all(b"\x1b[200~from terminal\nwith image \x1b[201~@sam\t\r")
             .is_ok()
-        && screen(&mut master, &mut rendered, b"viewport reply");
-    let exited = answered
-        && master.write_all(b"/quit\r").is_ok()
-        && screen(&mut master, &mut rendered, b"\x1b[?1049l");
-    if !exited {
+        && screen(&mut master, &mut rendered, b"viewport reply")
+        && screen(&mut master, &mut rendered, b"Ready");
+    rendered.clear();
+    let quit = answered
+        && master.write_all(b"\x06viewport").is_ok()
+        && screen(&mut master, &mut rendered, b"Find conversation")
+        && master.write_all(b"\r").is_ok()
+        && screen(&mut master, &mut rendered, b"Ready")
+        && master.write_all(b"/quit\r").is_ok();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = if quit {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                break child.wait().unwrap();
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    } else {
         let _ = child.kill();
-    }
-    let status = child.wait().unwrap();
+        child.wait().unwrap()
+    };
     assert!(
-        started && answered && exited && status.success(),
+        started && answered && quit && status.success(),
         "{}",
         String::from_utf8_lossy(&rendered)
     );
+    assert!(screen(&mut master, &mut rendered, b"\x1b[?1049l"));
     let calls = mock.task.join().unwrap();
+    assert_eq!(calls[0]["model"], "offline-choice");
+    assert!(!calls[0]["input"].to_string().contains("private-local"));
+    if cfg!(target_os = "linux") {
+        assert_eq!(calls[0]["input"][0]["content"].as_array().unwrap().len(), 3);
+    }
     let text = calls[0]["input"][0]["content"][0]["text"].as_str().unwrap();
     assert_eq!(
         freehand_rs::instructions::user_text(text),

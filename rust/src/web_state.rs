@@ -1,4 +1,5 @@
 use super::{Web, Workspace, authorized, decode_pictures, error};
+use anyhow::Context;
 use axum::{
     Json,
     extract::{Query, State},
@@ -51,10 +52,13 @@ pub(super) struct Action {
     turn: Option<usize>,
     format: Option<String>,
     what: Option<String>,
+    compaction: Option<context::Compaction>,
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    force_paths: Vec<String>,
 }
 
 async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
@@ -67,6 +71,20 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
         );
         session::restore_trashed(&web.home, &action.session)?;
         return Ok(json!({"id":action.session}));
+    }
+    if action.action == "purge" {
+        anyhow::ensure!(
+            action.title.as_deref() == Some(&action.session),
+            "type the session ID to confirm"
+        );
+        anyhow::ensure!(
+            session::trash_list(&web.home)?
+                .iter()
+                .any(|row| row.id == action.session && row.cwd == web.cwd),
+            "session is not in this workspace's Trash"
+        );
+        session::purge_trashed(&web.home, &action.session)?;
+        return Ok(json!({"ok":true}));
     }
     let selected = find(web, &action.session)?;
     let mut target = Session::open(&web.home, selected)?;
@@ -83,6 +101,14 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 }
                 _ => anyhow::bail!("unknown export format"),
             }
+        }
+        "compaction" => {
+            if let Some(cfg) = action.compaction {
+                validate_compaction(&cfg)?;
+                target.config.runtime.compaction = Some(cfg);
+                target.save_config()?;
+            }
+            return Ok(json!({"compaction":target.config.runtime.compaction}));
         }
         "context" => return Ok(context::info(&target)),
         "diff" => {
@@ -109,15 +135,17 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 .workspace
                 .try_read()
                 .map_err(|_| anyhow::anyhow!("workspace is running"))?;
-            let paths = snapshots::changed_paths(&target, id).await?;
-            return Ok(json!({"paths":paths}));
+            let files = snapshots::preview_restore(&target, id).await?;
+            let paths: Vec<_> = files.iter().map(|file| &file.path).collect();
+            return Ok(json!({"paths":paths,"files":files}));
         }
         "fork" => {
-            let cut = match action.turn {
-                Some(turn) => target.user_boundary(turn + 1).unwrap_or(target.items.len()),
-                None => target.items.len(),
+            let fork = if let Some(turn) = action.turn {
+                target.fork_after_turn(turn)?
+            } else {
+                target.fork_at(target.items.len())?
             };
-            return Ok(json!({"id":target.fork_at(cut)?.info.id}));
+            return Ok(json!({"id":fork.info.id}));
         }
         "delete" => {
             target.trash()?;
@@ -169,21 +197,26 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
                 let turn = action
                     .turn
                     .ok_or_else(|| anyhow::anyhow!("choose a message"))?;
-                Some(target.plan_rewind(turn)?)
+                Some((target.plan_rewind(turn)?, target.turn_item(turn)?))
             } else {
                 None
             };
             if what != "conversation" {
-                snapshots::restore(
+                snapshots::restore_selected(
                     &target,
                     action.title.as_deref(),
                     &action.paths,
                     action.force,
+                    &action.force_paths,
                 )
                 .await?;
             }
-            if let Some(plan) = conversation {
+            if let Some((plan, item)) = conversation {
+                let text = Session::turn_text(&item);
+                let images: Vec<_> = crate::workbench::image_parts(&item).enumerate().map(|(i, (mime, data))|
+                    json!({"data":data,"name":format!("Rewound image {}.{}", i + 1, &mime[6..])})).collect();
                 target.rewind_conversation(plan)?;
+                return Ok(json!({"id":target.info.id,"text":text,"images":images}));
             }
             return Ok(json!({"id":target.info.id}));
         }
@@ -420,14 +453,93 @@ pub(super) async fn save_draft(
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
+    result(store_draft(&web, &draft).map(|()| json!({"ok":true})))
+}
+
+fn store_draft(web: &Web, draft: &Draft) -> anyhow::Result<()> {
+    anyhow::ensure!(draft.text.len() <= 256 * 1024, "draft exceeds 256 KB");
+    decode_pictures(&draft.images)?;
+    let path = draft_path(web, draft.session.as_deref())?;
+    session::private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    session::write_json(&path, &draft)
+}
+
+pub(super) async fn return_queue(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(mut draft): Json<Draft>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
     result((|| {
-        anyhow::ensure!(draft.text.len() <= 256 * 1024, "draft exceeds 256 KB");
-        decode_pictures(&draft.images)?;
-        let path = draft_path(&web, draft.session.as_deref())?;
-        session::private_dir(path.parent().unwrap_or(Path::new(".")))?;
-        session::write_json(&path, &draft)?;
-        Ok(json!({"ok":true}))
+        let id = draft
+            .session
+            .clone()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("choose a session"))?;
+        let mut job = web.job.lock().unwrap();
+        let Some(waiting) = job.returned.get_mut(&id) else {
+            return Ok(json!({"claimed":0}));
+        };
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        let mut bytes = draft.text.len();
+        let mut claimed = 0;
+        for item in waiting.iter() {
+            if bytes + item.text.len() + 2 > 256 * 1024
+                || draft.images.len() + images.len() + item.images.len() > 8
+            {
+                break;
+            }
+            bytes += item.text.len() + 2;
+            if !item.text.is_empty() {
+                texts.push(item.text.as_str());
+            }
+            images.extend(item.pictures());
+            claimed += 1;
+        }
+        anyhow::ensure!(
+            claimed > 0,
+            "Make room in the draft to recover the queued messages"
+        );
+        texts.push(&draft.text);
+        draft.text = texts
+            .iter()
+            .filter(|text| !text.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        images.append(&mut draft.images);
+        draft.images = images;
+        store_draft(&web, &draft)?;
+        waiting.drain(..claimed);
+        if waiting.is_empty() {
+            job.returned.remove(&id);
+        }
+        Ok(json!({"claimed":claimed,"draft":draft}))
     })())
+}
+
+fn validate_compaction(cfg: &context::Compaction) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cfg.model_overrides.len() <= 128 && cfg.model_overrides.keys().all(|key| key.len() <= 256),
+        "too many or invalid model overrides"
+    );
+    for budget in std::iter::once(&cfg.budgets).chain(cfg.model_overrides.values()) {
+        anyhow::ensure!(
+            [
+                budget.threshold_tokens,
+                budget.reserve_tokens,
+                budget.keep_recent_tokens
+            ]
+            .into_iter()
+            .flatten()
+            .all(|tokens| (1..=100_000_000).contains(&tokens)),
+            "enter a positive token count"
+        );
+    }
+    Ok(())
 }
 
 const SETTINGS: &[&str] = &[
@@ -435,7 +547,10 @@ const SETTINGS: &[&str] = &[
     "status_line",
     "auto_resume_usage_limit",
     "snapshots",
+    "compaction",
     "web_theme",
+    "rust_web_shortcuts",
+    "rust_model_preferences",
     "model",
     "reasoning_effort",
     "service_tier",
@@ -497,6 +612,275 @@ pub(super) async fn projects(State(web): State<Web>, headers: HeaderMap) -> Resp
         })
         .collect();
     Json(json!({"projects":entries,"cwd":web.cwd})).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkspaceChange {
+    action: String,
+    id: String,
+    confirm: String,
+    destination: Option<PathBuf>,
+}
+
+fn owned_workspaces(home: &Path) -> anyhow::Result<Vec<(session::Info, bool)>> {
+    Ok(session::list(home, None)?
+        .into_iter()
+        .map(|row| (row, false))
+        .chain(
+            session::trash_list(home)?
+                .into_iter()
+                .map(|row| (row, true)),
+        )
+        .collect())
+}
+
+fn standalone_path(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid workspace ID"
+    );
+    let base = home.join("rust-workspaces").canonicalize()?;
+    let path = base.join(id);
+    anyhow::ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "choose a standalone workspace directory"
+    );
+    Ok(path)
+}
+
+fn inventory(path: &Path) -> (u64, usize, bool) {
+    let mut pending = vec![path.to_owned()];
+    let (mut bytes, mut count, mut visited) = (0u64, 0usize, 0usize);
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            visited += 1;
+            if visited > 20_000 {
+                return (bytes, count, true);
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                if meta.is_dir() {
+                    pending.push(entry.path());
+                } else {
+                    bytes = bytes.saturating_add(meta.len());
+                    count += 1;
+                }
+            }
+        }
+    }
+    (bytes, count, false)
+}
+
+pub(super) async fn workspaces(State(web): State<Web>, headers: HeaderMap) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result((|| {
+        let owners = owned_workspaces(&web.home)?;
+        let mut rows = Vec::new();
+        for entry in fs::read_dir(web.home.join("rust-workspaces"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(200)
+        {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(path) = standalone_path(&web.home, &id) else {
+                continue;
+            };
+            let (bytes, files, truncated) = inventory(&path);
+            let sessions: Vec<_> = owners
+                .iter()
+                .filter(|(row, _)| row.cwd == path)
+                .map(|(row, trash)| json!({"id":row.id,"title":row.title,"trash":trash}))
+                .collect();
+            rows.push(json!({"id":id,"path":path,"bytes":bytes,"files":files,"truncated":truncated,"owners":sessions}));
+        }
+        Ok(json!({"workspaces":rows}))
+    })())
+}
+
+pub(super) async fn change_workspace(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Json(input): Json<WorkspaceChange>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result((|| {
+        anyhow::ensure!(
+            input.confirm == input.id,
+            "type the workspace ID to confirm"
+        );
+        let _gate = web.lifecycle.lock().unwrap();
+        let path = standalone_path(&web.home, &input.id)?;
+        anyhow::ensure!(
+            path != web.primary_cwd,
+            "cannot change the service's main workspace"
+        );
+        let state = web
+            .projects
+            .lock()
+            .unwrap()
+            .entry(path.clone())
+            .or_default()
+            .clone();
+        let _workspace = state
+            .workspace
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("workspace is running"))?;
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !state.terminals.running(),
+            "close the workspace's terminals first"
+        );
+        let owners: Vec<_> = owned_workspaces(&web.home)?
+            .into_iter()
+            .filter(|(row, _)| row.cwd == path)
+            .collect();
+        match input.action.as_str() {
+            "remove" => {
+                anyhow::ensure!(
+                    owners.is_empty(),
+                    "sessions still own this workspace (including Trash)"
+                );
+                fs::remove_dir_all(&path)?;
+                config::edit_document(&web.home, |document| {
+                    if let Some(rows) = document
+                        .get_mut("rust_web_projects")
+                        .and_then(Value::as_array_mut)
+                    {
+                        rows.retain(|row| row["path"] != json!(path));
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({"ok":true}))
+            }
+            "move" => {
+                anyhow::ensure!(
+                    owners.len() <= 1 && owners.iter().all(|(_, trash)| !trash),
+                    "another session or Trash entry owns this workspace; copy files instead"
+                );
+                let _owner = owners
+                    .into_iter()
+                    .next()
+                    .map(|(row, _)| Session::open(&web.home, row))
+                    .transpose()?;
+                anyhow::ensure!(
+                    !path.join(".git").exists(),
+                    "move Git repositories with Git tools instead"
+                );
+                let raw = input
+                    .destination
+                    .context("choose a new absolute destination")?;
+                anyhow::ensure!(raw.is_absolute(), "choose a new absolute destination");
+                let parent = raw
+                    .parent()
+                    .context("choose a new absolute destination")?
+                    .canonicalize()?;
+                let dest = parent.join(raw.file_name().context("choose a new folder name")?);
+                let home = web.home.canonicalize()?;
+                anyhow::ensure!(
+                    !dest.starts_with(&path) && !dest.starts_with(&home),
+                    "choose a folder outside Freehand data"
+                );
+                anyhow::ensure!(
+                    dest.symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                    "the destination already exists"
+                );
+                fs::rename(&path, &dest).context(
+                    "could not move the workspace (the destination must be on the same filesystem)",
+                )?;
+                if let Err(error) = session::private_dir(&path) {
+                    let _ = fs::rename(&dest, &path);
+                    return Err(error);
+                }
+                config::edit_document(&web.home, |document| {
+                    let rows = document
+                        .entry("rust_web_projects")
+                        .or_insert_with(|| json!([]));
+                    let rows = rows.as_array_mut().context("invalid project list")?;
+                    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+                    rows.push(json!({"path":dest,"name":name,"standalone":false}));
+                    Ok(())
+                })?;
+                Ok(json!({"path":dest}))
+            }
+            _ => anyhow::bail!("unknown workspace action"),
+        }
+    })())
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProjectScript {
+    name: String,
+    command: String,
+    #[serde(default)]
+    setup: bool,
+}
+
+fn project_scripts(web: &Web) -> anyhow::Result<Vec<ProjectScript>> {
+    let key = web.cwd.to_str().context("invalid project folder name")?;
+    let settings = config::document(&web.home)?;
+    if let Some(value) = settings.get("project_scripts").and_then(|v| v.get(key)) {
+        Ok(serde_json::from_value(value.clone())?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub(super) async fn scripts(Workspace(web): Workspace, headers: HeaderMap) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result(project_scripts(&web).map(|items| json!({"items":items})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ScriptsInput {
+    items: Vec<ProjectScript>,
+}
+
+pub(super) async fn save_scripts(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<ScriptsInput>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    result((|| {
+        let key = web.cwd.to_str().context("invalid project folder name")?;
+        anyhow::ensure!(
+            !web.cwd.starts_with(web.home.join("rust-workspaces")),
+            "scripts belong to a project"
+        );
+        let items = input.items;
+        anyhow::ensure!(
+            items.len() <= 30 && items.iter().all(valid_script),
+            "save up to 30 scripts with a name and one command line each"
+        );
+        config::edit_document(&web.home, |document| {
+            let scripts = document
+                .entry("project_scripts")
+                .or_insert_with(|| json!({}));
+            scripts[key] = serde_json::to_value(&items)?;
+            Ok(())
+        })?;
+        Ok(json!({"items":items}))
+    })())
+}
+
+fn valid_script(item: &ProjectScript) -> bool {
+    !item.name.trim().is_empty()
+        && item.name.chars().count() <= 60
+        && !item.name.chars().any(char::is_control)
+        && !item.command.trim().is_empty()
+        && item.command.len() <= 4000
+        && !item.command.chars().any(char::is_control)
 }
 
 #[derive(Deserialize)]
@@ -711,6 +1095,76 @@ pub(super) struct Setting {
     value: Value,
 }
 
+fn valid_shortcuts(value: &Value) -> bool {
+    let Some(values) = value.as_object() else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    values.iter().all(|(name, chord)| {
+        let Some(chord) = chord.as_str() else {
+            return false;
+        };
+        if ![
+            "new", "switcher", "settings", "files", "git", "terminal", "tasks", "health",
+        ]
+        .contains(&name.as_str())
+            || !seen.insert(chord)
+            || !chord.contains('+')
+        {
+            return false;
+        }
+        let mut key = chord;
+        for flag in ["Mod+", "Alt+", "Shift+"] {
+            if let Some(rest) = key.strip_prefix(flag) {
+                key = rest;
+            }
+        }
+        key.len() == 1
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b",./;`=-".contains(&b))
+            && ![
+                "Mod+Q",
+                "Mod+W",
+                "Mod+R",
+                "Mod+L",
+                "Mod+T",
+                "Mod+C",
+                "Mod+V",
+                "Mod+X",
+                "Mod+Z",
+                "Mod+A",
+                "Mod+F",
+                "Mod+G",
+                "Mod+Shift+G",
+                "Mod+O",
+            ]
+            .contains(&chord)
+    })
+}
+
+fn valid_model_preferences(value: &Value) -> bool {
+    value.as_object().is_some_and(|states| {
+        states.len() <= 128
+            && states.iter().all(|(id, state)| {
+                id.len() <= 128
+                    && state.as_object().is_some_and(|state| state.len() == 2)
+                    && [("favorites", 50), ("recent", 20)]
+                        .iter()
+                        .all(|(key, limit)| {
+                            state[*key].as_array().is_some_and(|models| {
+                                models.len() <= *limit
+                                    && models.iter().all(|model| {
+                                        model
+                                            .as_str()
+                                            .is_some_and(|id| !id.is_empty() && id.len() <= 256)
+                                    })
+                            })
+                        })
+            })
+    })
+}
+
 pub(super) async fn set_setting(
     Workspace(web): Workspace,
     headers: HeaderMap,
@@ -726,6 +1180,14 @@ pub(super) async fn set_setting(
         );
         let value = &update.value;
         let valid = match update.key.as_str() {
+            "rust_web_shortcuts" => valid_shortcuts(value),
+            "rust_model_preferences" => valid_model_preferences(value),
+            "compaction" if !value.is_null() => {
+                validate_compaction(&serde_json::from_value::<context::Compaction>(
+                    value.clone(),
+                )?)?;
+                true
+            }
             "web_theme" => matches!(value.as_str(), Some("dark" | "light" | "system")),
             "reasoning_effort" => matches!(
                 value.as_str(),
@@ -1340,6 +1802,7 @@ pub(super) async fn terminals(
 #[derive(Deserialize)]
 pub(super) struct TerminalInput {
     action: String,
+    script: Option<usize>,
     id: Option<String>,
     text: Option<String>,
     cols: Option<u16>,
@@ -1369,7 +1832,26 @@ pub(super) async fn terminal(
                 !web.closing.load(std::sync::atomic::Ordering::Acquire),
                 "the service is restarting"
             );
-            return Ok(json!({"id":web.terminals.start(&web.cwd, cols, rows)?}));
+            let script = input
+                .script
+                .map(|index| -> anyhow::Result<_> {
+                    let script = project_scripts(&web)?
+                        .into_iter()
+                        .nth(index)
+                        .context("no matching script")?;
+                    anyhow::ensure!(
+                        valid_script(&script) && input.text.as_ref() == Some(&script.command),
+                        "the saved script changed; reopen the script list"
+                    );
+                    Ok(script)
+                })
+                .transpose()?;
+            let id = web.terminals.start(&web.cwd, cols, rows)?;
+            if let Some(script) = script {
+                web.terminals
+                    .tell(&id, Control::Send(format!("{}\r", script.command)))?;
+            }
+            return Ok(json!({"id":id}));
         }
         let id = input
             .id

@@ -422,9 +422,10 @@ pub fn copy_files(source: &Path, target: &Path, home: &Path, paths: &[String]) -
     Ok(written.len())
 }
 
-pub async fn git(cwd: &Path) -> Result<Value> {
+pub async fn git(cwd: &Path, home: &Path) -> Result<Value> {
     git_action(
         cwd,
+        home,
         GitInput {
             action: "status".into(),
             ..GitInput::default()
@@ -505,7 +506,7 @@ async fn git_changes(cwd: &Path) -> Result<Value> {
     Ok(json!({"files":files,"truncated":fields.next().is_some_and(|row| !row.is_empty())}))
 }
 
-pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
+pub async fn git_action(cwd: &Path, home: &Path, input: GitInput) -> Result<Value> {
     let path = || git_path(input.path.as_deref().unwrap_or_default());
     let paths = || -> Result<Vec<&str>> {
         if input.paths.is_empty() {
@@ -541,7 +542,7 @@ pub async fn git_action(cwd: &Path, input: GitInput) -> Result<Value> {
         input.action.as_str(),
         "pr" | "create-pr" | "view-pr" | "push"
     ) {
-        return branch_action(cwd, &input).await;
+        return branch_action(cwd, home, &input).await;
     }
     if input.action == "changes" {
         return git_changes(cwd).await;
@@ -721,7 +722,7 @@ fn repository_url(raw: &str) -> Option<String> {
     Some(format!("https://github.com/{owner}/{repo}"))
 }
 
-async fn branch_action(cwd: &Path, input: &GitInput) -> Result<Value> {
+async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Value> {
     if input.action == "create-pr" {
         ensure!(
             input.confirm,
@@ -751,7 +752,7 @@ async fn branch_action(cwd: &Path, input: &GitInput) -> Result<Value> {
         return Ok(json!({"url":url}));
     }
     if input.action == "create-pr" {
-        return create_pr(cwd, input, branch, remote).await;
+        return create_pr(cwd, home, input, branch, remote).await;
     }
     let upstream = git_command(cwd, "git", &["rev-parse", "--abbrev-ref", "@{upstream}"])
         .await
@@ -791,6 +792,7 @@ fn compare_page(repo: &str, base: &str, branch: &str) -> Value {
 
 async fn create_pr(
     cwd: &Path,
+    home: &Path,
     input: &GitInput,
     branch: &str,
     default_remote: &str,
@@ -875,10 +877,32 @@ async fn create_pr(
         !base.is_empty() && branch != base,
         "switch to a feature branch to create a pull request"
     );
+    let remote_ref = tracking.map_or(head.as_str(), |(_, reference)| reference);
+    let remote_branch = remote_ref
+        .strip_prefix("refs/heads/")
+        .context("upstream must be a branch")?;
     ensure!(
-        tracking.is_none_or(|(_, reference)| reference == head),
-        "the upstream branch must have the same name"
+        remote_branch != base && !remote_branch.is_empty() && !remote_branch.starts_with('-'),
+        "the upstream must be a feature branch"
     );
+    if let Some(message) = input
+        .message
+        .as_deref()
+        .filter(|message| !message.trim().is_empty())
+    {
+        ensure!(message.len() <= 10_000, "commit message is too long");
+        let root = git_command(cwd, "git", &["rev-parse", "--show-toplevel"]).await?;
+        let root = Path::new(root.strip_suffix('\n').unwrap_or(&root)).canonicalize()?;
+        ensure!(
+            !home
+                .canonicalize()
+                .unwrap_or_else(|_| home.to_owned())
+                .starts_with(&root),
+            "the repository contains Freehand data; stage and commit your files separately"
+        );
+        git_command(cwd, "git", &["add", "--all"]).await?;
+        git_command(cwd, "git", &["commit", "-m", message]).await?;
+    }
     let ahead = if tracking.is_some() {
         git_command(cwd, "git", &["rev-list", "--count", "@{upstream}..HEAD"])
             .await?
@@ -889,19 +913,26 @@ async fn create_pr(
         true
     };
     if ahead {
-        let refspec = format!("{head}:{head}");
-        git_command(
-            cwd,
-            "git",
-            &["push", "--set-upstream", "--", remote, &refspec],
-        )
-        .await?;
+        let refspec = format!("{head}:{remote_ref}");
+        let args = if tracking.is_some() {
+            vec!["push", "--", remote, &refspec]
+        } else {
+            vec!["push", "--set-upstream", "--", remote, &refspec]
+        };
+        git_command(cwd, "git", &args).await?;
     }
     if !gh {
-        return Ok(compare_page(&repo, &base, branch));
+        return Ok(compare_page(&repo, &base, remote_branch));
     }
     let mut args = vec![
-        "pr", "create", "--repo", gh_repo, "--head", branch, "--base", &base,
+        "pr",
+        "create",
+        "--repo",
+        gh_repo,
+        "--head",
+        remote_branch,
+        "--base",
+        &base,
     ];
     if title.is_empty() {
         args.push("--fill");
@@ -968,6 +999,31 @@ async fn git_output(
         anyhow::bail!("Git command failed: {text}");
     }
     Ok(out.stdout)
+}
+
+pub fn image_parts(item: &Value) -> impl Iterator<Item = (&str, &str)> {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            let url = block["image_url"]
+                .as_str()
+                .or_else(|| block["image_url"]["url"].as_str());
+            let (mime, data) = url
+                .and_then(|url| url.strip_prefix("data:")?.split_once(";base64,"))
+                .or_else(|| {
+                    Some((
+                        block["source"]["media_type"].as_str()?,
+                        block["source"]["data"].as_str()?,
+                    ))
+                })?;
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            )
+            .then_some((mime, data))
+        })
 }
 
 pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
@@ -1105,7 +1161,7 @@ mod tests {
         fs::write(root.join("outside.txt"), "outside change\n").unwrap();
         fs::write(cwd.join("one file.txt"), "staged\n").unwrap();
         fs::write(cwd.join("two.txt"), "also staged\n").unwrap();
-        let call = |value| git_action(&cwd, serde_json::from_value(value).unwrap());
+        let call = |value| git_action(&cwd, &root, serde_json::from_value(value).unwrap());
         let tracked = json!(["one file.txt", "two.txt"]);
         call(json!({"action":"stage","paths":tracked}))
             .await

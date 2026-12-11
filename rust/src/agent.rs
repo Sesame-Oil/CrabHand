@@ -196,7 +196,12 @@ impl Agent {
         mut steering: Steering,
     ) -> Result<String> {
         let cfg = self.session.config.clone();
-        self.session.reload_items()?;
+        let changed = self.session.reload_with_counts()?.or_else(|| {
+            self.session
+                .transcript_backup
+                .as_ref()
+                .map(|old| (old.len(), self.session.items.len()))
+        });
         provider::repair(cfg.provider, &mut self.session.items);
         let first = self.session.items.is_empty() && self.session.info.calls == 0;
         if let Some((text, mut user)) = input {
@@ -223,6 +228,11 @@ impl Agent {
         self.session.info.status = "running".into();
         self.session.save()?;
         event(json!({"type":"session", "id":self.session.info.id}));
+        if let Some((before, after)) = changed {
+            event(
+                json!({"type":"context_edit","before":before,"after":after,"when":"between turns"}),
+            );
+        }
         if first {
             hooks::run(&self.session, "on_session_start", Value::Null).await;
         }
@@ -308,7 +318,7 @@ impl Agent {
             .unwrap_or(false)
             .then(progress::Reminder::new);
         for _ in 0..cfg.max_turns {
-            self.session.reload_items()?;
+            self.observe_edit("before the call", event)?;
             self.check_cost()?;
             if !compacted_for_overflow {
                 self.compact(false, event).await?;
@@ -408,7 +418,7 @@ impl Agent {
                     event(json!({"type":"tool_output","text":text}))
                 })
                 .await;
-                self.session.reload_items()?;
+                self.observe_edit("mid-turn", event)?;
                 let output = provider::tool_result(cfg.provider, &call.id, &result);
                 if let Some(previous) = &mut self.session.transcript_backup {
                     previous.push(output.clone());
@@ -468,11 +478,19 @@ impl Agent {
         Ok(())
     }
 
+    fn observe_edit(&mut self, when: &str, event: &mut impl FnMut(Value)) -> Result<()> {
+        if let Some((before, after)) = self.session.reload_with_counts()? {
+            event(json!({"type":"context_edit","before":before,"after":after,"when":when}));
+        }
+        Ok(())
+    }
+
     fn recover(&mut self, error: &ApiError, event: &mut impl FnMut(Value)) -> Result<bool> {
         if !matches!(error.status, 200 | 400 | 422) {
             return Ok(false);
         }
         let message = error.body.to_string().to_ascii_lowercase();
+        let before = self.session.items.len();
         let (kind, reason) = if [
             "transcript",
             "tool_call",
@@ -523,7 +541,8 @@ impl Agent {
         ));
         self.session.save()?;
         self.session.trace(&json!({"type":kind,"message":reason}))?;
-        event(json!({"type":"context_edit","reason":kind}));
+        event(json!({"type":"context_edit","reason":kind,"before":before,
+            "after":self.session.items.len(),"when":"provider recovery"}));
         Ok(true)
     }
 

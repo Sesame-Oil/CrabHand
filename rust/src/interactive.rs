@@ -268,9 +268,11 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
             format!("Exported {}", path.display())
         }
         _ if input.starts_with('!') => {
-            let shell = input[1..].trim();
-            ensure!(!shell.is_empty(), "enter a shell command after !");
-            return agent.shell(shell, true).await.map(Some);
+            let (shell, share) = input
+                .strip_prefix("!!")
+                .map_or((&input[1..], true), |shell| (shell, false));
+            ensure!(!shell.trim().is_empty(), "enter a shell command after !");
+            return agent.shell(shell.trim(), share).await.map(Some);
         }
         _ => return Ok(None),
     };

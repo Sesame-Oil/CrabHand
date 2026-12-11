@@ -378,6 +378,18 @@ impl Session {
             .collect())
     }
 
+    pub fn turn_item(&self, turn: usize) -> Result<Value> {
+        self.history_items()?
+            .into_iter()
+            .filter(crate::context::user_start)
+            .nth(turn)
+            .context("choose a conversation turn")
+    }
+
+    pub fn turn_text(item: &Value) -> String {
+        crate::instructions::user_text(&crate::context::text(item)).to_owned()
+    }
+
     pub fn plan_rewind(&self, turn: usize) -> Result<ConversationRewind> {
         let (items, archives) = crate::context::rewind_prefix(self, turn)?;
         Ok(ConversationRewind { items, archives })
@@ -447,31 +459,51 @@ impl Session {
     }
 
     pub fn fork_at(&self, len: usize) -> Result<Self> {
+        let items = self
+            .items
+            .get(..len)
+            .context("invalid fork point")?
+            .to_vec();
+        self.fork_context(items, self.info.context_archives.clone(), None)
+    }
+
+    pub fn fork_after_turn(&self, turn: usize) -> Result<Self> {
+        let count = self.rewind_points()?.len();
+        anyhow::ensure!(turn < count, "choose a conversation turn");
+        let next = turn + 1;
+        let (items, archives) = if next == count {
+            (self.items.clone(), self.info.context_archives.clone())
+        } else {
+            crate::context::rewind_prefix(self, next)?
+        };
+        self.fork_context(items, archives, Some(turn))
+    }
+
+    fn fork_context(
+        &self,
+        items: Vec<Value>,
+        archives: Vec<String>,
+        through: Option<usize>,
+    ) -> Result<Self> {
         let mut copy = Self::create(self.home(), self.info.cwd.clone(), self.config.clone())?;
         let result = (|| -> Result<()> {
-            copy.items = self
-                .items
-                .get(..len)
-                .context("invalid fork point")?
-                .to_vec();
+            copy.items = items;
             copy.info.title = self
                 .info
                 .title
                 .as_ref()
                 .map(|title| format!("{title} (fork)"));
             copy.info.title_set_by_user = copy.info.title.is_some();
-            if !self.info.context_archives.is_empty() {
-                let folder = copy.dir.join("context-archives");
-                private_dir(&folder)?;
-                for id in &self.info.context_archives {
+            if !archives.is_empty() {
+                private_dir(&copy.dir.join("context-archives"))?;
+                for id in &archives {
                     let source = crate::context::archive_file(&self.dir, id)?;
                     let destination = crate::context::archive_file(&copy.dir, id)?;
                     write_atomic(&destination, &fs::read(source)?)?;
                 }
-                copy.info
-                    .context_archives
-                    .clone_from(&self.info.context_archives);
+                copy.info.context_archives = archives;
             }
+            crate::snapshots::copy_index(self, &copy, through)?;
             copy.info.status = "idle".into();
             copy.save()
         })();
@@ -498,13 +530,19 @@ impl Session {
     }
 
     pub fn reload_items(&mut self) -> Result<()> {
+        self.reload_with_counts().map(|_| ())
+    }
+
+    pub(crate) fn reload_with_counts(&mut self) -> Result<Option<(usize, usize)>> {
         let items = read_items(&self.dir)?;
-        if items != self.items {
-            self.transcript_backup
-                .get_or_insert_with(|| std::mem::take(&mut self.items));
-            self.items = items;
+        if items == self.items {
+            return Ok(None);
         }
-        Ok(())
+        let counts = (self.items.len(), items.len());
+        self.transcript_backup
+            .get_or_insert_with(|| std::mem::take(&mut self.items));
+        self.items = items;
+        Ok(Some(counts))
     }
 
     pub(crate) fn accept_items(&mut self) -> Result<()> {
@@ -543,6 +581,21 @@ pub fn restore_trashed(home: &Path, id: &str) -> Result<()> {
 pub fn fingerprint(body: &Value) -> Result<String> {
     use sha2::{Digest, Sha256};
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(body)?)))
+}
+
+pub fn purge_trashed(home: &Path, id: &str) -> Result<()> {
+    let entry = trash_list(home)?
+        .into_iter()
+        .find(|row| row.id == id)
+        .context("no matching Rust trash entry")?;
+    let root = home.join("rust-trash");
+    let source = root.join(entry.id);
+    let lock = lock(&source)?;
+    let deleting = root.join(format!(".purge-{}", Uuid::new_v4().simple()));
+    fs::rename(source, &deleting)?;
+    drop(lock);
+    fs::remove_dir_all(deleting)?;
+    Ok(())
 }
 
 pub fn read_items(dir: &Path) -> Result<Vec<Value>> {

@@ -53,6 +53,18 @@ struct Store {
     _lock: File,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A concurrently spawning Git child can briefly inherit the lock descriptor before exec.
+        let _ = fs2::FileExt::unlock(&self._lock);
+    }
+}
+
+pub fn store_key(cwd: &Path) -> String {
+    let key = Sha256::digest(cwd.as_os_str().as_encoded_bytes());
+    key[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn git_path(cwd: &Path, filename: &Path) -> Result<PathBuf> {
     ensure!(
         filename
@@ -84,13 +96,15 @@ impl Store {
             "snapshots are disabled inside the Freehand data directory"
         );
         let storage_in_project = home.strip_prefix(&cwd).ok().map(Path::to_owned);
-        let key = Sha256::digest(cwd.as_os_str().as_encoded_bytes());
-        let key: String = key[..16].iter().map(|byte| format!("{byte:02x}")).collect();
-        let parent = home.join("rust-snapshots").join(key);
+        let parent = home.join("rust-snapshots").join(store_key(&cwd));
         session::private_dir(&parent)?;
         let lock = session::private_file(&parent.join("snapshot.lock"), false)?;
         fs2::FileExt::try_lock_exclusive(&lock)
             .context("another snapshot-enabled session is active in this folder")?;
+        let marker = parent.join("workspace.json");
+        if !marker.is_file() {
+            session::write_json(&marker, &cwd)?;
+        }
         let git_dir = parent.join("git");
         Ok(Self {
             cwd,
@@ -420,6 +434,22 @@ pub fn list(session: &Session) -> Result<Vec<Entry>> {
     }
 }
 
+pub(crate) fn copy_index(
+    source: &Session,
+    destination: &Session,
+    through: Option<usize>,
+) -> Result<()> {
+    // Forks share the same workspace and immutable snapshot trees, but not restore bookkeeping.
+    let mut entries = list(source)?;
+    if let Some(turn) = through {
+        entries.retain(|entry| entry.turn.is_some_and(|at| at <= turn));
+    }
+    if !entries.is_empty() {
+        session::write_json(&index(destination), &entries)?;
+    }
+    Ok(())
+}
+
 pub async fn diff(session: &Session, id: Option<&str>) -> Result<String> {
     let entries = list(session)?;
     let entry = if let Some(id) = id {
@@ -452,6 +482,87 @@ pub async fn changed_paths(session: &Session, id: &str) -> Result<Vec<String>> {
     Ok(paths.into_iter().collect())
 }
 
+async fn reverse_patch(store: &Store, patch: &[u8]) -> Result<bool> {
+    let reverse = ["apply", "--cached", "--reverse", "--whitespace=nowarn"];
+    if store.git(&reverse, Some(patch)).await?.status.success() {
+        return Ok(true);
+    }
+    Ok(store
+        .git(&[&reverse[..], &["--3way"]].concat(), Some(patch))
+        .await?
+        .status
+        .success())
+}
+
+#[derive(Serialize)]
+pub struct PathPreview {
+    pub path: String,
+    conflict: bool,
+    keeps_edits: bool,
+    blocked: bool,
+}
+
+pub async fn preview_restore(session: &Session, id: &str) -> Result<Vec<PathPreview>> {
+    let entries = list(session)?;
+    let at = entries
+        .iter()
+        .position(|entry| entry.id == id)
+        .context("no matching turn snapshot")?;
+    let store = Store::open(session)?;
+    store.initialize().await?;
+    let current = store.capture().await?;
+    let by_turn = {
+        let mut by_turn = Vec::new();
+        for entry in entries[at..].iter().rev() {
+            by_turn.push((
+                entry,
+                store
+                    .selected(entry, &[])
+                    .await?
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+            ));
+        }
+        by_turn
+    };
+    let paths: BTreeSet<_> = by_turn.iter().flat_map(|(_, paths)| paths.iter()).collect();
+    let mut result = Vec::new();
+    for path in paths {
+        let blocked = store.check_paths(std::slice::from_ref(path)).is_err()
+            || current
+                .skipped
+                .iter()
+                .any(|skip| Path::new(path).starts_with(skip));
+        let selected = std::slice::from_ref(path);
+        let mut conflict = false;
+        let mut keeps_edits = false;
+        if !blocked {
+            store.checked(&["read-tree", &current.tree], None).await?;
+            for (entry, _) in by_turn.iter().filter(|(_, paths)| paths.contains(path)) {
+                let simulated = String::from_utf8(store.checked(&["write-tree"], None).await?)?;
+                keeps_edits |= !store
+                    .patch(&entry.after.tree, simulated.trim(), selected)
+                    .await?
+                    .is_empty();
+                let patch = store
+                    .patch(&entry.before.tree, &entry.after.tree, selected)
+                    .await?;
+                if !reverse_patch(&store, &patch).await? {
+                    conflict = true;
+                    break;
+                }
+            }
+        }
+        result.push(PathPreview {
+            path: path.clone(),
+            conflict,
+            keeps_edits: keeps_edits && !conflict,
+            blocked,
+        });
+    }
+    Ok(result)
+}
+
 pub async fn undo(session: &Session) -> Result<String> {
     restore(session, None, &[], false).await
 }
@@ -462,6 +573,21 @@ pub async fn restore(
     only: &[String],
     force: bool,
 ) -> Result<String> {
+    restore_selected(session, id, only, force, &[]).await
+}
+
+pub async fn restore_selected(
+    session: &Session,
+    id: Option<&str>,
+    only: &[String],
+    force: bool,
+    force_paths: &[String],
+) -> Result<String> {
+    ensure!(
+        force_paths.iter().all(|p| only.contains(p)),
+        "forced paths must also be selected"
+    );
+    let force_any = force || !force_paths.is_empty();
     let mut entries = list(session)?;
     let at = match id {
         Some(id) => entries.iter().position(|entry| entry.id == id),
@@ -487,23 +613,21 @@ pub async fn restore(
                 .any(|skip| Path::new(p).starts_with(skip))),
             "a selected path now contains an excluded file or repository"
         );
-        if force {
-            store.force_paths(&entry.before.tree, &paths).await?;
-        } else {
+        let (overwrite, preserve): (Vec<_>, Vec<_>) = paths
+            .iter()
+            .cloned()
+            .partition(|p| force || force_paths.contains(p));
+        if !preserve.is_empty() {
             let patch = store
-                .patch(&entry.before.tree, &entry.after.tree, &paths)
+                .patch(&entry.before.tree, &entry.after.tree, &preserve)
                 .await?;
-            let reverse = ["apply", "--cached", "--reverse", "--whitespace=nowarn"];
-            let clean = store.git(&reverse, Some(&patch)).await?.status.success();
-            if !clean {
-                let merged = store
-                    .git(&[&reverse[..], &["--3way"]].concat(), Some(&patch))
-                    .await?;
-                ensure!(
-                    merged.status.success(),
-                    "a turn's patch overlaps current edits; no files were changed"
-                );
-            }
+            ensure!(
+                reverse_patch(&store, &patch).await?,
+                "a turn's patch overlaps current edits; no files were changed"
+            );
+        }
+        if !overwrite.is_empty() {
+            store.force_paths(&entry.before.tree, &overwrite).await?;
         }
         entry.restored.extend(paths);
         changed = true;
@@ -556,7 +680,7 @@ pub async fn restore(
         entries.truncate(at);
     }
     if let Some(files) = recovery {
-        if force {
+        if force_any {
             entries.push(files.clone());
         }
         session::write_json(

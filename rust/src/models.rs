@@ -37,6 +37,37 @@ pub fn context_window(home: &Path, model: &str) -> Option<usize> {
     .or_else(|| (base.starts_with("gpt-6.") || base.starts_with("gpt-5.6")).then_some(1_050_000))
 }
 
+pub fn choices(home: &Path, cfg: &Config) -> Vec<String> {
+    let host = Url::parse(&cfg.api_base)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    let mut names = std::collections::BTreeSet::new();
+    if let Some(host) = host {
+        if let Some(models) = BUNDLED["efforts"][host].as_object() {
+            names.extend(models.keys().cloned());
+        }
+    }
+    if let Ok(profiles) = crate::connections::list(home) {
+        for profile in profiles["connections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|profile| profile["config"]["api_base"].as_str() == Some(&cfg.api_base))
+        {
+            names.extend(
+                profile["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    names.remove(&cfg.model);
+    std::iter::once(cfg.model.clone()).chain(names).collect()
+}
+
 fn window(value: &Value) -> Option<usize> {
     value
         .as_u64()

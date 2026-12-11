@@ -225,6 +225,144 @@ fn edit_draft(draft: &str, cwd: &Path) -> Result<String> {
     Ok(text)
 }
 
+#[derive(Clone, Copy)]
+enum PickerKind {
+    History,
+    Conversation,
+    Model,
+}
+
+struct Picker {
+    kind: PickerKind,
+    draft: Composer,
+    scroll: usize,
+    index: usize,
+    choices: Vec<String>,
+}
+
+impl Picker {
+    fn update(&self, view: &mut View) -> Option<String> {
+        let query: String = view.input.chars.iter().collect::<String>().to_lowercase();
+        let matches = |text: &str| clean(text).to_lowercase().contains(&query);
+        let (label, found) = match self.kind {
+            PickerKind::Conversation => {
+                let line = if query.is_empty() {
+                    None
+                } else {
+                    view.lines
+                        .iter()
+                        .rev()
+                        .enumerate()
+                        .filter(|(_, line)| matches(line))
+                        .nth(self.index)
+                };
+                if let Some((at, _)) = line {
+                    let columns = terminal::size()
+                        .map_or(80, |(cols, _)| usize::from(cols.saturating_sub(1)).max(5));
+                    let live = if view.live.is_empty() {
+                        0
+                    } else {
+                        wrap(&view.live, columns).len()
+                    };
+                    view.scroll = live
+                        + view
+                            .lines
+                            .iter()
+                            .rev()
+                            .take(at)
+                            .map(|line| wrap(line, columns).len())
+                            .sum::<usize>();
+                }
+                ("Find conversation", line.map(|(_, line)| line.clone()))
+            }
+            PickerKind::History => (
+                "Search input history",
+                self.choices
+                    .iter()
+                    .rev()
+                    .filter(|line| matches(line))
+                    .nth(self.index)
+                    .cloned(),
+            ),
+            PickerKind::Model => (
+                "Switch model",
+                self.choices
+                    .iter()
+                    .filter(|line| matches(line))
+                    .nth(self.index)
+                    .cloned(),
+            ),
+        };
+        view.status(&format!(
+            "{label} · {} (↑/↓, Enter, Esc)",
+            found.as_deref().unwrap_or("No match")
+        ));
+        found
+    }
+}
+
+async fn clipboard_image() -> Result<tempfile::NamedTempFile> {
+    const LIMIT: usize = 4_000_000;
+    let mut file = tempfile::Builder::new().suffix(".png").tempfile()?;
+    if cfg!(target_os = "macos") {
+        let script = "on run argv\nset f to open for access POSIX file (item 1 of argv) with write permission\n\
+            try\nwrite (the clipboard as «class PNGf») to f\nend try\nclose access f\nend run";
+        let status = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::process::Command::new("osascript")
+                .args(["-e", script, "--"])
+                .arg(file.path())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        ensure!(
+            status.success() && file.as_file().metadata()?.len() <= LIMIT as u64,
+            "could not read clipboard image"
+        );
+        let data = std::fs::read(file.path())?;
+        ensure!(
+            freehand_rs::provider::image_mime(&data).is_some(),
+            "no supported image on the clipboard"
+        );
+        return Ok(file);
+    }
+    use tokio::io::AsyncReadExt;
+    for (program, args) in [
+        ("wl-paste", ["--type", "image/png"].as_slice()),
+        (
+            "xclip",
+            ["-selection", "clipboard", "-t", "image/png", "-o"].as_slice(),
+        ),
+    ] {
+        let child = tokio::process::Command::new(program)
+            .args(args)
+            .kill_on_drop(true)
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let Ok(mut child) = child else { continue };
+        let mut data = Vec::new();
+        let mut output = child
+            .stdout
+            .take()
+            .context("clipboard has no output")?
+            .take((LIMIT + 1) as u64);
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(3), output.read_to_end(&mut data)).await,
+            Ok(Ok(_))
+        ) {
+            continue;
+        }
+        if data.len() <= LIMIT && freehand_rs::provider::image_mime(&data).is_some() {
+            file.write_all(&data)?;
+            return Ok(file);
+        }
+    }
+    anyhow::bail!("no supported image on the clipboard (use wl-paste or xclip on Linux)")
+}
+
 struct Completion {
     start: usize,
     choices: Vec<String>,
@@ -563,6 +701,7 @@ pub async fn run(
     initial: Option<String>,
 ) -> Result<()> {
     let mut screen = Screen::enter()?;
+    let mut cwd = agent.session.info.cwd.clone();
     let mut view = View::new(&agent);
     let mut agent = Some(agent);
     let mut active: Option<Active> = None;
@@ -587,6 +726,9 @@ pub async fn run(
         }
     }
     let mut history_at = 0;
+    let mut picker: Option<Picker> = None;
+    let mut clipboard_files = Vec::new();
+    let mut running_clipboard_files = Vec::new();
     let mut history_draft = String::new();
     let mut vim = settings(&home)["editor_mode"] == "vim";
     let mut insert = !vim;
@@ -604,6 +746,7 @@ pub async fn run(
                 }
             } => {
                 active = None;
+                running_clipboard_files.clear();
                 while let Ok(event) = rx.try_recv() { view.on_event(event); }
                 let (completed, result) = result?;
                 agent = Some(completed);
@@ -631,6 +774,7 @@ pub async fn run(
                     Event::Paste(text) => {
                         completion = None;
                         view.input.insert(clean(&text).chars());
+                        if let Some(picker) = &mut picker { picker.index = 0; picker.update(&mut view); }
                         view.dirty = true;
                         continue;
                     }
@@ -641,6 +785,61 @@ pub async fn run(
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                 let alt = modifiers.contains(KeyModifiers::ALT);
                 if code != KeyCode::Tab { completion = None; }
+                if let Some(search) = &mut picker {
+                    if matches!(code, KeyCode::Esc | KeyCode::Enter) {
+                        let found = if code == KeyCode::Enter { search.update(&mut view) } else { None };
+                        let search = picker.take().unwrap();
+                        if code == KeyCode::Esc { view.scroll = search.scroll; }
+                        let query: String = view.input.chars.iter().collect();
+                        view.input = search.draft;
+                        view.status("Ready");
+                        match search.kind {
+                            PickerKind::History => if let Some(found) = found { view.input.set(&found); },
+                            PickerKind::Model if code == KeyCode::Enter => if let Some(agent) = agent.as_mut() {
+                                let model = found.as_deref().unwrap_or(query.trim());
+                                if !model.is_empty() {
+                                    match crate::interactive::command(agent, &format!("/model {model}")).await {
+                                        Ok(Some(message)) => view.status(&message),
+                                        Err(error) => view.status(&error.to_string()),
+                                        _ => (),
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                    } else if code == KeyCode::Up || (code == KeyCode::Char('r') && ctrl) {
+                        search.index += 1;
+                        if search.update(&mut view).is_none() { search.index = 0; search.update(&mut view); }
+                    } else if code == KeyCode::Down {
+                        search.index = search.index.saturating_sub(1);
+                        search.update(&mut view);
+                    } else if !ctrl && view.input.edit(code) {
+                        search.index = 0;
+                        search.update(&mut view);
+                    }
+                    continue;
+                }
+                let kind = match code {
+                    KeyCode::Char('r') if ctrl => Some(PickerKind::History),
+                    KeyCode::Char('f') if ctrl => Some(PickerKind::Conversation),
+                    KeyCode::Char('p') if alt && active.is_none() => Some(PickerKind::Model),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let choices = match kind {
+                        PickerKind::History => history_read(&command_history(&home, &cwd)),
+                        PickerKind::Conversation => Vec::new(),
+                        PickerKind::Model => {
+                            let current = agent.as_ref().unwrap();
+                            freehand_rs::models::choices(&home, &current.session.config)
+                        }
+                    };
+                    let found = Picker { kind, choices, draft: std::mem::take(&mut view.input),
+                        scroll: view.scroll, index: 0 };
+                    found.update(&mut view);
+                    picker = Some(found);
+                    continue;
+                }
                 match code {
                     KeyCode::Esc if vim => { insert = false; view.status("Vim normal"); }
                     KeyCode::Char('i') if vim && !insert && !ctrl => { insert = true; view.status("Vim insert"); }
@@ -658,6 +857,19 @@ pub async fn run(
                     KeyCode::Char('f') if alt => { view.input.cursor = view.input.next_word(); view.dirty = true; }
                     KeyCode::Char('a') if ctrl => { view.dirty |= view.input.edit(KeyCode::Home); }
                     KeyCode::Char('e') if ctrl => { view.dirty |= view.input.edit(KeyCode::End); }
+                    KeyCode::Char('v') if ctrl && active.is_none() => {
+                        if images.len() >= 8 { view.status("Attach at most eight images"); }
+                        else {
+                            match clipboard_image().await {
+                                Ok(file) => {
+                                    images.push(file.path().to_owned());
+                                    clipboard_files.push(file);
+                                    view.status(&format!("Clipboard image attached · {} image(s)", images.len()));
+                                }
+                                Err(error) => view.status(&error.to_string()),
+                            }
+                        }
+                    }
                     KeyCode::Char('g') if ctrl && active.is_none() => {
                         if let Some(current) = agent.as_ref() {
                             let text: String = view.input.chars.iter().collect();
@@ -716,6 +928,10 @@ pub async fn run(
                             view.input.insert(['\n']); view.dirty = true; continue;
                         }
                         if let Some(job) = &active {
+                            if view.input.chars.iter().find(|ch| !ch.is_whitespace()) == Some(&'!') {
+                                view.status("Run shell commands when the turn finishes");
+                                continue;
+                            }
                             if ctrl {
                                 let text = view.input.take();
                                 if !text.trim().is_empty() {
@@ -745,13 +961,15 @@ pub async fn run(
                             if let Err(error) = history_append(&path, text) { view.status(&error.to_string()); }
                         }
                         match text {
-                            "" => (),
+                            "" if images.is_empty() => (),
                             "/quit" | "/exit" => break,
                             "/help" => {
                                 view.add("/model · /effort · /resume · /rename · /fork · /new · /context · /usage\n\
                                     /mcp · /thinking · /theme · /copy · /export · /vim · /diff · /undo · /skills\n\
                                     /retry · /quit · Ctrl+G edits draft · Ctrl+Enter queues · Ctrl+U withdraws · \
-                                    Ctrl+C cancels");
+                                    Ctrl+C cancels\n\
+                                    Ctrl+R input history · Ctrl+F conversation · Alt+P model · Ctrl+V image\n\
+                                    ! shell · !! private shell");
                             }
                             "/vim" => {
                                 vim = !vim; insert = !vim;
@@ -791,7 +1009,10 @@ pub async fn run(
                                 }
                                 match crate::interactive::command(current, text).await {
                                     Ok(Some(response)) => {
-                                        if old != current.session.info.id { view = View::new(current); }
+                                        if old != current.session.info.id {
+                                            cwd.clone_from(&current.session.info.cwd);
+                                            view = View::new(current);
+                                        }
                                         view.thinking = settings(&home)["show_thinking"] == "full";
                                         view.add(&response);
                                         continue;
@@ -799,10 +1020,12 @@ pub async fn run(
                                     Err(error) => { view.add(&error.to_string()); continue; }
                                     Ok(None) => ()
                                 }
+                                let text = if text.is_empty() { "(see the image)" } else { text };
                                 let prompt = commands::expand(&home, &current.session.info.cwd,
                                     current.session.config.trusted, text).unwrap_or_else(|| text.to_owned());
                                 view.add(&format!("You: {text}"));
                                 view.status("Starting…");
+                                running_clipboard_files = std::mem::take(&mut clipboard_files);
                                 let mut images = std::mem::take(&mut images);
                                 crate::interactive::include_images(&current.session.info.cwd, text, &mut images);
                                 active = Some(begin(agent.take().unwrap(), Some(prompt), images, tx.clone()));

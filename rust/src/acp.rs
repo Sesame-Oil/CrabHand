@@ -493,13 +493,11 @@ impl Server {
                 .map(std::sync::Arc::new)
         };
         if load {
-            timeout(
-                Duration::from_secs(5),
-                self.wire.replay(&sid, &session.items),
-            )
-            .await
-            .map_err(|_| INTERNAL)?
-            .map_err(|_| INTERNAL)?;
+            let history = session.history_items().map_err(|_| INTERNAL)?;
+            timeout(Duration::from_secs(5), self.wire.replay(&sid, &history))
+                .await
+                .map_err(|_| INTERNAL)?
+                .map_err(|_| INTERNAL)?;
         }
         self.sessions.insert(
             sid.clone(),

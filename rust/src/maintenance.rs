@@ -135,8 +135,97 @@ pub fn collect_trash(home: &Path, days: f64, dry: bool) -> Result<()> {
             total += bytes;
         }
     }
+    let active = session::list(home, None)?;
+    for row in &active {
+        let dir = home.join("rust-sessions").join(&row.id);
+        let outputs = dir.join("outputs");
+        if row.updated >= cutoff || !outputs.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let lock = session::private_file(&dir.join("session.lock"), false)?;
+        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            continue;
+        }
+        total += collect_path(&outputs, dry)?;
+    }
+    let owners = active
+        .into_iter()
+        .chain(session::trash_list(home)?)
+        .map(|row| freehand_rs::snapshots::store_key(&row.cwd))
+        .collect::<HashSet<_>>();
+    for entry in fs::read_dir(home.join("rust-snapshots"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let parent = entry.path();
+        let git = parent.join("git");
+        if !git.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || was_modified(&git).is_none_or(|time| time >= cutoff)
+        {
+            continue;
+        }
+        let Some(key) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if owners.contains(&key) || key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let marker = parent.join("workspace.json");
+        let valid = match fs::read(&marker) {
+            Ok(raw) => serde_json::from_slice::<PathBuf>(&raw)
+                .is_ok_and(|cwd| freehand_rs::snapshots::store_key(&cwd) == key),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                git.join("config").is_file()
+            }
+            Err(_) => false,
+        };
+        if !valid {
+            continue;
+        }
+        let lock = session::private_file(&parent.join("snapshot.lock"), false)?;
+        if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
+            total += collect_path(&git, dry)?;
+        }
+    }
+    // Current traces live under the session and are collected with it. Pick up old stand-alone trace directories too.
+    let ids = session::list(home, None)?
+        .into_iter()
+        .chain(session::trash_list(home)?)
+        .map(|s| s.id)
+        .collect::<HashSet<_>>();
+    for entry in fs::read_dir(home.join("rust-trace"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|id| !ids.contains(id))
+        {
+            total += collect_path(&entry.path(), dry)?;
+        }
+    }
     println!("{} {total} bytes", if dry { "Would free" } else { "Freed" });
     Ok(())
+}
+
+fn collect_path(path: &Path, dry: bool) -> Result<u64> {
+    let bytes = size(path);
+    if !dry {
+        fs::remove_dir_all(path)?;
+    }
+    println!(
+        "{} {} ({bytes} bytes)",
+        if dry { "Would remove" } else { "Removed" },
+        path.display()
+    );
+    Ok(bytes)
 }
 
 pub fn credential_names(status: &Value) -> Vec<String> {

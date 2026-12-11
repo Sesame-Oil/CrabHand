@@ -34,6 +34,8 @@ let rows = [];
 let workspace = '';
 let switchingProject = false;
 let sending = false;
+let returningDraft = false;
+let returnTried = null;
 let deferredEvents = [];
 let suggestionEnabled = false;
 let titleEnabled = false;
@@ -89,7 +91,7 @@ function add(text, formatted = false) {
 function controls() {
   busy = Object.hasOwn(activeSessions, selected);
   steerable = activeSessions[selected]?.steerable === true;
-  const enabled = !(snapshotBusy || pendingFiles || changingSession || sending || switchingProject);
+  const enabled = !(snapshotBusy || pendingFiles || changingSession || sending || switchingProject || returningDraft);
   $('send').disabled = !enabled || (busy && (!steerable || pictures.length > 0));
   $('send').textContent = busy ? 'Send steering message' : 'Run';
   $('queue').hidden = !busy;
@@ -144,6 +146,13 @@ function fillSuggestion() {
   return true;
 }
 $('suggestion').onclick = () => task.focus();
+function mergeDraft(text, images = []) {
+  if (text) task.value = [text, task.value].filter(Boolean).join('\n\n');
+  pictures = [...images, ...pictures];
+  renderAttachments();
+  editedDraft();
+  controls();
+}
 function renderAttachments() {
   attachmentList.replaceChildren(...pictures.map((file, i) => button((file.name || 'Image') + ' · Remove', () => {
     pictures.splice(i, 1); renderAttachments(); editedDraft(); controls();
@@ -248,6 +257,33 @@ function onEvent(e) {
   if (e.type === 'result' && e.error) add(e.error);
   if (e.type === 'result' && e.status === 'done') auxiliary(e.session).catch(() => {});
 }
+async function returnQueuedDraft() {
+  if (returningDraft || sending || changingSession || switchingProject || pendingFiles || !selected) return;
+  const id = selected, place = workspace;
+  const draft = draftData();
+  const key = JSON.stringify([id, draft.text.length, draft.images.length]);
+  if (key === returnTried) return;
+  returningDraft = true;
+  controls();
+  task.readOnly = true;
+  try {
+    await window.freehandSaveDrafts();
+    if (id !== selected || place !== workspace) return;
+    const result = await api('/api/queue/return', 'POST', draft, place);
+    if (result.claimed && id === selected && place === workspace) {
+      task.value = result.draft.text;
+      pictures = result.draft.images;
+      renderAttachments();
+    }
+  } catch (error) {
+    returnTried = key;
+    add(error.message);
+  } finally {
+    task.readOnly = false;
+    returningDraft = false;
+    controls();
+  }
+}
 async function poll() {
   const place = workspace;
   try {
@@ -276,6 +312,8 @@ async function poll() {
       renderAttachments(); editedDraft(); controls();
     })));
     controls();
+    if (next.returned?.includes(selected)) await returnQueuedDraft();
+    else returnTried = null;
     const row = rows.find(row => row.id === selected);
     if (row && !busy && document.hasFocus() && row.calls && marked.get(row.id) !== row.calls
         && (['done', 'error', 'context_full'].includes(row.status) || row.status.startsWith('stopped_'))) {
@@ -312,7 +350,7 @@ async function stream() {
   } finally { setTimeout(stream, 1000); }
 }
 async function submit(pending, queued = false) {
-  if (sending || pendingFiles || changingSession || switchingProject) return;
+  if (sending || pendingFiles || changingSession || switchingProject || returningDraft) return;
   sending = true;
   controls();
   try {
@@ -476,6 +514,12 @@ async function search(trash) {
         if (trash) await sessionAction('restore', { session: row.id });
         await switchSession(row.id);
       }));
+      if (trash) item.append(button('Permanently delete…', async () => {
+        const title = window.prompt('Type the session ID to permanently delete: ' + row.id);
+        if (title === null) return;
+        await sessionAction('purge', { session: row.id, title });
+        await update();
+      }));
       if (row.snippet) item.append(' ' + row.snippet);
       return item;
     }));
@@ -531,16 +575,20 @@ async function rewindPanel() {
     files.replaceChildren();
     const id = snapshot.value;
     if (!id) return;
-    const { paths } = await action('snapshot-paths', { title: id });
+    const { files: preview } = await action('snapshot-paths', { title: id });
     if (id !== snapshot.value || !current()) return;
-    for (const path of paths) {
+    for (const { path, conflict, keeps_edits, blocked } of preview) {
       const row = document.createElement('label');
       const check = document.createElement('input');
       check.type = 'checkbox';
-      check.checked = true;
-      chosen.add(path);
+      check.disabled = blocked;
+      check.checked = !blocked;
+      if (!blocked) chosen.add(path);
+      check.dataset.conflict = conflict;
+      check.value = path;
       check.onchange = () => { if (check.checked) chosen.add(path); else chosen.delete(path); };
-      row.append(check, path);
+      row.append(check, path + (blocked ? ' · Cannot restore this path' : conflict ? ' · Overwrites your changes'
+        : keeps_edits ? ' · Keeps your changes' : ''));
       files.append(row, document.createElement('br'));
     }
   }
@@ -559,11 +607,21 @@ async function rewindPanel() {
     if (!current()) return;
     if (what !== 'code' && turn.value === '') throw Error('Choose a conversation turn');
     if (what !== 'conversation' && (!snapshot.value || !chosen.size)) throw Error('Choose at least one file');
-    if (!window.confirm('Rewind the selected changes?')) return;
+    const forcePaths = what === 'conversation' ? []
+      : [...files.querySelectorAll('[data-conflict="true"]:checked')].map(check => check.value);
+    const warning = forcePaths.length ? 'Restore anyway? Your overlapping edits will be replaced, with a recovery copy.'
+      : 'Rewind the selected changes?';
+    if (!window.confirm(warning)) return;
     await window.freehandSaveDrafts();
     if (!current()) return;
-    await action('rewind', { what, turn: Number(turn.value), title: snapshot.value || null, paths: [...chosen] });
+    const rewound = await action('rewind', { what, turn: Number(turn.value), title: snapshot.value || null,
+      paths: [...chosen], force_paths: forcePaths });
     await refresh();
+    if (current() && (rewound.text || rewound.images?.length)) {
+      mergeDraft(rewound.text, rewound.images);
+      await window.freehandSaveDrafts();
+      task.focus();
+    }
   }
   panel.replaceChildren(turn, snapshot, files, button('Preview selected snapshot', async () => {
     if (!snapshot.value) throw Error('Choose a file snapshot');
@@ -572,7 +630,11 @@ async function rewindPanel() {
     detail.innerHTML = diffHtml(result.patch);
     files.append(detail);
   }), ...[['Conversation only', 'conversation'], ['Files only', 'code'], ['Conversation and files', 'both']]
-    .map(([label, what]) => button(label, () => restore(what))));
+    .map(([label, what]) => button(label, () => restore(what))), button('Fork after this turn', async () => {
+    if (!current() || turn.value === '') return;
+    const fork = await action('fork', { turn: Number(turn.value) });
+    if (current()) await switchSession(fork.id);
+  }));
   if (info.recover_conversation) panel.append(button('Put conversation back', async () => {
     await window.freehandSaveDrafts();
     if (!current()) return;
@@ -632,6 +694,201 @@ $('open-project').onclick = async () => {
 };
 $('no-project').onclick = () => editProject('standalone').then(result => openWorkspace(result.path))
   .catch(e => { status.textContent = e.message; });
+async function workspacePanel() {
+  const { workspaces } = await api('/api/workspaces', 'GET', undefined, '');
+  const list = document.createElement('ul');
+  for (const item of workspaces) {
+    const row = document.createElement('li');
+    const size = `${item.files} files · ${item.bytes.toLocaleString()} bytes`;
+    row.append(pre(`${item.path}\n${size}${item.truncated ? ' (partial)' : ''}`));
+    if (item.owners.length) row.append(pre(item.owners.map(owner =>
+      (owner.trash ? 'Trash · ' : '') + (owner.title || owner.id) + ' · ' + owner.id).join('\n')));
+    const change = async (action, destination) => {
+      const operation = action === 'move' ? 'moving files' : 'workspace removal';
+      const confirm = window.prompt(`Type ${item.id} to confirm ${operation}`);
+      if (confirm === null) return;
+      const done = await api('/api/workspaces', 'POST', { action, id: item.id, confirm, destination }, '');
+      if (action === 'move') await openWorkspace(done.path);
+      else if (workspace === item.path) await openWorkspace('', false);
+      await projects();
+      await workbench('workspaces');
+    };
+    if (!item.owners.length) row.append(button('Remove orphan workspace…', () => change('remove')));
+    if (item.owners.length <= 1 && !item.owners.some(owner => owner.trash)) {
+      row.append(button('Move files to new project…', () => {
+        const dest = window.prompt('Absolute path for the new project (must not exist)');
+        if (dest?.trim()) return change('move', dest.trim());
+      }));
+    }
+    list.append(row);
+  }
+  panel.replaceChildren(pre('Standalone workspaces'), list);
+}
+
+async function scriptPanel() {
+  const place = workspace;
+  const endpoint = '/api/workbench/scripts';
+  const { items } = await api(endpoint);
+  if (place !== workspace) return;
+  const list = document.createElement('div');
+  const actions = document.createElement('div');
+  const edits = [];
+  const add = (item = {}) => {
+    const row = document.createElement('div');
+    const name = field('Name', item.name || '');
+    const command = field('Command', item.command || '');
+    const edit = { name: name.input, command: command.input, setup: Boolean(item.setup), row };
+    edits.push(edit);
+    row.append(name.wrap, command.wrap, button('Remove script', () => row.remove()));
+    list.append(row);
+  };
+  items.forEach(add);
+  actions.append(...items.map((item, script) => button('Run ' + item.name, async () => {
+    if (place !== workspace) return;
+    const terminal = await api('/api/workbench/terminals', 'POST',
+      { action: 'start', script, text: item.command }, place);
+    if (place === workspace) await terminalPanel(terminal.id);
+  })), button('Add script', () => add()), button('Save scripts', async () => {
+    if (place !== workspace) return;
+    const items = edits.filter(row => row.row.isConnected).map(row => ({
+      name: row.name.value, command: row.command.value, setup: row.setup,
+    }));
+    await api(endpoint, 'POST', { items }, place);
+    await scriptPanel();
+  }));
+  panel.replaceChildren(pre('Project scripts only run when you choose Run.'), list, actions);
+}
+
+async function compactionPanel() {
+  const place = workspace, id = selected;
+  const global = await api('/api/settings');
+  const saved = id ? await sessionAction('compaction') : {};
+  if (place !== workspace || id !== selected) return;
+  const target = document.createElement('select');
+  target.setAttribute('aria-label', 'Context settings target');
+  target.append(new Option('Default for new sessions', 'global'));
+  if (id) { target.append(new Option('This session', 'session')); target.value = 'session'; }
+  const form = document.createElement('section');
+  const fields = [['Start at (tokens)', 'threshold_tokens'], ['Headroom (tokens)', 'reserve_tokens'],
+    ['Keep recent (tokens)', 'keep_recent_tokens']];
+  const draw = () => {
+    const data = (target.value === 'session' ? saved.compaction : global.compaction) || {};
+    const enabled = field('Fixed-threshold compaction', '', 'checkbox');
+    enabled.input.checked = data.enabled === true;
+    const sizes = fields.map(([label, key]) => {
+      const item = field(label, data[key] ?? '', 'number');
+      item.input.min = 1; return item;
+    });
+    const overrides = document.createElement('textarea');
+    overrides.setAttribute('aria-label', 'Per-model compaction overrides');
+    overrides.value = JSON.stringify(data.model_overrides || {}, null, 2);
+    form.replaceChildren(enabled.wrap, ...sizes.map(item => item.wrap), pre('Model overrides (JSON)'), overrides,
+      button('Save context settings', async () => {
+        if (place !== workspace || id !== selected) return;
+        const compaction = { enabled: enabled.input.checked, model_overrides: JSON.parse(overrides.value) };
+        fields.forEach(([, key], i) => {
+          compaction[key] = sizes[i].input.value ? Number(sizes[i].input.value) : null;
+        });
+        if (target.value === 'session') {
+          await sessionAction('compaction', { compaction });
+          saved.compaction = compaction;
+        } else {
+          await api('/api/settings', 'POST', { key: 'compaction', value: compaction });
+          global.compaction = compaction;
+        }
+        status.textContent = 'Context settings saved';
+      }));
+  };
+  target.onchange = draw;
+  panel.replaceChildren(target, form);
+  draw();
+}
+
+const shortcutDefaults = { new: 'Mod+N', switcher: 'Mod+K', settings: 'Mod+,', files: 'Alt+1',
+  git: 'Alt+2', terminal: 'Alt+3', tasks: 'Alt+4', health: 'Alt+5' };
+let webShortcuts = { ...shortcutDefaults };
+let modelPreferences = {};
+function shortcutsPanel() {
+  const entries = Object.keys(shortcutDefaults).map(key => [key, field(key, webShortcuts[key])]);
+  panel.replaceChildren(pre('Use Mod for Ctrl on Windows/Linux or Command on macOS. Example: Mod+Shift+K.'),
+    ...entries.map(([, item]) => item.wrap), button('Restore defaults', () => {
+      for (const [key, item] of entries) item.input.value = shortcutDefaults[key];
+    }), button('Save shortcuts', async () => {
+      const keys = Object.fromEntries(entries.map(([key, item]) => [key, item.input.value.trim()]));
+      await api('/api/settings', 'POST', { key: 'rust_web_shortcuts', value: keys });
+      await window.freehandDesktop?.setShortcuts(keys);
+      webShortcuts = keys;
+      status.textContent = 'Shortcuts saved';
+    }));
+}
+
+async function saveModelPreference(connection, model, favorite) {
+  const state = modelPreferences[connection] || { recent: [], favorites: [] };
+  if (favorite) state.favorites = state.favorites.includes(model) ? state.favorites.filter(id => id !== model)
+    : [model, ...state.favorites].slice(0, 50);
+  else state.recent = [model, ...state.recent.filter(id => id !== model)].slice(0, 20);
+  const value = { ...modelPreferences, [connection]: state };
+  await api('/api/settings', 'POST', { key: 'rust_model_preferences', value });
+  modelPreferences[connection] = state;
+}
+
+async function modelPanel() {
+  const place = workspace, id = selected;
+  const [{ connections, active }, settings] = await Promise.all([api('/api/connections'), api('/api/settings')]);
+  if (id !== selected || place !== workspace) return;
+  const profiles = document.createElement('select');
+  profiles.setAttribute('aria-label', 'Model connection');
+  profiles.append(new Option('Default connection', ''), ...connections.map(row => new Option(row.name, row.id)));
+  profiles.value = active || '';
+  const filter = field('Find or enter a model');
+  const list = document.createElement('section');
+  let extra = [];
+  const choose = async (model, connection = profiles.value) => {
+    if (!model.trim() || place !== workspace || id !== selected) return;
+    if (id) await sessionAction('model', { model, connection: connection || undefined });
+    else {
+      if (connection) await api('/api/connections', 'POST', { operation: 'activate', id: connection });
+      await api('/api/settings', 'POST', { key: 'model', value: model });
+    }
+    await saveModelPreference(connection, model, false);
+    status.textContent = 'Using ' + model;
+    draw();
+  };
+  const draw = () => {
+    const connection = profiles.value;
+    const preferences = modelPreferences[connection] || { favorites: [], recent: [] };
+    const profile = connections.find(row => row.id === connection);
+    const seen = new Set();
+    list.replaceChildren();
+    const current = profile?.config?.model || (!connection || connection === active ? settings.model : '');
+    const all = [...(profile?.models || []), ...(current ? [current] : []), ...extra];
+    for (const [title, models] of [['Favorites', preferences.favorites], ['Recent', preferences.recent],
+      ['All models', all]]) {
+      const filtered = [...new Set(models)].filter(model => !seen.has(model)
+        && model.toLowerCase().includes(filter.input.value.toLowerCase())).slice(0, 100);
+      if (!filtered.length) continue;
+      const heading = document.createElement('h3'); heading.textContent = title; list.append(heading);
+      for (const model of filtered) {
+        seen.add(model);
+        const row = document.createElement('div');
+        row.append(button(model, () => choose(model, connection)), button(preferences.favorites.includes(model)
+          ? 'Remove favorite' : 'Star', async () => { await saveModelPreference(connection, model, true); draw(); }));
+        list.append(row);
+      }
+    }
+  };
+  profiles.onchange = () => { extra = []; draw(); };
+  filter.input.oninput = draw;
+  panel.replaceChildren(profiles, filter.wrap, button('Use typed model', () => choose(filter.input.value.trim())),
+    button('Load available models', async () => {
+      const connection = profiles.value;
+      const result = await api('/api/models?connection=' + pathQuery(connection));
+      if (profiles.value !== connection) return;
+      extra = result.models.map(row => row.slug); draw();
+    }), list);
+  draw();
+}
+
 async function settings() {
   const data = await api('/api/settings');
   panel.replaceChildren();
@@ -679,7 +936,9 @@ async function settings() {
     if (selected) await sessionAction('model', { model: model.value });
     else await set('model', model.value);
   }));
-  panel.append(button('Connections', connectionsPanel));
+  panel.append(button('Connections', connectionsPanel), button('Model favorites and recent', modelPanel),
+    button('Context settings', compactionPanel), button('Keyboard shortcuts', shortcutsPanel),
+    button('Workspaces and storage', workspacePanel), button('Project scripts', scriptPanel));
   panel.append(button(data.trusted ? 'Stop trusting project instructions' : 'Trust project instructions', async () => {
     await api('/api/trust', 'POST', { trusted: !data.trusted }); await settings();
   }));
@@ -932,14 +1191,19 @@ async function gitPanel() {
     description.setAttribute('aria-label', 'Pull request description');
     description.placeholder = 'Pull request description';
     description.maxLength = 20000;
+    const message = field('Commit all changes first (optional commit message)');
+    message.input.maxLength = 10000;
     const create = button('Create on GitHub', async () => {
-      if (place !== workspace || !window.confirm('Create a pull request and push this branch if needed?')) return;
+      const confirm = message.input.value.trim() ? 'Commit all changes, push the branch and create a pull request?'
+        : 'Create a pull request and push this branch if needed?';
+      if (place !== workspace || !window.confirm(confirm)) return;
       create.disabled = true;
       try {
-        await pullRequest('create-pr', { title: title.input.value, body: description.value, confirm: true });
+        await pullRequest('create-pr', { title: title.input.value, body: description.value,
+          message: message.input.value, confirm: true });
       } finally { create.disabled = false; }
     });
-    output.replaceChildren(title.wrap, description, create);
+    output.replaceChildren(title.wrap, description, message.wrap, create);
     title.input.focus();
   };
   const setRemote = async action => {
@@ -1273,6 +1537,7 @@ async function workbench(action, path = '') {
       await search(action === 'trash');
     } else if (action === 'settings') await settings();
     else if (action === 'manage') await manage();
+    else if (action === 'workspaces') await workspacePanel();
     else if (action === 'tools') await toolsPanel();
     else if (action === 'usage') await usage();
     else if (action === 'preview') webPreview();
@@ -1300,16 +1565,24 @@ window.freehandDesktop?.onCommand((command, value) => {
 });
 api('/api/settings').then(data => {
   theme(data.web_theme || 'system');
+  webShortcuts = { ...shortcutDefaults, ...(data.rust_web_shortcuts || {}) };
+  modelPreferences = data.rust_model_preferences || {};
+  if (data.rust_web_shortcuts) window.freehandDesktop?.setShortcuts(webShortcuts).catch(() => {});
   suggestionEnabled = data.next_question === true;
   titleEnabled = data.session_titles === 'auto';
 }).catch(() => {});
 document.addEventListener('keydown', e => {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-    e.preventDefault(); workbench('search');
-  }
+  if (e.isComposing || e.defaultPrevented) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
-    e.preventDefault(); conversationSearch();
+    e.preventDefault(); conversationSearch(); return;
   }
+  const chord = (e.metaKey || e.ctrlKey ? 'Mod+' : '') + (e.altKey ? 'Alt+' : '')
+    + (e.shiftKey ? 'Shift+' : '') + e.key.toUpperCase();
+  const command = Object.keys(webShortcuts).find(key => webShortcuts[key] === chord);
+  if (!command || e.repeat) return;
+  e.preventDefault();
+  if (command === 'new') switchSession('').then(() => task.focus()).catch(e => { status.textContent = e.message; });
+  else workbench(command === 'switcher' ? 'search' : command);
 });
 async function restoreView() {
   const catalog = await projects();

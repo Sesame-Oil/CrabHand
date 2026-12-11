@@ -52,8 +52,10 @@ freehand-rs worktree new feature/example --base main
 
 The browser URL grants access to the agent. An interactive terminal opens an editable full-screen composer with
 scrollback, command history, Tab completion and Ctrl+C cancellation. Press Ctrl+G to edit your draft in `$VISUAL`
-(or `$EDITOR`) without sending it. Up and Down browse history and return to your unsent draft. Use `--line` for
-the line prompt and `/help` to list commands.
+(or `$EDITOR`) without sending it. Up and Down browse history and return to your unsent draft; Ctrl+R searches
+it, Ctrl+F searches visible scrollback, and Alt+P picks a model. Ctrl+V attaches a clipboard image on macOS and
+on Linux with `wl-paste` or `xclip`. Between turns, `!` runs a command and shares its output with the next model
+request; `!!` runs it locally without sharing. Use `--line` for the line prompt and `/help` to list commands.
 
 ## What is implemented
 
@@ -61,7 +63,11 @@ the line prompt and `/help` to list commands.
   provide multiple projects, standalone workspaces, per-session drafts, image attachments, search, session actions,
   concurrent sessions, an inbox, Git controls, file previews, local file actions, integrated Unix terminals,
   connection profiles, MCP settings and skill editing. The usage panel can read ChatGPT plan limits from Codex CLI.
-  The Electron shell can [bundle the Rust backend](../desktop/README.md#use-the-rust-backend).
+  The Electron shell can [bundle the Rust backend](../desktop/README.md#use-the-rust-backend). Settings include
+  per-connection model favorites and recents, keyboard shortcuts, context budgets, project scripts, and standalone
+  workspace storage and owners. A confirmed move promotes an unshared standalone workspace to an unused folder on
+  the same filesystem; the original conversation keeps its working directory. Unstarted follow-ups return to the
+  draft after a stopped or failed web turn while the service is running.
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   live response deltas, provider-specific reasoning settings, image attachments, and tool call results.
 - GitHub Copilot via the optional official SDK adapter. Install the [Copilot extra](../docs/copilot.md), point
@@ -79,8 +85,9 @@ the line prompt and `/help` to list commands.
 - ChatGPT sign-in with browser OAuth/PKCE and token refresh, hosted API-key presets, gateways and model catalog sync.
 - Rust session list, continue, retry, rename, fork, Markdown/HTML export and trash recovery. CLI utilities include
   `trace --request/--verify`, `stats --days/--by-model`, `doctor`, `check`, `gc`, and `update`.
+  `gc --dry-run` previews expired Trash, old tool output files and snapshot stores no session still owns.
   You can change providers in a Rust session while keeping its messages and tool results.
-- ACP v1 over stdio: create and load sessions, replay messages and tool results, send text, images and embedded
+- ACP v1 over stdio: create and load sessions, replay archived messages and tool results, send text, images and embedded
   resources, and cancel a running prompt. On Unix, editor-provided stdio and streamable HTTP MCP servers are
   reachable via `freehand-rs mcp` from Bash during the active turn. The editor session reuses connections in memory.
   Sign in from the CLI before using an editor that needs credentials.
@@ -97,7 +104,8 @@ the line prompt and `/help` to list commands.
   In the web Git panel, review staged, unstaged or untracked files individually, stage or unstage selections and
   discard tracked working-tree changes without changing the index. Review feedback goes into the unsent draft.
   **Create pull request** uses the current GitHub branch and a signed-in GitHub CLI (`gh`). After confirmation it
-  pushes the branch if needed, without force, and opens a new PR using your title and body (or commit details).
+  can commit all changes if you enter a commit message, push the tracked branch if needed without force, and
+  create a PR using your title and body (or commit details). The remote branch can have a different name.
   Without `gh` it returns a compare link instead. **Prepare pull request** only builds a compare link for an
   already pushed branch.
 - Opt-in file snapshots: `--snapshots` or `"snapshots": true` in config records changes around turns that run Bash.
@@ -107,8 +115,10 @@ the line prompt and `/help` to list commands.
   to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude
   ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
   The web rewind panel can take back selected files or conversation turns, including archived turns. Rewinding
-  into an archive removes later turns and their summaries from the model context. **Put conversation back**
-  restores the original conversation and archive chain if the conversation has not changed since the rewind.
+  into an archive removes later turns and their summaries from the model context, and returns the selected message
+  and its images to the draft. Overlapping edits are marked before restore; force applies only to the selected
+  conflicting paths, with a recovery copy. **Put conversation back** restores the prior archive chain if there
+  have been no new messages. **Fork after this turn** creates a new conversation with its earlier checkpoints.
 - Manual context management: `context info` estimates the input size, `context trim --keep-turns N` archives older
   messages at safe turn boundaries, and `context restore ARCHIVE` restores that archive if no new messages were added.
   Set `"compaction": {"enabled": true, "threshold_tokens": N}` to request summaries at a fixed threshold. The runtime
