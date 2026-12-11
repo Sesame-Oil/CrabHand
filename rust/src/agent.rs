@@ -1,3 +1,4 @@
+pub use crate::tool::UserShell;
 use crate::{
     auth::{Kind, Store},
     context, hooks, instructions, progress,
@@ -111,24 +112,52 @@ impl Steering {
     }
 }
 
+#[derive(Default)]
+struct TurnSnapshot {
+    ready: Option<tokio::task::JoinHandle<Result<Pending>>>,
+    pending: Option<Pending>,
+}
+
+impl TurnSnapshot {
+    async fn wait(&mut self, event: &mut impl FnMut(Value)) {
+        if let Some(ready) = &mut self.ready {
+            match ready.await {
+                Ok(Ok(pending)) => self.pending = Some(pending),
+                Ok(Err(error)) => {
+                    event(json!({"type":"snapshot_error","message":error.to_string()}))
+                }
+                Err(error) => event(json!({"type":"snapshot_error","message":error.to_string()})),
+            }
+            self.ready = None;
+        }
+    }
+}
+
+impl Drop for TurnSnapshot {
+    fn drop(&mut self) {
+        if let Some(task) = &self.ready {
+            task.abort();
+        }
+    }
+}
+
 impl Agent {
+    pub fn shell_note(command: &str, result: &str) -> String {
+        format!("[harness] The user ran this shell command:\n{command}\n\n{result}")
+    }
+
+    pub fn record_shell(&mut self, note: &str) -> Result<()> {
+        self.session.reload_items()?;
+        self.session
+            .items
+            .push(provider::note(self.session.config.provider, note));
+        self.session.save()
+    }
+
     pub async fn shell(&mut self, command: &str, share: bool) -> Result<String> {
-        let logs = self.session.dir.join("outputs");
-        private_dir(&logs)?;
-        let path = logs.join(format!("shell-{}.txt", uuid::Uuid::new_v4().simple()));
-        let call = provider::ToolCall {
-            id: "user-shell".into(),
-            name: "bash".into(),
-            args: json!({"command":command}),
-        };
-        let result = tool::run(&call, &self.session, &path, |_| {}).await;
+        let result = UserShell::new(&self.session).run(command, |_| {}).await?;
         if share {
-            self.session.reload_items()?;
-            let note = format!("[harness] The user ran this shell command:\n{command}\n\n{result}");
-            self.session
-                .items
-                .push(provider::note(self.session.config.provider, &note));
-            self.session.save()?;
+            self.record_shell(&Self::shell_note(command, &result))?;
         }
         Ok(result)
     }
@@ -204,6 +233,13 @@ impl Agent {
         });
         provider::repair(cfg.provider, &mut self.session.items);
         let first = self.session.items.is_empty() && self.session.info.calls == 0;
+        let label = input
+            .as_ref()
+            .map(|(text, _)| text.lines().next().unwrap_or(text))
+            .unwrap_or("retry")
+            .chars()
+            .take(100)
+            .collect::<String>();
         if let Some((text, mut user)) = input {
             if first {
                 let context = instructions::context_block(
@@ -233,10 +269,37 @@ impl Agent {
                 json!({"type":"context_edit","before":before,"after":after,"when":"between turns"}),
             );
         }
+        let lease = match snapshots::TurnLease::start(&self.session) {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                if cfg.snapshots {
+                    event(json!({"type":"snapshot_error",
+                            "message":format!("Could not prepare file checkpoint: {error}")}));
+                }
+                None
+            }
+        };
         if first {
             hooks::run(&self.session, "on_session_start", Value::Null).await;
         }
-        let mut snapshot = None;
+        let mut snapshot = TurnSnapshot::default();
+        if cfg.snapshots
+            && let Some(lease) = &lease
+        {
+            let checkpoint = lease
+                .reliable()
+                .and_then(|()| Pending::prepare(&self.session, &label));
+            match checkpoint {
+                Ok(prepare) => {
+                    snapshot.ready = Some(tokio::spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(40), prepare)
+                            .await
+                            .context("file checkpoint timed out")?
+                    }))
+                }
+                Err(error) => event(json!({"type":"snapshot_error","message":error.to_string()})),
+            }
+        }
         let result = tokio::select! {
             result = self.turn(&mut event, &mut snapshot, &mut steering) => result,
             interrupted = cancelled => match interrupted {
@@ -245,15 +308,22 @@ impl Agent {
             },
         };
         steering.close();
-        if let Some(snapshot) = snapshot {
-            match tokio::time::timeout(Duration::from_secs(40), snapshot.finish(&self.session))
-                .await
+        snapshot.wait(&mut event).await;
+        if let Some(snapshot) = snapshot.pending.take() {
+            match tokio::time::timeout(
+                Duration::from_secs(40),
+                snapshot.finish_turn(&self.session, lease.as_ref()),
+            )
+            .await
             {
                 Ok(Ok(Some(id))) => event(json!({"type":"snapshot", "id":id})),
                 Ok(Ok(None)) => (),
-                _ => event(
-                    json!({"type":"snapshot_error", "message":"Could not finish turn snapshot"}),
-                ),
+                Ok(Err(error)) => {
+                    event(json!({"type":"snapshot_error", "message":error.to_string()}))
+                }
+                Err(_) => {
+                    event(json!({"type":"snapshot_error", "message":"File checkpoint timed out"}))
+                }
             }
         }
         let api_error = result
@@ -303,10 +373,9 @@ impl Agent {
     async fn turn(
         &mut self,
         event: &mut impl FnMut(Value),
-        snapshot: &mut Option<Pending>,
+        snapshot: &mut TurnSnapshot,
         steering: &mut Steering,
     ) -> Result<String> {
-        let mut checked_snapshot = false;
         let cfg = self.session.config.clone();
         let logs = self.session.dir.join("outputs");
         let mut text = String::new();
@@ -375,7 +444,7 @@ impl Agent {
                 }
                 event(
                     json!({"type":"retry","layer":"empty","reason":"the model sent an empty reply",
-                    "wait_s":0.2,"retry_at":now()+0.2,"attempt":empty_replies,"max_retries":2}),
+                    "wait_s":0.2,"retry_at":now()+0.2,"attempt":empty_replies,"max_retries":2,"status":null}),
                 );
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
@@ -394,25 +463,12 @@ impl Agent {
             self.session.items.extend(reply.items);
             self.session.save()?;
             for (index, call) in reply.calls.iter().enumerate() {
-                if cfg.snapshots && !checked_snapshot && call.name == "bash" {
-                    checked_snapshot = true;
-                    let label = self.session.info.title.as_deref().unwrap_or("turn");
-                    match tokio::time::timeout(
-                        Duration::from_secs(40),
-                        snapshots::Pending::start(&self.session, label),
-                    )
-                    .await
-                    {
-                        Ok(Ok(checkpoint)) => *snapshot = Some(checkpoint),
-                        Ok(Err(error)) => {
-                            return Err(error)
-                                .context("could not start turn snapshot; Bash was not run");
-                        }
-                        Err(_) => bail!("starting the turn snapshot timed out; Bash was not run"),
-                    }
+                if call.name == "bash" {
+                    snapshot.wait(event).await;
                 }
                 private_dir(&logs)?;
                 let path = logs.join(format!("{turn}-{}.txt", index + 1));
+                self.session.info.tool_calls += 1;
                 event(json!({"type":"tool_start", "name":call.name, "args":call.args}));
                 let result = tool::run(call, &self.session, &path, |text| {
                     event(json!({"type":"tool_output","text":text}))
@@ -607,6 +663,10 @@ impl Agent {
                 result["type"] = json!("compaction");
                 result["reason"] = json!(reason);
                 result["tokens_before"] = json!(before);
+                result["estimated_tokens_after"] = result["estimated_input_tokens"].clone();
+                result["old_items"] = json!(original.len());
+                result["new_items"] = json!(self.session.items.len());
+                result["fallback"] = json!(!options.enabled);
                 event(result);
                 Ok(true)
             }
@@ -786,7 +846,8 @@ impl Agent {
                         self.session.save()?;
                         event(
                             json!({"type":"retry", "layer":"usage_limit", "reason":"ChatGPT plan usage limit reached",
-                            "wait_s":wait.seconds, "retry_at":now()+wait.seconds, "scheduled":wait.scheduled, "attempt":usage_retries}),
+                            "wait_s":wait.seconds, "retry_at":now()+wait.seconds, "scheduled":wait.scheduled,
+                            "attempt":usage_retries,"status":429}),
                         );
                         tokio::time::sleep(Duration::from_secs_f64(wait.seconds)).await;
                         usage_waited += wait.seconds;
@@ -871,7 +932,9 @@ impl Agent {
             *used = used.saturating_add(1);
             event(
                 json!({"type":"retry", "layer":layer, "reason":error.to_string(), "wait_s":wait,
-                "retry_at":now()+wait,"attempt":*used,"max_retries":limit}),
+                "retry_at":now()+wait,"attempt":*used,"max_retries":limit,
+                "status":error.downcast_ref::<ApiError>().map(|api| api.status),
+                "waiting_for_network":layer=="connection"}),
             );
             tokio::time::sleep(Duration::from_secs_f64(wait)).await;
             total_waited += wait;

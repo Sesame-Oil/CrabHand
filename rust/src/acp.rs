@@ -470,7 +470,15 @@ impl Server {
             if selected.id != sid || selected.cwd != cwd {
                 return Err(RpcError(-32602, "Session or cwd does not match"));
             }
-            Session::open(&self.home, selected).map_err(|_| BUSY)?
+            let mut session = Session::open(&self.home, selected).map_err(|_| BUSY)?;
+            session.config.snapshots = self
+                .overrides
+                .snapshots
+                .or(config::settings(&self.home)
+                    .map_err(|_| INTERNAL)?
+                    .snapshots)
+                .unwrap_or(true);
+            session
         } else {
             if self.sessions.len() >= 64 {
                 return Err(RpcError(-32001, "Too many open sessions"));

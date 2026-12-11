@@ -908,7 +908,7 @@ async function settings() {
   choose('Effort', 'reasoning_effort', ['none', 'low', 'medium', 'high', 'xhigh', 'max'], data.reasoning_effort);
   for (const [label, key, fallback] of [
     ['Progress updates', 'progress_updates', true], ['Auto resume after plan limit', 'auto_resume_usage_limit', true],
-    ['File snapshots', 'snapshots', false], ['Next question (one additional model request)', 'next_question', false],
+    ['File snapshots', 'snapshots', true], ['Next question (one additional model request)', 'next_question', false],
     ['Automatic session titles (one additional model request)', 'session_titles', false],
   ]) {
     const wrapper = document.createElement('label');

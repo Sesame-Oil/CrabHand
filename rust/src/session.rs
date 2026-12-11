@@ -84,6 +84,8 @@ pub struct Info {
     pub updated: f64,
     pub status: String,
     pub calls: usize,
+    #[serde(default)]
+    pub tool_calls: usize,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub title_set_by_user: bool,
@@ -240,6 +242,7 @@ impl Session {
             updated: now(),
             status: "idle".into(),
             calls: 0,
+            tool_calls: 0,
             title: None,
             title_set_by_user: false,
             unfinished: false,

@@ -315,6 +315,32 @@ fn native_sessions_can_be_forked_exported_and_recovered() {
     let original = event["id"].as_str().unwrap();
     assert!(run(&["trace", "--verify", original]).contains("Verified 1 requests"));
     assert!(run(&["trace", "--request", "1", original]).contains("\"input\""));
+    let branch = server(
+        "/v1/responses",
+        vec![(
+            "200 OK",
+            "text/event-stream",
+            responses(message("on branch")),
+        )],
+    );
+    let forked = run(&[
+        "--api-base",
+        &branch.url,
+        "-c",
+        "--fork",
+        "-p",
+        "branch message",
+        "--json",
+    ]);
+    let forked: Value = serde_json::from_str(forked.lines().next().unwrap()).unwrap();
+    assert_ne!(forked["id"], original);
+    assert_eq!(forked["resumed"], true);
+    assert!(
+        branch.task.join().unwrap()[0]["input"]
+            .to_string()
+            .contains("unsafe")
+    );
+    assert!(!run(&["sessions", "export", original]).contains("branch message"));
     let copy = run(&["sessions", "fork", original]);
     let copy = copy.trim();
     assert_ne!(original, copy);
@@ -652,13 +678,32 @@ fn responses_retry_does_not_repeat_a_tool_and_can_continue_session() {
         .collect();
     assert!(events.iter().any(|event| event["type"] == "retry"));
     assert_eq!(events.last().unwrap()["summary"], "completed");
-    let out = cmd(root).args(["-c", "-p", "what next?"]).output().unwrap();
+    assert!(!events.iter().any(|event| event["type"] == "snapshot"));
+    let tool = events
+        .iter()
+        .find(|event| event["type"] == "tool_end")
+        .unwrap();
+    assert_eq!(tool["name"], "bash");
+    assert!(tool.get("args").is_none());
+    let retry = events
+        .iter()
+        .find(|event| event["type"] == "retry")
+        .unwrap();
+    assert_eq!(retry["status"], 429);
+    let out = cmd(root)
+        .args(["-c", "-p", "what next?", "--json"])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(out.stdout, b"continued\n");
+    let output = String::from_utf8(out.stdout).unwrap();
+    let summary: Value = serde_json::from_str(output.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["summary"], "continued");
+    assert_eq!(summary["usage"]["tool_calls"], 1);
+    assert_eq!(summary["usage"]["model_calls"], 3);
     assert_eq!(
         std::fs::read_to_string(root.join("count.txt")).unwrap(),
         "once\n"
@@ -810,7 +855,6 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
             &mock.url,
             "--auth",
             "none",
-            "--snapshots",
             "web",
             "--no-browser",
         ])
@@ -2030,14 +2074,29 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     };
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("sample image.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-    let mock = server(
-        "/v1/responses",
-        vec![(
+    let (go, wait) = std::sync::mpsc::channel();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let (_, first) = request(&mut conn);
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        reply(
+            &mut conn,
             "200 OK",
             "text/event-stream",
-            responses(message("viewport reply")),
-        )],
-    );
+            &responses(message("viewport reply")),
+        );
+        let (mut conn, _) = listener.accept().unwrap();
+        let (_, next) = request(&mut conn);
+        reply(
+            &mut conn,
+            "200 OK",
+            "text/event-stream",
+            &responses(message("follow-up reply")),
+        );
+        [first, next]
+    });
     let mut master = -1;
     let mut slave = -1;
     let mut size = libc::winsize {
@@ -2087,7 +2146,7 @@ cat 'sample image.png'
         .env("PATH", path)
         .env("VISUAL", r#"sh -c 'printf "from editor\n" >> "$1"' --"#)
         .env("TERM", "xterm")
-        .args(["--api-base", &mock.url, "--auth", "none"])
+        .args(["--api-base", &url, "--auth", "none"])
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave)
@@ -2132,11 +2191,24 @@ cat 'sample image.png'
             || (master.write_all(b"\x16").is_ok()
                 && screen(&mut master, &mut rendered, b"Clipboard image attached")));
     rendered.clear();
-    let answered = attached
+    let running = attached
         && master
             .write_all(b"\x1b[200~from terminal\nwith image \x1b[201~@sam\t\r")
             .is_ok()
+        && screen(&mut master, &mut rendered, b"Starting");
+    rendered.clear();
+    let private = running
+        && master.write_all(b"!!printf private-%s active\r").is_ok()
+        && screen(&mut master, &mut rendered, b"private-active");
+    rendered.clear();
+    let shared = private
+        && master.write_all(b"!printf shared-%s active\r").is_ok()
+        && screen(&mut master, &mut rendered, b"shared-active");
+    rendered.clear();
+    let answered = shared
+        && go.send(()).is_ok()
         && screen(&mut master, &mut rendered, b"viewport reply")
+        && screen(&mut master, &mut rendered, b"follow-up reply")
         && screen(&mut master, &mut rendered, b"Ready");
     rendered.clear();
     let quit = answered
@@ -2167,7 +2239,9 @@ cat 'sample image.png'
         String::from_utf8_lossy(&rendered)
     );
     assert!(screen(&mut master, &mut rendered, b"\x1b[?1049l"));
-    let calls = mock.task.join().unwrap();
+    let calls = task.join().unwrap();
+    assert!(calls[1]["input"].to_string().contains("shared-active"));
+    assert!(!calls[1]["input"].to_string().contains("private-active"));
     assert_eq!(calls[0]["model"], "offline-choice");
     assert!(!calls[0]["input"].to_string().contains("private-local"));
     if cfg!(target_os = "linux") {

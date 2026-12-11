@@ -60,7 +60,7 @@ struct Args {
     /// Open a Rust session by its ID or unique prefix.
     #[arg(long, value_name = "ID", num_args=0..=1, default_missing_value = "")]
     resume: Option<String>,
-    #[arg(long, visible_alias = "fork-session", requires = "resume")]
+    #[arg(long, visible_alias = "fork-session")]
     fork: bool,
     /// Retry the unfinished turn without appending a new prompt.
     #[arg(long, group = "headless")]
@@ -80,9 +80,12 @@ struct Args {
     /// Include this folder's AGENTS.md or CLAUDE.md in model context. Bash is not sandboxed.
     #[arg(long)]
     trust_project: bool,
-    /// Record file snapshots before and after turns that use Bash.
-    #[arg(long)]
+    /// Record file snapshots around turns (on by default in interactive sessions).
+    #[arg(long, conflicts_with = "no_snapshots")]
     snapshots: bool,
+    /// Do not record file snapshots for this invocation.
+    #[arg(long)]
+    no_snapshots: bool,
     #[arg(long)]
     no_auto_resume: bool,
     #[arg(long)]
@@ -414,6 +417,9 @@ fn find_config(home: &Path, cwd: &Path, args: &Args, overrides: Settings) -> Res
         };
         let selected = session::find(home, cwd, id)?;
         let mut s = Session::open(home, selected)?;
+        if overrides.snapshots.is_none() {
+            s.config.snapshots = config::settings(home)?.snapshots.unwrap_or(true);
+        }
         if args.fork {
             s = s.fork_at(s.items.len())?;
         }
@@ -484,12 +490,8 @@ async fn send_turn(
     let was_resumed = !agent.session.items.is_empty();
     let path = agent.session.dir.clone();
     let mut streamed = String::new();
-    let mut tool_calls = 0;
     let result = agent
         .run(input, |mut event| {
-            if event["type"] == "tool_start" {
-                tool_calls += 1;
-            }
             if json_mode {
                 match event["type"].as_str() {
                     Some("session") => {
@@ -514,6 +516,15 @@ async fn send_turn(
                         event = json!({"type":"text","delta":remainder});
                     }
                     Some("model_call") => streamed.clear(),
+                    Some("tool_end") => {
+                        event.as_object_mut().unwrap().remove("args");
+                    }
+                    Some("compaction") => {
+                        if let Some(id) = event["archive"].as_str() {
+                            event["archive"] =
+                                json!(path.join("context-archives").join(format!("{id}.json")));
+                        }
+                    }
                     Some("tool_output") => return,
                     _ => (),
                 }
@@ -521,9 +532,11 @@ async fn send_turn(
             emit(event, json_mode, interactive);
         })
         .await;
-    let mut usage = serde_json::to_value(&agent.session.info.usage)?;
-    usage["model_calls"] = json!(agent.session.info.usage.calls);
-    usage["tool_calls"] = json!(tool_calls);
+    let stats = &agent.session.info.usage;
+    let usage = json!({"model_calls":agent.session.info.calls,"tool_calls":agent.session.info.tool_calls,
+        "input_tokens":stats.input_tokens,"cached_tokens":stats.cached_tokens,
+        "cache_write_tokens":stats.cache_write_tokens,
+        "output_tokens":stats.output_tokens,"cost_usd":stats.cost_usd});
     let report = |summary: &str| {
         json!({"type":"result","status":agent.session.info.status,"summary":summary,
         "session":path,"model":agent.session.config.model,"usage":usage})
@@ -654,9 +667,12 @@ fn expand(home: &Path, agent: &Agent, text: &str) -> String {
 }
 
 async fn run(args: Args) -> Result<ExitCode> {
+    if args.fork && !args.latest && args.resume.is_none() {
+        bail!("--fork requires --resume or --continue");
+    }
     let home = config::home()?;
     let cwd = env::current_dir()?.canonicalize()?;
-    let overrides = Settings {
+    let mut overrides = Settings {
         provider: args.provider,
         api_base: args.api_base.clone(),
         api_key_env: args.api_key_env.clone(),
@@ -664,11 +680,21 @@ async fn run(args: Args) -> Result<ExitCode> {
         model: args.model.clone(),
         reasoning_effort: args.effort.clone(),
         stream: args.no_stream.then_some(false),
-        snapshots: args.snapshots.then_some(true),
+        snapshots: if args.no_snapshots {
+            Some(false)
+        } else {
+            args.snapshots.then_some(true)
+        },
         mid_turn_steering: args.steer.then_some(config::SteeringSetting::Set(true)),
         auto_resume_usage_limit: args.no_auto_resume.then_some(false),
         ..Settings::default()
     };
+    if args.print.is_some() || args.resume_pending {
+        overrides.snapshots = overrides
+            .snapshots
+            .or(config::settings(&home)?.snapshots)
+            .or(Some(false));
+    }
     let http = auth::client()?;
     let store = Store::new(&home, http.clone());
     match args.command {
@@ -1172,13 +1198,6 @@ async fn run(args: Args) -> Result<ExitCode> {
                             );
                             continue;
                         }
-                        "/diff" => {
-                            match snapshots::diff(&agent.session, None).await {
-                                Ok(diff) => print!("{diff}"),
-                                Err(error) => eprintln!("Error: {error}"),
-                            }
-                            continue;
-                        }
                         "/undo" => {
                             match snapshots::undo(&agent.session).await {
                                 Ok(id) => println!("Undid file changes in snapshot {id}."),
@@ -1189,7 +1208,8 @@ async fn run(args: Args) -> Result<ExitCode> {
                         "/help" => {
                             println!(
                                 "/help  show commands\n/skills  list skills\n/retry  retry an unfinished turn\n\
-                                 /diff  preview last snapshot\n/undo  undo file changes\n/exit  leave"
+                                 /diff [all] [PATH]  compare files to a checkpoint\n\
+                                 /undo  undo file changes\n/exit  leave"
                             );
                             for (name, command) in commands::available(
                                 &home,

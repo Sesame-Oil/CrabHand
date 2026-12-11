@@ -769,8 +769,8 @@ pub(super) async fn change_workspace(
                     .map(|(row, _)| Session::open(&web.home, row))
                     .transpose()?;
                 anyhow::ensure!(
-                    !path.join(".git").exists(),
-                    "move Git repositories with Git tools instead"
+                    !path.join(".git").is_file(),
+                    "move linked worktrees with Git tools instead"
                 );
                 let raw = input
                     .destination
@@ -791,27 +791,99 @@ pub(super) async fn change_workspace(
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
                     "the destination already exists"
                 );
-                fs::rename(&path, &dest).context(
-                    "could not move the workspace (the destination must be on the same filesystem)",
-                )?;
-                if let Err(error) = session::private_dir(&path) {
-                    let _ = fs::rename(&dest, &path);
-                    return Err(error);
-                }
-                config::edit_document(&web.home, |document| {
-                    let rows = document
-                        .entry("rust_web_projects")
-                        .or_insert_with(|| json!([]));
-                    let rows = rows.as_array_mut().context("invalid project list")?;
-                    let name = dest.file_name().unwrap_or_default().to_string_lossy();
-                    rows.push(json!({"path":dest,"name":name,"standalone":false}));
-                    Ok(())
+                move_workspace(&path, &dest, || {
+                    config::edit_document(&web.home, |document| {
+                        let rows = document
+                            .entry("rust_web_projects")
+                            .or_insert_with(|| json!([]));
+                        let rows = rows.as_array_mut().context("invalid project list")?;
+                        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+                        rows.push(json!({"path":dest,"name":name,"standalone":false}));
+                        Ok(())
+                    })
                 })?;
                 Ok(json!({"path":dest}))
             }
             _ => anyhow::bail!("unknown workspace action"),
         }
     })())
+}
+
+// Copy links as links: a workspace can contain links to data outside it.
+fn copy_workspace(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    let meta = source.symlink_metadata()?;
+    if meta.is_dir() {
+        session::private_dir(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_workspace(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dest, meta.permissions())?;
+    } else if meta.is_file() {
+        fs::copy(source, dest)?;
+    } else if meta.file_type().is_symlink() {
+        let target = fs::read_link(source)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, dest)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+            if meta.file_type().is_symlink_dir() {
+                symlink_dir(target, dest)?;
+            } else {
+                symlink_file(target, dest)?;
+            }
+        }
+    } else {
+        anyhow::bail!("cannot move special file {}", source.display());
+    }
+    Ok(())
+}
+
+fn move_workspace(
+    source: &Path,
+    dest: &Path,
+    register: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut backup = None;
+    match fs::rename(source, dest) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            let staging =
+                tempfile::tempdir_in(dest.parent().context("destination has no parent")?)?;
+            let copy = staging.path().join("workspace");
+            copy_workspace(source, &copy)?;
+            let saved = tempfile::tempdir_in(source.parent().context("workspace has no parent")?)?;
+            let original = saved.path().join("workspace");
+            fs::rename(source, &original)?;
+            if let Err(error) = fs::rename(&copy, dest) {
+                if let Err(restore) = fs::rename(&original, source) {
+                    return Err(restore).with_context(|| {
+                        format!("restore workspace from {}", saved.keep().display())
+                    });
+                }
+                return Err(error).context("install copied workspace");
+            }
+            backup = Some(saved);
+        }
+        Err(error) => return Err(error).context("move workspace"),
+    }
+    if let Err(error) = session::private_dir(source).and_then(|()| register()) {
+        let _ = fs::remove_dir(source);
+        if let Some(saved) = backup {
+            if let Err(restore) = fs::rename(saved.path().join("workspace"), source) {
+                return Err(restore)
+                    .with_context(|| format!("restore workspace from {}", saved.keep().display()));
+            }
+            fs::remove_dir_all(dest)
+                .context("remove the copied workspace after registration failed")?;
+        } else {
+            fs::rename(dest, source)
+                .with_context(|| format!("restore workspace from {}", dest.display()))?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1870,4 +1942,36 @@ pub(super) async fn terminal(
         web.terminals.tell(id, action)?;
         Ok(json!({"ok":true}))
     })())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_keeps_links_and_rolls_back_if_project_registration_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let same_device = temp.path().join("dest");
+        let other_device = tempfile::tempdir_in("/dev/shm").ok();
+        let across = other_device.as_ref().map(|dir| dir.path().join("dest"));
+        for dest in std::iter::once(&same_device).chain(across.iter()) {
+            fs::create_dir_all(source.join(".git")).unwrap();
+            fs::write(source.join(".git/config"), "git metadata").unwrap();
+            std::os::unix::fs::symlink("missing", source.join("link")).unwrap();
+            assert!(move_workspace(&source, dest, || anyhow::bail!("cannot register")).is_err());
+            assert!(source.join(".git/config").is_file());
+            assert!(!dest.exists());
+            move_workspace(&source, dest, || Ok(())).unwrap();
+            assert_eq!(fs::read_dir(&source).unwrap().count(), 0);
+            assert_eq!(
+                fs::read_to_string(dest.join(".git/config")).unwrap(),
+                "git metadata"
+            );
+            assert_eq!(
+                fs::read_link(dest.join("link")).unwrap(),
+                Path::new("missing")
+            );
+        }
+    }
 }

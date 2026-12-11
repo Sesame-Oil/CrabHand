@@ -253,7 +253,7 @@ impl Config {
                 .or(settings.auto_resume_usage_limit)
                 .unwrap_or(true),
             stream: overrides.stream.or(settings.stream).unwrap_or(true),
-            snapshots: overrides.snapshots.or(settings.snapshots).unwrap_or(false),
+            snapshots: overrides.snapshots.or(settings.snapshots).unwrap_or(true),
             mid_turn_steering: overrides
                 .mid_turn_steering
                 .or(settings.mid_turn_steering)

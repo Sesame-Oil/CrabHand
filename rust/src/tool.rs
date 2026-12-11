@@ -245,6 +245,63 @@ pub async fn run(
     }
 }
 
+#[derive(Clone)]
+pub struct UserShell {
+    cwd: std::path::PathBuf,
+    home: std::path::PathBuf,
+    key_env: String,
+    limit: usize,
+}
+
+impl UserShell {
+    pub fn new(session: &Session) -> Self {
+        Self {
+            cwd: session.info.cwd.clone(),
+            home: session.home().to_owned(),
+            key_env: session.config.api_key_env.clone(),
+            limit: session
+                .config
+                .runtime
+                .tool_output_max_chars
+                .unwrap_or(MODEL_LIMIT),
+        }
+    }
+
+    pub async fn run(&self, command: &str, on_output: impl FnMut(&str)) -> Result<String> {
+        let _lease = crate::snapshots::TurnLease::start_at(&self.home, &self.cwd).ok();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-lc", command]).current_dir(&self.cwd);
+        strip_keys(&mut cmd, &self.key_env);
+        let (out, status) = capture(cmd, None, on_output)
+            .await?
+            .context("shell command stopped")?;
+        let status = status.map_or_else(|| "signal".into(), |code| code.to_string());
+        let chars = out.chars().count();
+        if chars <= self.limit {
+            return Ok(format!("{out}\n[exit {status}]"));
+        }
+        let first: String = out.chars().take(self.limit / 2).collect();
+        let last: String = out.chars().skip(chars - self.limit.div_ceil(2)).collect();
+        Ok(format!(
+            "{first}\n[output shortened]\n{last}\n[exit {status}]"
+        ))
+    }
+}
+
+fn strip_keys(cmd: &mut Command, key: &str) {
+    for name in [
+        key,
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+        "GITHUB_COPILOT_API_TOKEN",
+    ] {
+        cmd.env_remove(name);
+    }
+}
+
 async fn exec(
     command: &str,
     session: &Session,
@@ -260,27 +317,25 @@ async fn exec(
     }
     cmd.args(["-lc", command])
         .current_dir(&session.info.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .env_clear()
         .envs(environment)
         .env_remove(ACP_MCP_ENV);
     if let Some(path) = &session.acp_mcp {
         cmd.env(ACP_MCP_ENV, path);
     }
-    for name in [
-        session.config.api_key_env.as_str(),
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "COPILOT_GITHUB_TOKEN",
-        "GITHUB_COPILOT_API_TOKEN",
-    ] {
-        cmd.env_remove(name);
-    }
+    strip_keys(&mut cmd, &session.config.api_key_env);
+    capture(cmd, Some(timeout_s), on_output).await
+}
+
+async fn capture(
+    mut cmd: Command,
+    timeout_s: Option<Duration>,
+    on_output: impl FnMut(&str),
+) -> Result<Option<(String, Option<i32>)>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -291,20 +346,26 @@ async fn exec(
     let group = ProcessGroup(child.id().context("missing child process ID")?);
     let out = child.stdout.take().context("missing stdout pipe")?;
     let err = child.stderr.take().context("missing stderr pipe")?;
-    let result = timeout(timeout_s, async {
+    let collect = async {
         tokio::try_join!(
             async { Ok(child.wait().await?) },
             collect(out, err, on_output)
         )
-    })
-    .await;
-    if result.is_err() {
-        #[cfg(unix)]
-        drop(group);
-        let _ = child.kill().await;
-        return Ok(None);
-    }
-    let (status, (out, err, truncated)) = result??;
+    };
+    let result = if let Some(timeout_s) = timeout_s {
+        match timeout(timeout_s, collect).await {
+            Ok(result) => result,
+            Err(_) => {
+                #[cfg(unix)]
+                drop(group);
+                let _ = child.kill().await;
+                return Ok(None);
+            }
+        }
+    } else {
+        collect.await
+    };
+    let (status, (out, err, truncated)) = result?;
     #[cfg(unix)]
     std::mem::forget(group);
     let mut text = String::from_utf8_lossy(&out).into_owned();

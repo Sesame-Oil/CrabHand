@@ -3,6 +3,7 @@ use freehand_rs::{
     agent::Agent,
     config, context, instructions, mcp, models,
     session::{self, Session},
+    snapshots,
 };
 use serde_json::{Value, json};
 use std::{
@@ -68,6 +69,16 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
     let cwd = agent.session.info.cwd.clone();
     let home = agent.session.home().to_owned();
     let message = match command {
+        "/diff" => {
+            let (all, path) = if arg == "all" {
+                (true, "")
+            } else if let Some(path) = arg.strip_prefix("all ") {
+                (true, path.trim())
+            } else {
+                (false, arg)
+            };
+            snapshots::working_diff(&agent.session, all, Path::new(path)).await?
+        }
         "/model" => {
             if arg.is_empty() {
                 let mut found =

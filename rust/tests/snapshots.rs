@@ -4,7 +4,7 @@ use freehand_rs::{
     session::Session,
     snapshots::{self, Pending},
 };
-use std::fs;
+use std::{fs, path::Path};
 
 #[tokio::test]
 async fn rewind_is_atomic_file_selection_is_consumed_and_force_is_recoverable() {
@@ -27,6 +27,21 @@ async fn rewind_is_atomic_file_selection_is_consumed_and_force_is_recoverable() 
     fs::write(cwd.join("new"), "new\n").unwrap();
     second.finish(&ctx).await.unwrap().unwrap();
     fs::write(cwd.join("one"), "overlap\n").unwrap();
+    let latest = snapshots::working_diff(&ctx, false, Path::new("two"))
+        .await
+        .unwrap();
+    assert!(latest.contains("-two before\n+two after"));
+    assert!(!latest.contains("diff --git a/one"));
+    let entire = snapshots::working_diff(&ctx, true, Path::new(""))
+        .await
+        .unwrap();
+    assert!(entire.contains("-one before\n+overlap"));
+    assert!(entire.contains("-two before\n+two after"));
+    assert!(
+        snapshots::working_diff(&ctx, true, Path::new("../other"))
+            .await
+            .is_err()
+    );
     assert!(
         snapshots::restore(&ctx, Some(&first), &[], false)
             .await

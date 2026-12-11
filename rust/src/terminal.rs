@@ -10,7 +10,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use freehand_rs::{
-    agent::{Agent, Steering},
+    agent::{Agent, Steering, UserShell},
     commands, snapshots,
 };
 use serde_json::Value;
@@ -621,6 +621,19 @@ struct Active {
     handle: JoinHandle<(Agent, Result<String>)>,
     cancel: Option<oneshot::Sender<()>>,
     steer: Option<mpsc::Sender<String>>,
+    shell: UserShell,
+}
+
+struct ShellJob {
+    handle: JoinHandle<Result<String>>,
+    command: String,
+    share: bool,
+}
+
+impl Drop for ShellJob {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
 }
 
 impl Drop for Active {
@@ -637,6 +650,7 @@ fn begin(
 ) -> Active {
     let (cancel, stop) = oneshot::channel();
     let (steer, steering) = Steering::interactive(&agent.session.config);
+    let shell = UserShell::new(&agent.session);
     let handle = tokio::spawn(async move {
         let result = agent
             .run_steerable(
@@ -654,6 +668,7 @@ fn begin(
         handle,
         cancel: Some(cancel),
         steer: Some(steer),
+        shell,
     }
 }
 
@@ -733,12 +748,39 @@ pub async fn run(
     let mut vim = settings(&home)["editor_mode"] == "vim";
     let mut insert = !vim;
     let mut queued = VecDeque::<String>::new();
+    let mut shell: Option<ShellJob> = None;
+    let mut shell_note = None;
     let mut completion = None;
     let mut tick = interval(Duration::from_millis(30));
     loop {
         view.draw(&mut screen)?;
         tokio::select! {
             event = rx.recv() => { if let Some(event) = event { view.on_event(event); } }
+            result = async {
+                match &mut shell {
+                    Some(job) => (&mut job.handle).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let job = shell.take().unwrap();
+                match result? {
+                    Ok(output) => {
+                        view.add(&output);
+                        if job.share {
+                            let note = Agent::shell_note(&job.command, &output);
+                            if let Some(agent) = &mut agent {
+                                if let Err(error) = agent.record_shell(&note) { view.add(&error.to_string()); }
+                            } else if active.as_ref().and_then(|job| job.steer.as_ref())
+                                .is_none_or(|steer| steer.try_send(note.clone()).is_err())
+                            {
+                                shell_note = Some(note);
+                            }
+                        }
+                    }
+                    Err(error) => view.add(&format!("Shell: {error:#}")),
+                }
+                view.status(if active.is_some() { "Working…" } else { "Ready" });
+            }
             result = async {
                 match &mut active {
                     Some(job) => (&mut job.handle).await,
@@ -748,7 +790,10 @@ pub async fn run(
                 active = None;
                 running_clipboard_files.clear();
                 while let Ok(event) = rx.try_recv() { view.on_event(event); }
-                let (completed, result) = result?;
+                let (mut completed, result) = result?;
+                if let Some(note) = shell_note.take() {
+                    if let Err(error) = completed.record_shell(&note) { view.add(&error.to_string()); }
+                }
                 agent = Some(completed);
                 if let Err(error) = result {
                     view.add(&format!("Error: {error:#}"));
@@ -841,6 +886,10 @@ pub async fn run(
                     continue;
                 }
                 match code {
+                    KeyCode::Esc if shell.is_some() => {
+                        shell.take();
+                        view.status("Shell stopped");
+                    }
                     KeyCode::Esc if vim => { insert = false; view.status("Vim normal"); }
                     KeyCode::Char('i') if vim && !insert && !ctrl => { insert = true; view.status("Vim insert"); }
                     KeyCode::Char('h') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Left); }
@@ -891,7 +940,9 @@ pub async fn run(
                     }
                     KeyCode::Char('u') if ctrl => { view.input.remove(0, view.input.cursor); view.dirty = true; }
                     KeyCode::Char('c') if ctrl => {
-                        if let Some(cancel) = active.as_mut().and_then(|job| job.cancel.take()) {
+                        if shell.take().is_some() {
+                            view.status("Shell stopped");
+                        } else if let Some(cancel) = active.as_mut().and_then(|job| job.cancel.take()) {
                             let _ = cancel.send(());
                             view.status("Cancelling…");
                         } else if active.is_none() { view.input.take(); view.dirty = true; }
@@ -927,11 +978,28 @@ pub async fn run(
                         if alt || modifiers.contains(KeyModifiers::SHIFT) {
                             view.input.insert(['\n']); view.dirty = true; continue;
                         }
+                        let line: String = view.input.chars.iter().collect();
+                        let line = line.trim();
+                        if let Some(command) = line.strip_prefix('!') {
+                            if shell.is_some() { view.status("A shell command is running · Esc stops it"); continue; }
+                            let (command, share) = command.strip_prefix('!')
+                                .map_or((command, true), |cmd| (cmd, false));
+                            let command = command.trim();
+                            if command.is_empty() { view.status("Enter a shell command after !"); continue; }
+                            let Some(runner) = active.as_ref().map(|job| job.shell.clone())
+                                .or_else(|| agent.as_ref().map(|agent| UserShell::new(&agent.session)))
+                            else { continue; };
+                            view.input.take();
+                            let _ = history_append(&command_history(&home, &cwd), line);
+                            history_at = 0;
+                            view.add(&format!("$ {command}"));
+                            view.status("Shell running · Esc stops it");
+                            let cmd = command.to_owned();
+                            let handle = tokio::spawn(async move { runner.run(&cmd, |_| {}).await });
+                            shell = Some(ShellJob { handle, command: command.to_owned(), share });
+                            continue;
+                        }
                         if let Some(job) = &active {
-                            if view.input.chars.iter().find(|ch| !ch.is_whitespace()) == Some(&'!') {
-                                view.status("Run shell commands when the turn finishes");
-                                continue;
-                            }
                             if ctrl {
                                 let text = view.input.take();
                                 if !text.trim().is_empty() {
@@ -950,6 +1018,7 @@ pub async fn run(
                             }
                             continue;
                         }
+                        if shell.is_some() { view.status("A shell command is running · Esc stops it"); continue; }
                         let Some(current) = agent.as_mut() else { continue; };
                         let input = view.input.take();
                         let text = input.trim();
@@ -986,10 +1055,6 @@ pub async fn run(
                                     view.add(&format!("{}  {}", skill.name, skill.description));
                                 }
                             }
-                            "/diff" => match snapshots::diff(&current.session, None).await {
-                                Ok(diff) => view.add(&diff),
-                                Err(e) => view.add(&e.to_string()),
-                            },
                             "/undo" => match snapshots::undo(&current.session).await {
                                 Ok(id) => view.add(&format!("Undid file changes in snapshot {id}.")),
                                 Err(e) => view.add(&e.to_string()),

@@ -65,6 +65,72 @@ pub fn store_key(cwd: &Path) -> String {
     key[..16].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Concurrent turns stay runnable, but a whole-folder checkpoint cannot attribute their edits.
+pub(crate) struct TurnLease {
+    active: File,
+    parent: PathBuf,
+    stamp: Vec<u8>,
+    isolated: bool,
+}
+
+impl TurnLease {
+    pub(crate) fn start(session: &Session) -> Result<Self> {
+        Self::start_at(session.home(), &session.info.cwd)
+    }
+
+    pub(crate) fn start_at(home: &Path, cwd: &Path) -> Result<Self> {
+        let cwd = cwd.canonicalize()?;
+        let parent = home.join("rust-snapshots").join(store_key(&cwd));
+        session::private_dir(&parent)?;
+        let gate = session::private_file(&parent.join("turn-start.lock"), false)?;
+        fs2::FileExt::lock_exclusive(&gate)?;
+        let active = session::private_file(&parent.join("active-turns.lock"), false)?;
+        let isolated = match fs2::FileExt::try_lock_exclusive(&active) {
+            Ok(()) => {
+                fs2::FileExt::unlock(&active)?;
+                true
+            }
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => false,
+            Err(e) => return Err(e.into()),
+        };
+        fs2::FileExt::try_lock_shared(&active)?;
+        if !isolated {
+            session::write_atomic(&parent.join("overlap"), Uuid::new_v4().as_bytes())?;
+        }
+        let stamp = Self::stamp(&parent)?;
+        // Do not leave a gate lock alive in a concurrently spawning Git child.
+        fs2::FileExt::unlock(&gate)?;
+        Ok(Self {
+            active,
+            parent,
+            stamp,
+            isolated,
+        })
+    }
+
+    fn stamp(parent: &Path) -> Result<Vec<u8>> {
+        match fs::read(parent.join("overlap")) {
+            Ok(stamp) => Ok(stamp),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn reliable(&self) -> Result<()> {
+        ensure!(
+            self.isolated && self.stamp == Self::stamp(&self.parent)?,
+            "no file checkpoint: another turn overlapped in this workspace"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.active);
+    }
+}
+
 fn git_path(cwd: &Path, filename: &Path) -> Result<PathBuf> {
     ensure!(
         filename
@@ -374,29 +440,50 @@ pub struct Pending {
 
 impl Pending {
     pub async fn start(session: &Session, label: &str) -> Result<Self> {
+        Self::prepare(session, label)?.await
+    }
+
+    pub(crate) fn prepare(
+        session: &Session,
+        label: &str,
+    ) -> Result<impl Future<Output = Result<Self>> + use<>> {
         let store = Store::open(session)?;
         let time = session::now();
-        store.initialize().await?;
-        let before = store.capture().await?;
         let turn = session
             .history_items()?
             .iter()
             .filter(|item| crate::context::user_start(item))
             .count()
             .checked_sub(1);
-        Ok(Self {
-            store,
-            time,
-            label: label.chars().take(100).collect(),
-            turn,
-            before,
+        let label = label.chars().take(100).collect();
+        Ok(async move {
+            store.initialize().await?;
+            let before = store.capture().await?;
+            Ok(Self {
+                store,
+                time,
+                label,
+                turn,
+                before,
+            })
         })
     }
 
     pub async fn finish(self, session: &Session) -> Result<Option<String>> {
+        self.finish_turn(session, None).await
+    }
+
+    pub(crate) async fn finish_turn(
+        self,
+        session: &Session,
+        lease: Option<&TurnLease>,
+    ) -> Result<Option<String>> {
         let after = self.store.capture().await?;
         if self.before.tree == after.tree {
             return Ok(None);
+        }
+        if let Some(lease) = lease {
+            lease.reliable()?;
         }
         let mut entries = list(session)?;
         let id = Uuid::new_v4().simple().to_string();
@@ -466,6 +553,61 @@ pub async fn diff(session: &Session, id: Option<&str>) -> Result<String> {
             .await?,
     )
     .into_owned())
+}
+
+/// Compare the current working tree to a saved turn without modifying the project's index.
+pub async fn working_diff(session: &Session, all: bool, path: &Path) -> Result<String> {
+    let entries = list(session)?;
+    let entry = if all { entries.first() } else { entries.last() }
+        .context("Nothing to compare with yet: the files are recorded when you send a message")?;
+    let path = if path.is_absolute() {
+        path.strip_prefix(&session.info.cwd)
+            .context("choose a path inside this workspace")?
+    } else {
+        path
+    };
+    ensure!(
+        path.components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+        "choose a path inside this workspace"
+    );
+    let filter: PathBuf = path
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    let store = Store::open(session)?;
+    let current = store.capture().await?;
+    let mut paths = store.changed(&entry.before.tree, &current.tree).await?;
+    paths.retain(|path| {
+        let relative = Path::new(path);
+        relative.starts_with(&filter)
+            && !entry
+                .before
+                .skipped
+                .iter()
+                .chain(&current.skipped)
+                .any(|skipped| relative.starts_with(skipped))
+    });
+    let patch = store
+        .patch(&entry.before.tree, &current.tree, &paths)
+        .await?;
+    let which = if all && entries.len() > 1 {
+        "your first message"
+    } else {
+        "your last message"
+    };
+    let scope = if filter.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!(" in {}", filter.display())
+    };
+    if patch.is_empty() {
+        return Ok(format!("No file changes since {which}{scope}."));
+    }
+    Ok(format!(
+        "File changes since {which}{scope}:\n{}",
+        String::from_utf8_lossy(&patch)
+    ))
 }
 
 pub async fn changed_paths(session: &Session, id: &str) -> Result<Vec<String>> {
@@ -725,4 +867,46 @@ pub async fn put_back(session: &Session) -> Result<()> {
     session::write_json(&index(session), &backup.previous_index)?;
     fs::remove_file(backup_path(session))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Settings};
+
+    #[tokio::test]
+    async fn overlapping_turns_cannot_record_each_others_file_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        fs::create_dir(&cwd).unwrap();
+        let config = Config::new(Settings::default(), Settings::default(), false).unwrap();
+        let session = Session::create(&temp.path().join("home"), cwd.clone(), config).unwrap();
+        let first = TurnLease::start(&session).unwrap();
+        let pending = Pending::start(&session, "first").await.unwrap();
+        let overlapping = TurnLease::start(&session).unwrap();
+        assert!(overlapping.reliable().is_err());
+        fs::write(cwd.join("edited"), "ambiguous edits").unwrap();
+        drop(overlapping);
+        assert!(
+            pending
+                .finish_turn(&session, Some(&first))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("overlapped")
+        );
+        assert!(list(&session).unwrap().is_empty());
+        drop(first);
+        let next = TurnLease::start(&session).unwrap();
+        next.reliable().unwrap();
+        let pending = Pending::start(&session, "next").await.unwrap();
+        fs::write(cwd.join("edited"), "attributable edit").unwrap();
+        assert!(
+            pending
+                .finish_turn(&session, Some(&next))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 }

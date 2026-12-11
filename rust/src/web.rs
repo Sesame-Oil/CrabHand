@@ -593,7 +593,9 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             if s.cwd != web.cwd {
                 anyhow::bail!("session does not belong to this working directory");
             }
-            Session::open(&web.home, s).map(|session| (session.config.clone(), Some(session)))
+            let mut session = Session::open(&web.home, s)?;
+            session.config.snapshots = state::selected_config(&web).snapshots;
+            Ok((session.config.clone(), Some(session)))
         }),
         None => Ok((state::selected_config(&web), None)),
     };
@@ -601,14 +603,7 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
         Ok(value) => value,
         Err(error_message) => return error(StatusCode::BAD_REQUEST, &error_message.to_string()),
     };
-    let lock = web.workspace.clone();
-    // File snapshots need an isolated turn so they cannot capture changes from another session.
-    let workspace = if cfg.snapshots {
-        lock.try_write_owned().map(|guard| (Some(guard), None))
-    } else {
-        lock.try_read_owned().map(|guard| (None, Some(guard)))
-    };
-    let Ok(workspace) = workspace else {
+    let Ok(workspace) = web.workspace.clone().try_read_owned() else {
         return error(
             StatusCode::CONFLICT,
             "the workspace is in use by an exclusive operation",

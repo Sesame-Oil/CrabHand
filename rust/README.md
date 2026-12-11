@@ -54,8 +54,9 @@ The browser URL grants access to the agent. An interactive terminal opens an edi
 scrollback, command history, Tab completion and Ctrl+C cancellation. Press Ctrl+G to edit your draft in `$VISUAL`
 (or `$EDITOR`) without sending it. Up and Down browse history and return to your unsent draft; Ctrl+R searches
 it, Ctrl+F searches visible scrollback, and Alt+P picks a model. Ctrl+V attaches a clipboard image on macOS and
-on Linux with `wl-paste` or `xclip`. Between turns, `!` runs a command and shares its output with the next model
-request; `!!` runs it locally without sharing. Use `--line` for the line prompt and `/help` to list commands.
+on Linux with `wl-paste` or `xclip`. `!` runs a command and shares its output with the next model request;
+`!!` runs it locally without sharing. Both work during a model turn; Escape stops just the shell command.
+Use `--line` for the line prompt and `/help` to list commands.
 
 ## What is implemented
 
@@ -65,8 +66,8 @@ request; `!!` runs it locally without sharing. Use `--line` for the line prompt 
   connection profiles, MCP settings and skill editing. The usage panel can read ChatGPT plan limits from Codex CLI.
   The Electron shell can [bundle the Rust backend](../desktop/README.md#use-the-rust-backend). Settings include
   per-connection model favorites and recents, keyboard shortcuts, context budgets, project scripts, and standalone
-  workspace storage and owners. A confirmed move promotes an unshared standalone workspace to an unused folder on
-  the same filesystem; the original conversation keeps its working directory. Unstarted follow-ups return to the
+  workspace storage and owners. A confirmed move promotes an unshared standalone workspace to an unused folder;
+  the original conversation keeps its working directory. Unstarted follow-ups return to the
   draft after a stopped or failed web turn while the service is running.
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   live response deltas, provider-specific reasoning settings, image attachments, and tool call results.
@@ -108,10 +109,12 @@ request; `!!` runs it locally without sharing. Use `--line` for the line prompt 
   create a PR using your title and body (or commit details). The remote branch can have a different name.
   Without `gh` it returns a compare link instead. **Prepare pull request** only builds a compare link for an
   already pushed branch.
-- Opt-in file snapshots: `--snapshots` or `"snapshots": true` in config records changes around turns that run Bash.
-  Preview or undo the last recorded files with `/diff` and `/undo`, `snapshots diff` and `snapshots undo`, or the
-  local web UI. Undo does not rewind the conversation or change the project's Git index. It refuses to apply if
-  the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
+- File snapshots are enabled in interactive terminal, browser, and ACP sessions. The first model request runs while
+  the baseline is captured; Bash waits for it. Ambiguous file changes from overlapping turns in the same folder
+  are not recorded. Use `--no-snapshots` or `"snapshots": false` to opt out, or `--snapshots` for headless jobs.
+  Compare current files with `/diff [all] [PATH]`, and undo with `/undo`. For a recorded turn use `snapshots diff`
+  and `snapshots undo`, or the local web UI. Undo does not rewind the conversation or change the project's Git
+  index. It refuses to apply if the reverse patch overlaps current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE`
   to restrict a restore, or `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude
   ignored files, nested Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
   The web rewind panel can take back selected files or conversation turns, including archived turns. Rewinding
