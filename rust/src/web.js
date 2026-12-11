@@ -1409,6 +1409,48 @@ async function planLimits(fresh) {
     row.textContent = `${duration} · ${window.used_percent}% used${reset}`;
     panel.append(row);
   }
+  if (data.reset_credits) {
+    const row = document.createElement('p');
+    const expires = data.reset_credits.next_expiry;
+    row.textContent = `${data.reset_credits.available} earned reset credits` +
+      (expires ? ' · next expiry ' + new Date(expires * 1000).toLocaleString() : '');
+    panel.append(row);
+  }
+  const automation = data.reset_automation || {};
+  const auto = document.createElement('input');
+  auto.type = 'checkbox';
+  auto.checked = automation.enabled === true;
+  auto.disabled = data.state !== 'ok' && !auto.checked;
+  const label = document.createElement('label');
+  label.append(auto, ' Automatically use earned Codex reset credits in the last 5 minutes before expiry');
+  const note = document.createElement('p');
+  note.setAttribute('role', 'status');
+  const outcomes = {
+    reset: 'A credit was used.', alreadyRedeemed: 'This credit was already used.',
+    nothingToReset: 'Codex found no limits to reset.', noCredit: 'Codex found no available credit.',
+  };
+  note.textContent = automation.last ? 'Last attempt: ' + (outcomes[automation.last.outcome] || '') :
+    'Only while the CrabHand terminal or web backend is running. Turn off and back on to select a different Codex account.';
+  auto.onchange = async () => {
+    const enabled = auto.checked;
+    if (enabled && !window.confirm('Use earned reset credits automatically before they expire for the current Codex account?')) {
+      auto.checked = false;
+      return;
+    }
+    auto.disabled = true;
+    try {
+      const saved = await api('/api/limits/reset-automation', 'POST', { enabled, confirmed: enabled });
+      auto.checked = saved.enabled === true;
+      note.textContent = auto.checked ? 'Automatic redemption is on for the current Codex account.' :
+        'Automatic redemption is off.';
+    } catch (err) {
+      auto.checked = !enabled;
+      note.textContent = err.message;
+    } finally {
+      auto.disabled = data.state !== 'ok' && !auto.checked;
+    }
+  };
+  panel.append(label, note);
   if (data.state !== 'ok') {
     const detail = document.createElement('p');
     detail.textContent = data.detail || 'Install the Codex CLI to read the plan limits.';

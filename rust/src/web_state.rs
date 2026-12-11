@@ -1356,16 +1356,49 @@ pub(super) async fn limits(
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
+    let attach = |mut value: Value| {
+        value["reset_automation"] = crate::codex_reset::state(&web.home);
+        Json(value).into_response()
+    };
     let mut cache = PLAN_LIMITS.lock().await;
     if let Some((stamp, value)) = cache.as_ref() {
         if query.fresh != Some(true) && stamp.elapsed() < Duration::from_secs(60) {
-            return Json(value.clone()).into_response();
+            return attach(value.clone());
         }
     }
     let mut value = crate::limits::read().await;
     value["checked"] = json!(session::now());
     *cache = Some((Instant::now(), value.clone()));
-    Json(value).into_response()
+    attach(value)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResetAutomation {
+    enabled: bool,
+    confirmed: Option<bool>,
+}
+
+pub(super) async fn set_reset_automation(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Json(input): Json<ResetAutomation>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    if input.enabled && input.confirmed != Some(true) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "confirm automatic redemption of Codex reset credits",
+        );
+    }
+    result(
+        async {
+            crate::codex_reset::set_enabled(&web.home, input.enabled).await?;
+            Ok(crate::codex_reset::state(&web.home))
+        }
+        .await,
+    )
 }
 
 #[derive(Deserialize)]

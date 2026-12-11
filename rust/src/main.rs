@@ -1,6 +1,7 @@
 mod acp;
 #[cfg(unix)]
 mod acp_mcp;
+mod codex_reset;
 mod interactive;
 mod limits;
 mod maintenance;
@@ -1229,6 +1230,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                 store,
                 http,
             };
+            let _codex_reset = (!args.resume_pending && task.is_none()
+                && (args.tui || io::stdin().is_terminal()))
+                .then(|| codex_reset::start(&home));
             if args.resume_pending {
                 send_turn(&mut agent, None, args.json, false).await?;
             } else if let Some(task) = task {

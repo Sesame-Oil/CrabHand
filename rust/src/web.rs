@@ -243,6 +243,10 @@ pub async fn serve(
             "/api/limits",
             get(state::limits).post(state::install_limits),
         )
+        .route(
+            "/api/limits/reset-automation",
+            post(state::set_reset_automation),
+        )
         .route("/api/trust", post(state::trust))
         .route("/api/workbench/copy-files", post(state::copy_files))
         .route(
@@ -286,6 +290,7 @@ pub async fn serve(
         }
         None
     };
+    let _codex_reset = crate::codex_reset::start(&web.home);
     let idle = web.clone();
     let result = axum::serve(listener, router).with_graceful_shutdown(async move {
         tokio::select! {

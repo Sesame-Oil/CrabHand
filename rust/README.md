@@ -153,6 +153,20 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not
   polled. Disable with `--no-auto-resume` or `"auto_resume_usage_limit": false` in the settings.
 
+### Earned Codex reset credits
+
+In the browser workbench, go to **Usage → ChatGPT plan limits** to see the earned reset credits reported by
+Codex. Automatic redemption is off by default. Turn it on and confirm to let CrabHand use an eligible credit
+in the last five minutes before the **credit** expires. This is independent of the usage window's usual reset.
+CrabHand rechecks the selected ChatGPT account, workspace and credit through the
+[Codex CLI app server](https://developers.openai.com/codex/app-server#8-earned-rate-limit-resets-chatgpt).
+It does not read Codex credentials directly and inherits the CLI's `CODEX_HOME`, if set. Use a recent Codex CLI
+that reports credit details and supports redemption. Credits without a known expiry are not used automatically.
+
+The check only runs while a CrabHand interactive terminal or web backend is running. It does not wake a closed
+app or a stopped daemon. If you switch Codex accounts or workspaces, turn the option off and on again to approve
+the new account. Turning it off prevents further requests, but cannot cancel a redemption already submitted.
+
 ## Compatibility boundaries
 
 | Area | Remaining differences |

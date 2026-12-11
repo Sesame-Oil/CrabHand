@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
 
@@ -19,6 +19,7 @@ fn find(program: &str) -> Option<PathBuf> {
     }
     dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
     dirs.into_iter()
+        .filter(|dir| dir.is_absolute())
         .flat_map(|dir| {
             if cfg!(windows) {
                 vec![
@@ -44,52 +45,104 @@ fn find(program: &str) -> Option<PathBuf> {
         })
 }
 
-async fn rpc(codex: PathBuf) -> Result<Value> {
-    let mut child = Command::new(codex)
-        .arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("Codex stdin unavailable")?;
-    let stdout = child.stdout.take().context("Codex stdout unavailable")?;
-    let mut lines = BufReader::new(stdout.take(512 * 1024)).lines();
-    let requests = [
-        json!({"id":0,"method":"initialize","params":{"clientInfo":{
-            "name":"freehand","title":"Freehand","version":env!("CARGO_PKG_VERSION")
-        }}}),
-        json!({"method":"initialized"}),
-        json!({"id":1,"method":"account/read","params":{"refreshToken":true}}),
-        json!({"id":2,"method":"account/rateLimits/read"}),
-    ];
-    for request in requests {
-        stdin.write_all(format!("{request}\n").as_bytes()).await?;
-        stdin.flush().await?;
-        let Some(id) = request["id"].as_u64() else {
-            continue;
+pub(crate) struct Codex {
+    _child: Child,
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::io::Take<ChildStdout>>>,
+    next: u64,
+}
+
+impl Codex {
+    pub(crate) async fn connect() -> Result<Self> {
+        let path = find("codex").context("Install Codex CLI first.")?;
+        Self::start(path).await
+    }
+
+    async fn start(path: PathBuf) -> Result<Self> {
+        let mut command = Command::new(path);
+        command.arg("app-server");
+        Self::open_command(command).await
+    }
+
+    pub(crate) async fn open_command(mut command: Command) -> Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdin = child.stdin.take().context("Codex stdin unavailable")?;
+        let stdout = child.stdout.take().context("Codex stdout unavailable")?;
+        let mut client = Self {
+            _child: child,
+            stdin,
+            lines: BufReader::new(stdout.take(2 * 1024 * 1024)).lines(),
+            next: 0,
         };
+        client
+            .result(
+                "initialize",
+                Some(json!({"clientInfo":{
+                    "name":"freehand","title":"Freehand","version":env!("CARGO_PKG_VERSION")
+                }})),
+            )
+            .await?;
+        client.send(&json!({"method":"initialized"})).await?;
+        Ok(client)
+    }
+
+    async fn send(&mut self, request: &Value) -> Result<()> {
+        self.stdin
+            .write_all(
+                format!(
+                    "{request}
+"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        let id = self.next;
+        self.next += 1;
+        let mut request = json!({"method":method,"id":id});
+        if let Some(params) = params {
+            request["params"] = params;
+        }
+        self.send(&request).await?;
         loop {
-            let line = lines
+            let line = self
+                .lines
                 .next_line()
                 .await?
                 .context("Codex closed before replying")?;
-            let Ok(response) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if response["id"].as_u64() != Some(id) {
-                continue;
+            if let Ok(response) = serde_json::from_str::<Value>(&line) {
+                if response["id"].as_u64() == Some(id) {
+                    return Ok(response);
+                }
             }
-            if id == 2 {
-                return Ok(response);
-            }
-            if id == 0 {
-                ensure!(response["error"].is_null(), "Codex initialization failed");
-            }
-            break;
         }
     }
-    anyhow::bail!("Codex did not return a limit reply")
+
+    pub(crate) async fn result(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        let mut response = self.request(method, params).await?;
+        ensure!(
+            response["error"].is_null() && response["result"].is_object(),
+            "Codex did not complete {method}."
+        );
+        Ok(response["result"].take())
+    }
+}
+
+async fn rpc(codex: PathBuf) -> Result<Value> {
+    let mut client = Codex::start(codex).await?;
+    let _ = client
+        .request("account/read", Some(json!({"refreshToken":true})))
+        .await?;
+    client.request("account/rateLimits/read", None).await
 }
 
 fn windows(response: Value) -> Value {
@@ -111,6 +164,9 @@ fn windows(response: Value) -> Value {
         return data;
     }
     let limits = &response["result"];
+    if let Some(credits) = crate::codex_reset::summary(limits, freehand_rs::session::now() as i64) {
+        data["reset_credits"] = credits;
+    }
     let snapshot = limits["rateLimitsByLimitId"]
         .get("codex")
         .filter(|v| v.is_object())
