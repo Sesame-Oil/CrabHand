@@ -225,26 +225,26 @@ class FreehandAgent(BaseAgent):
         await environment.exec(f"mkdir -p {shlex.quote(remote)}")
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            shutil.copyfile(self.rust_binary, tmp / "freehand-rs")
-            (tmp / "freehand-rs").chmod(0o755)
+            shutil.copyfile(self.rust_binary, tmp / "crabhand")
+            (tmp / "crabhand").chmod(0o755)
             settings = {k: v for k, v in cfg.items() if v is not None and k not in ("_doc", "workdir")}
             (tmp / "config.json").write_text(json.dumps(settings) + "\n", encoding="utf-8")
             (tmp / "task.md").write_text(instruction.strip() + "\n", encoding="utf-8")
-            for name in ("config.json", "task.md", "freehand-rs"):
-                if name != "freehand-rs":
+            for name in ("config.json", "task.md", "crabhand"):
+                if name != "crabhand":
                     (tmp / name).chmod(0o644)
                 await environment.upload_file(tmp / name, f"{remote}/{name}")
         stage = shlex.quote(remote)
-        install = (f"cp {stage}/config.json {stage}/task.md {stage}/freehand-rs {q}/ && "
-                   f"chmod 700 {q}/freehand-rs && {q}/freehand-rs --version")
+        install = (f"cp {stage}/config.json {stage}/task.md {stage}/crabhand {q}/ && "
+                   f"chmod 700 {q}/crabhand && {q}/crabhand --version")
         ready = await environment.exec(install)
         if ready.return_code != 0:
             raise RuntimeError("Rust binary cannot run in this container. Build for the container OS and architecture.")
         poller = asyncio.create_task(self._poll_meta(environment))
         try:
-            r = await environment.exec(f"{q}/freehand-rs -p - --json < {q}/task.md > {q}/log/events.jsonl",
+            r = await environment.exec(f"{q}/crabhand -p - --json < {q}/task.md > {q}/log/events.jsonl",
                                        cwd=str(cfg["workdir"]), env={"FREEHAND_HOME": self.root})
-            log.info("freehand-rs exited %s", r.return_code)
+            log.info("crabhand exited %s", r.return_code)
         finally:
             poller.cancel()
             try:
@@ -283,6 +283,6 @@ class FreehandAgent(BaseAgent):
         ctx.n_cache_tokens = int(meta.get("cached_tokens") or 0)
         ctx.n_output_tokens = int(meta.get("output_tokens") or 0)
         ctx.cost_usd = float(meta.get("cost_usd") or 0.0)
-        ctx.metadata = {"harness": "freehand-rs" if self.rust_binary else "freehand", "version": freehand.__version__,
+        ctx.metadata = {"harness": "crabhand" if self.rust_binary else "freehand", "version": freehand.__version__,
                         **{k: v for k, v in meta.items() if k not in ("t0",)},
                         "run_elapsed_s": round(time.time() - self._t0, 1), "logs": str(self.logs_dir / "harness")}

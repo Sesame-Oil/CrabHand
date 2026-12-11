@@ -19,6 +19,7 @@ const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, re
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
 const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
+const RUST_BIN = process.platform === "win32" ? "crabhand.exe" : "crabhand";
 let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false, serviceRust = false;
@@ -30,14 +31,14 @@ function executable(file) {
 }
 
 function bundledRust() {
-  return executable(path.join(process.resourcesPath || __dirname, "freehand", "freehand-rs"));
+  return executable(path.join(process.resourcesPath || __dirname, "freehand", RUST_BIN));
 }
 
 function rustOnlyBundle() {
   const dir = path.join(process.resourcesPath || __dirname, "freehand");
   try {
     return fs.readFileSync(path.join(dir, "backend"), "utf8").trim() === "rust"
-      ? executable(path.join(dir, "freehand")) : null;
+      ? executable(path.join(dir, RUST_BIN)) : null;
   } catch { return null; }
 }
 
@@ -45,12 +46,15 @@ function rustOnlyBundle() {
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
   if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  const rustOnly = rustOnlyBundle();
+  if (rustOnly) return rustOnly;
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   if ((process.env.FREEHAND_DESKTOP_BACKEND || readState().runtime) === "rust") {
-    const built = path.join(__dirname, "..", "rust", "target", "release", "freehand-rs");
-    return bundledRust() || rustOnlyBundle() || (!app.isPackaged && executable(built))
-      || dirs.map(dir => executable(path.join(dir, "freehand-rs"))).find(Boolean) || null;
+    const built = path.join(__dirname, "..", "rust", "target", "release", RUST_BIN);
+    const cargoBin = path.join(process.env.CARGO_HOME || path.join(os.homedir(), ".cargo"), "bin");
+    return bundledRust() || (!app.isPackaged && executable(built))
+      || [...dirs, cargoBin].map(dir => executable(path.join(dir, RUST_BIN))).find(Boolean) || null;
   }
   if (!app.isPackaged) {
     const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
@@ -210,7 +214,7 @@ function buildMenu() {
   const shortcuts = readState().shortcuts || {};
   const accelerator = (name, fallback) => (shortcuts[name] || fallback).replace("Mod", "CmdOrCtrl");
   const settings = { label: "Settings…", accelerator: accelerator("settings", "Mod+,"), click: () => tell("settings") };
-  const runtimes = bundledRust() && !process.env.FREEHAND_BIN && !process.env.FREEHAND_DESKTOP_BACKEND
+  const runtimes = bundledRust() && !rustOnlyBundle() && !process.env.FREEHAND_BIN && !process.env.FREEHAND_DESKTOP_BACKEND
     ? [{ label: "Backend", submenu: ["python", "rust"].map((runtime) => ({
       label: runtime === "rust" ? "Rust" : "Python", type: "radio",
       checked: (readState().runtime || "python") === runtime, click: () => chooseBackend(runtime),

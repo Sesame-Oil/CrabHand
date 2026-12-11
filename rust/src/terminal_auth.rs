@@ -89,7 +89,7 @@ pub async fn command(agent: &mut Agent, name: &str, arg: &str) -> Result<String>
     let mut message = match service {
         "A gateway or a local server" => {
             return Ok("Set api_base and provider in config.json; \
-            save its key with freehand-rs login --key-env NAME."
+            save its key with crabhand login --key-env NAME."
                 .into());
         }
         "chatgpt" => {

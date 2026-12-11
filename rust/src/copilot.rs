@@ -71,7 +71,7 @@ pub async fn invoke(
                 return Err(match status {
                     None => anyhow::anyhow!(INSTALL),
                     Some(401) => {
-                        anyhow::anyhow!("Copilot sign-in required; run `freehand-rs login copilot`")
+                        anyhow::anyhow!("Copilot sign-in required; run `crabhand login copilot`")
                     }
                     Some(403) => anyhow::anyhow!(
                         "Copilot denied this request; check subscription and managed policy"

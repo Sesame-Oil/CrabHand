@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::{path::Path, process::Command};
 
 fn cmd(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand-rs"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabhand"));
     cmd.current_dir(root)
         .env("FREEHAND_HOME", root.join("home"));
     cmd

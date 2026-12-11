@@ -39,7 +39,7 @@ pub struct Credential {
 
 pub fn client() -> Result<Client> {
     Client::builder()
-        .user_agent(format!("freehand-rs/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("crabhand/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::none())
@@ -253,7 +253,7 @@ impl Store {
         }
         if Self::requires_key(cfg) {
             bail!(
-                "no API credential; set {} or sign in with `freehand-rs login`",
+                "no API credential; set {} or sign in with `crabhand login`",
                 cfg.api_key_env
             );
         }
@@ -266,7 +266,7 @@ impl Store {
 
     async fn plan_token(&self, first: &Value, force: bool) -> Result<String> {
         let (subject, account) =
-            Self::active(first).context("sign in with `freehand-rs login` first")?;
+            Self::active(first).context("sign in with `crabhand login` first")?;
         if !Self::active_plan(first) {
             bail!("this sign-in does not have ChatGPT plan access; sign in again");
         }
@@ -276,8 +276,7 @@ impl Store {
         }
         let _lock = self.lock().await?;
         let mut data = self.read()?;
-        let (current, acct) =
-            Self::active(&data).context("sign in with `freehand-rs login` first")?;
+        let (current, acct) = Self::active(&data).context("sign in with `crabhand login` first")?;
         if current != subject || !Self::active_plan(&data) {
             bail!("ChatGPT sign-in changed; retry the task manually");
         }

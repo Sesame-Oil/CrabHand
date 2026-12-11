@@ -12,8 +12,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -s /bin/bash freehand \
     && install -d -o freehand -g freehand /data /work
-COPY --from=build /src/rust/target/release/freehand-rs /usr/local/bin/freehand-rs
+COPY --from=build /src/rust/target/release/crabhand /usr/local/bin/crabhand
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/local/share/doc/crabhand/
 USER freehand
 ENV FREEHAND_HOME=/data
 WORKDIR /work
-ENTRYPOINT ["freehand-rs"]
+ENTRYPOINT ["crabhand"]

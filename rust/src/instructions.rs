@@ -105,7 +105,7 @@ pub(crate) fn context_block(
     servers.sort();
     servers.dedup();
     if !servers.is_empty() {
-        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("freehand-rs"));
+        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("crabhand"));
         let exe = exe.to_string_lossy().replace('\'', "'\"'\"'");
         parts.push(format!("<mcp>\nAvailable MCP servers: {}. Through bash, list tools with '{exe}' mcp tools SERVER \
             and call a tool with '{exe}' mcp call SERVER TOOL JSON.\n</mcp>", servers.join(", ")));

@@ -267,7 +267,7 @@ pub async fn run(home: &Path, http: Client, action: Option<Action>) -> Result<bo
             #[cfg(not(unix))]
             let editor: Vec<String> = Vec::new();
             if servers.is_empty() && editor.is_empty() {
-                println!("No MCP servers. Use `freehand-rs mcp add` to add one.");
+                println!("No MCP servers. Use `crabhand mcp add` to add one.");
             }
             for name in editor {
                 println!("{name}  ACP session server");

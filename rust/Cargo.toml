@@ -1,10 +1,14 @@
 [package]
-name = "freehand-rs"
+name = "crabhand"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Native Rust port of the Freehand agent harness"
+description = "An independent Rust reimplementation of Microsoft's Freehand agent harness"
+repository = "https://github.com/Sesame-Oil/CrabHand"
+
+[lib]
+name = "freehand_rs"
 
 [dependencies]
 anyhow = "1"

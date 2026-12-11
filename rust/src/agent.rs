@@ -364,7 +364,7 @@ impl Agent {
         .await;
         if context_full {
             return result.context(
-                "context window is full; inspect or trim the session with `freehand-rs context`",
+                "context window is full; inspect or trim the session with `crabhand context`",
             );
         }
         result
@@ -986,7 +986,7 @@ mod tests {
                 1 => (
                     StatusCode::OK,
                     Json(
-                        json!({"output":[{"type":"function_call","call_id":"first","name":"bash",
+                        json!({"status":"completed","output":[{"type":"function_call","call_id":"first","name":"bash",
                     "arguments":"{\"command\":\"echo once >> count.txt\"}"}]}),
                     ),
                 ),
@@ -1001,7 +1001,8 @@ mod tests {
                 _ => (
                     StatusCode::OK,
                     Json(
-                        json!({"output":[{"type":"message","role":"assistant","content":[{"text":"done"}]}]}),
+                        json!({"status":"completed","output":[{"type":"message","role":"assistant",
+                            "content":[{"text":"done"}]}]}),
                     ),
                 ),
             }

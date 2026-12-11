@@ -13,24 +13,31 @@ build_rust() {
   cargo build --release --locked --manifest-path rust/Cargo.toml --target-dir rust/target
 }
 
+bundle_rust() {
+  install -m 755 rust/target/release/crabhand desktop/runtime/freehand/crabhand
+  install -m 644 LICENSE THIRD_PARTY_NOTICES.md desktop/runtime/freehand/
+}
+
 case "${FREEHAND_DESKTOP_BACKEND:-python}" in
   python) bundle_python ;;
   rust)
     build_rust
     rm -rf desktop/runtime/freehand
     mkdir -p desktop/runtime/freehand
-    install -m 755 rust/target/release/freehand-rs desktop/runtime/freehand/freehand
+    bundle_rust
     echo rust > desktop/runtime/freehand/backend ;;
   both)
     build_rust
     bundle_python
-    install -m 755 rust/target/release/freehand-rs desktop/runtime/freehand/freehand-rs ;;
+    bundle_rust ;;
   *) echo 'FREEHAND_DESKTOP_BACKEND must be python, rust or both' >&2; exit 2 ;;
 esac
 
 bundle_home=$(mktemp -d)
 trap 'rm -rf "$bundle_home"' EXIT
-FREEHAND_HOME="$bundle_home" desktop/runtime/freehand/freehand --version
-if [ "${FREEHAND_DESKTOP_BACKEND:-python}" = both ]; then
-  FREEHAND_HOME="$bundle_home" desktop/runtime/freehand/freehand-rs --version
-fi
+case "${FREEHAND_DESKTOP_BACKEND:-python}" in
+  python|both) FREEHAND_HOME="$bundle_home" desktop/runtime/freehand/freehand --version ;;
+esac
+case "${FREEHAND_DESKTOP_BACKEND:-python}" in
+  rust|both) FREEHAND_HOME="$bundle_home" desktop/runtime/freehand/crabhand --version ;;
+esac

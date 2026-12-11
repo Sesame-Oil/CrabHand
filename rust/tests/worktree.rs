@@ -46,7 +46,7 @@ impl Repo {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        self.command(env!("CARGO_BIN_EXE_freehand-rs"), cwd)
+        self.command(env!("CARGO_BIN_EXE_crabhand"), cwd)
             .arg("worktree")
             .args(args)
             .output()

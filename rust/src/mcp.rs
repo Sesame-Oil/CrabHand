@@ -393,7 +393,7 @@ impl Connection {
             .request(
                 "initialize",
                 Some(json!({"protocolVersion":PROTOCOL, "capabilities":{},
-            "clientInfo":{"name":"freehand-rs", "version": env!("CARGO_PKG_VERSION")}})),
+            "clientInfo":{"name":"crabhand", "version": env!("CARGO_PKG_VERSION")}})),
             )
             .await?;
         if let Transport::Http(http) = &mut this.transport {

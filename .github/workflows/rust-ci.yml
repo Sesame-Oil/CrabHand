@@ -56,8 +56,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: freehand-rs-${{ runner.os }}-${{ runner.arch }}
+          name: crabhand-${{ runner.os }}-${{ runner.arch }}
           path: |
-            rust/target/release/freehand-rs
-            rust/target/release/freehand-rs.exe
+            rust/target/release/crabhand
+            rust/target/release/crabhand.exe
+            LICENSE
+            THIRD_PARTY_NOTICES.md
           if-no-files-found: error

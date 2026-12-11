@@ -1282,7 +1282,7 @@ pub async fn run(
         if let Some(agent) = agent {
             writeln!(
                 out,
-                "Session saved. Resume with: freehand-rs --resume {}",
+                "Session saved. Resume with: crabhand --resume {}",
                 agent.session.info.id
             )?;
         }

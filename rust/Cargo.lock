@@ -254,6 +254,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabhand"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "crossterm",
+ "fs2",
+ "futures-util",
+ "httpdate",
+ "libc",
+ "percent-encoding",
+ "reqwest",
+ "ring",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shlex",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "unicode-width",
+ "uuid",
+]
+
+[[package]]
 name = "crossterm"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -354,34 +382,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "freehand-rs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "crossterm",
- "fs2",
- "futures-util",
- "httpdate",
- "libc",
- "percent-encoding",
- "reqwest",
- "ring",
- "rpassword",
- "serde",
- "serde_json",
- "sha2",
- "shlex",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "unicode-width",
- "uuid",
 ]
 
 [[package]]

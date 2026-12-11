@@ -63,7 +63,7 @@ fn skill_and_command_precedence_obey_project_trust() {
     );
 
     let run = |flags: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_freehand-rs"))
+        let out = Command::new(env!("CARGO_BIN_EXE_crabhand"))
             .current_dir(&cwd)
             .env("FREEHAND_HOME", &home)
             .args(flags)

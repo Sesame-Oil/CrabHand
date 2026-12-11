@@ -94,7 +94,7 @@ FREEHAND_DESKTOP_BACKEND=rust npm run app
 # bundle both runtimes for a local build with the backend menu:
 FREEHAND_DESKTOP_BACKEND=both npm run app
 # or run the source Electron shell against an already built executable:
-FREEHAND_BIN="$(realpath ../rust/target/release/freehand-rs)" npm start
+FREEHAND_BIN="$(realpath ../rust/target/release/crabhand)" npm start
 ```
 
 Release builds update both bundled runtimes together and keep the selected backend. Optional providers with external

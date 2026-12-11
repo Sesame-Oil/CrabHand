@@ -382,7 +382,7 @@ impl Server {
                     ));
                 }
                 self.initialized = true;
-                json!({"protocolVersion":1,"agentInfo":{"name":"freehand-rs","version":env!("CARGO_PKG_VERSION")},
+                json!({"protocolVersion":1,"agentInfo":{"name":"crabhand","version":env!("CARGO_PKG_VERSION")},
                     "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},
                     "mcpCapabilities":{"http":cfg!(unix),"sse":false}},"authMethods":[]})
             }
@@ -414,7 +414,7 @@ impl Server {
                     {
                         return Err(RpcError(
                             -32000,
-                            "Authentication required. Run `freehand-rs login` first.",
+                            "Authentication required. Run `crabhand login` first.",
                         ));
                     }
                     #[cfg(unix)]

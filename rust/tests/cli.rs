@@ -83,7 +83,7 @@ fn server(expected_path: &str, replies: Vec<(&'static str, &'static str, String)
 }
 
 fn cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand-rs"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabhand"));
     cmd.current_dir(dir)
         .env("FREEHAND_HOME", dir.join("home"))
         .env_remove("OPENAI_API_KEY")
@@ -98,6 +98,17 @@ fn sse(events: &[Value]) -> String {
         .iter()
         .map(|e| format!("data: {e}\r\n\r\n"))
         .collect()
+}
+
+#[test]
+fn cli_reports_the_crabhand_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let version = cmd(temp.path()).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        concat!("crabhand ", env!("CARGO_PKG_VERSION")),
+    );
 }
 
 fn responses(item: Value) -> String {
@@ -641,7 +652,7 @@ fn chat_gateway_retries_without_stream_options_and_preserves_explicit_fields() {
             (
                 "200 OK",
                 "application/json",
-                json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}).to_string(),
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}).to_string(),
             ),
         ],
     );

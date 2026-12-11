@@ -1,8 +1,9 @@
-# Freehand Rust
+# CrabHand Rust guide
 
-A native port of the Freehand agent harness. The Rust harness does not run through Python. It can run Bash tools with
-all the permissions of the current user; use a container for untrusted work. Only enable `--trust-project` for a folder
-whose instructions you intend to send to the model.
+CrabHand is an independent Rust reimplementation of the [Microsoft Freehand](https://github.com/microsoft/FreeHand)
+agent harness. The `crabhand` executable runs natively, with separate Python SDK adapters for some optional
+providers. Bash commands run with the current user's permissions. Use a container for untrusted work and enable
+`--trust-project` only in a directory whose instructions you intend to share with the model.
 
 ## Build and run
 
@@ -12,42 +13,42 @@ on Linux or macOS, build and install for your user (no `sudo` needed):
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml
 mkdir -p "$HOME/.local/bin"
-install -m 755 rust/target/release/freehand-rs "$HOME/.local/bin/freehand-rs"
+install -m 755 rust/target/release/crabhand "$HOME/.local/bin/crabhand"
 ```
 
 If `cargo` is not on your `PATH` after installing it with rustup, run `export PATH="$HOME/.cargo/bin:$PATH"` first.
-If `freehand-rs` is not found after installation, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's startup
+If `crabhand` is not found after installation, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's startup
 file (such as `~/.bashrc` for interactive Bash) and open a new terminal.
 
-From any working directory, run `freehand-rs`. To update it, rebuild and run the `install` command again. The
+From any working directory, run `crabhand`. To update it, rebuild and run the `install` command again. The
 `freehand` command still runs the Python version.
 
 `FREEHAND_RUST_PATH=./rust sh install.sh --rust` installs from a local checkout through Cargo. The manual Rust CI run
 produces native binaries as artifacts. To build a container from the repository root:
 
 ```sh
-docker build -f rust/Dockerfile -t freehand-rs .
-docker run --rm -it -v "$PWD":/work -v freehand-rs-data:/data -e OPENAI_API_KEY freehand-rs
+docker build -f rust/Dockerfile -t crabhand .
+docker run --rm -it -v "$PWD":/work -v crabhand-data:/data -e OPENAI_API_KEY crabhand
 ```
 
-For Harbor, pass `--ak rust_binary=/absolute/path/to/freehand-rs` to the existing adapter. Use a binary built for the
+For Harbor, pass `--ak rust_binary=/absolute/path/to/crabhand` to the existing adapter. Use a binary built for the
 task container's platform. The adapter uploads it, runs it in the task workspace, and collects Rust session usage.
 
 ```sh
-freehand-rs
-freehand-rs --trust-project
-freehand-rs --tui
-freehand-rs --trust-project -p 'Review this project and summarize the tests' --json
-freehand-rs -c -p 'Continue from the previous task'
-freehand-rs --resume-pending              # retry a stalled turn without appending a new user message
-freehand-rs web --no-browser              # open the loopback URL printed on stderr
-freehand-rs acp                           # configure your editor to launch this over stdio
-freehand-rs --snapshots --tui
-freehand-rs snapshots diff
-freehand-rs snapshots undo
-freehand-rs --trust-project skills
-freehand-rs mcp list
-freehand-rs worktree new feature/example --base main
+crabhand
+crabhand --trust-project
+crabhand --tui
+crabhand --trust-project -p 'Review this project and summarize the tests' --json
+crabhand -c -p 'Continue from the previous task'
+crabhand --resume-pending              # retry a stalled turn without appending a new user message
+crabhand web --no-browser              # open the loopback URL printed on stderr
+crabhand acp                           # configure your editor to launch this over stdio
+crabhand --snapshots --tui
+crabhand snapshots diff
+crabhand snapshots undo
+crabhand --trust-project skills
+crabhand mcp list
+crabhand worktree new feature/example --base main
 ```
 
 The browser URL grants access to the agent. An interactive terminal opens an editable full-screen composer with
@@ -75,9 +76,9 @@ Use `--line` for the line prompt and `/help` to list commands.
   live response deltas, provider-specific reasoning settings, image attachments, and tool call results.
 - GitHub Copilot via the optional official SDK adapter. Install the [Copilot extra](../docs/copilot.md), point
   `FREEHAND_COPILOT_PYTHON` at that environment's Python, then run
-  `freehand-rs login copilot --allow-plaintext --default`. All other agent providers run without this adapter.
+  `crabhand login copilot --allow-plaintext --default`. All other agent providers run without this adapter.
 - Vertex AI Gemini and Claude via Google Application Default Credentials. Run `gcloud auth application-default login`,
-  then `freehand-rs login vertex --project PROJECT` or `freehand-rs login vertex-claude --project PROJECT`. Set a
+  then `crabhand login vertex --project PROJECT` or `crabhand login vertex-claude --project PROJECT`. Set a
   different model with `--model`. Rust supports user and service-account credential files and Google Cloud instance
   credentials. Federated credential files use the same optional Google SDK as Python: install the `vertex` extra
   and point `FREEHAND_GOOGLE_PYTHON` at that environment's Python. No `gcloud` process is needed to refresh
@@ -94,7 +95,7 @@ Use `--line` for the line prompt and `/help` to list commands.
   You can change providers in a Rust session while keeping its messages and tool results.
 - ACP v1 over stdio: create and load sessions, replay archived messages and tool results, send text, images and embedded
   resources, and cancel a running prompt. On Unix, editor-provided stdio and streamable HTTP MCP servers are
-  reachable via `freehand-rs mcp` from Bash during the active turn. The editor session reuses connections in memory.
+  reachable via `crabhand mcp` from Bash during the active turn. The editor session reuses connections in memory.
   Sign in from the CLI before using an editor that needs credentials.
 - MCP servers from the user's `config.json`: `mcp add`, `list`, `remove`, `tools` and `call`, using stdio or streamable
   HTTP. `mcp add NAME --persistent -- COMMAND [ARGS...]` keeps a Unix stdio server alive across invocations (five
@@ -160,3 +161,8 @@ locally, but not API credentials. Protect the Freehand home and do not share tra
 cargo test --locked --manifest-path rust/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
 ```
+
+## License
+
+CrabHand is distributed under the [MIT License](../LICENSE) with the original Microsoft Corporation copyright
+notice. See [Third-Party Notices](../THIRD_PARTY_NOTICES.md) for bundled third-party code and assets.

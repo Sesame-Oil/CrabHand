@@ -36,7 +36,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "Freehand's native Rust agent harness")]
+#[command(version, about = "CrabHand's native Rust agent harness")]
 struct Args {
     /// Require a full-screen terminal.
     #[arg(long, conflicts_with_all = ["headless", "line"])]
@@ -395,11 +395,7 @@ struct MissingApiCredentials(String);
 
 impl std::fmt::Display for MissingApiCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Not signed in. Set ${} or run `freehand-rs login`.",
-            self.0
-        )
+        write!(f, "Not signed in. Set ${} or run `crabhand login`.", self.0)
     }
 }
 

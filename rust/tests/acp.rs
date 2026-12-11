@@ -17,7 +17,7 @@ struct Editor {
 
 impl Editor {
     fn start(cwd: &Path, api: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_freehand-rs"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_crabhand"))
             .current_dir(cwd)
             .env("FREEHAND_HOME", cwd.join("home"))
             .env("NO_PROXY", "127.0.0.1")
@@ -203,7 +203,7 @@ async fn acp_create_prompt_cancel_and_replay() {
 #[cfg(unix)]
 async fn editor_mcp_configuration_is_turn_scoped_and_not_saved() {
     use axum::{http::HeaderMap, response::IntoResponse};
-    let exe = env!("CARGO_BIN_EXE_freehand-rs").replace('\'', "'\\''");
+    let exe = env!("CARGO_BIN_EXE_crabhand").replace('\'', "'\\''");
     let app = Router::new().route("/v1/responses", post(move |Json(data): Json<Value>| {
         let command = format!("'{exe}' mcp call editor-work hello");
         async move {

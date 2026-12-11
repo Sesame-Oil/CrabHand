@@ -176,7 +176,8 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     assert f"tool install --upgrade --python 3.12 {tmp_path / 'checkout'}" in log.read_text()
 
 
-def test_install_sh_can_install_the_rust_crate_from_a_local_checkout(tmp_path):
+@pytest.mark.parametrize("local", [True, False])
+def test_install_sh_installs_crabhand(tmp_path, local):
     import os
     import subprocess
     bin_dir = tmp_path / "home" / ".cargo" / "bin"
@@ -186,16 +187,22 @@ def test_install_sh_can_install_the_rust_crate_from_a_local_checkout(tmp_path):
     command.chmod(0o755)
     source = tmp_path / "checkout with spaces" / "rust"
     script = Path(__file__).resolve().parents[1] / "install.sh"
-    result = subprocess.run(["/bin/sh", str(script), "--rust"], check=True, capture_output=True, text=True,
-                            env={**os.environ, "HOME": str(tmp_path / "home"), "FREEHAND_RUST_PATH": str(source)})
-    assert result.stdout.splitlines()[:5] == ["install", "--locked", "--force", "--path", str(source)]
+    env = {key: value for key, value in os.environ.items() if key not in ("FREEHAND_RUST_PATH", "FREEHAND_RUST_GIT")}
+    env["HOME"] = str(tmp_path / "home")
+    args = ["--git", "https://github.com/Sesame-Oil/CrabHand", "crabhand"]
+    if local:
+        env["FREEHAND_RUST_PATH"] = str(source)
+        args = ["--path", str(source)]
+    result = subprocess.run(["/bin/sh", str(script), "--rust"], check=True, capture_output=True, text=True, env=env)
+    assert result.stdout.splitlines() == ["install", "--locked", "--force", *args,
+                                         "Run crabhand from your project directory."]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="desktop bundles use a POSIX shell")
 @pytest.mark.parametrize("backend,wanted", [
     ("python", {"freehand": "python"}),
-    ("rust", {"backend": "rust", "freehand": "rust"}),
-    ("both", {"freehand": "python", "freehand-rs": "rust"}),
+    ("rust", {"crabhand": "rust"}),
+    ("both", {"freehand": "python", "crabhand": "rust"}),
 ])
 def test_desktop_bundle_keeps_the_backends_separately_selectable(tmp_path, backend, wanted):
     import subprocess
@@ -205,15 +212,27 @@ def test_desktop_bundle_keeps_the_backends_separately_selectable(tmp_path, backe
     source = Path(__file__).resolve().parents[1] / "desktop" / "scripts" / "bundle-cli.sh"
     bundled = scripts / source.name
     bundled.write_bytes(source.read_bytes())
+    notices = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
+    for name in notices:
+        (tmp_path / name).write_bytes((source.parents[2] / name).read_bytes())
     tools = tmp_path / "tools"
     tools.mkdir()
     for name, path, version in [("uv", "desktop/runtime/freehand/freehand", "python"),
-                                ("cargo", "rust/target/release/freehand-rs", "rust")]:
+                                ("cargo", "rust/target/release/crabhand", "rust")]:
         fake = tools / name
         fake.write_text(f'#!/bin/sh\nmkdir -p "$(dirname "{path}")"\n'
                         f'printf "#!/bin/sh\\necho {version}\\n" > "{path}"\nchmod 755 "{path}"\n')
         fake.chmod(0o755)
     env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "FREEHAND_DESKTOP_BACKEND": backend}
     done = subprocess.run(["/bin/sh", str(bundled)], check=True, capture_output=True, text=True, env=env)
-    assert done.stdout.splitlines() == [version for name, version in wanted.items() if name != "backend"]
-    assert {path.name for path in (tmp_path / "desktop/runtime/freehand").iterdir()} == wanted.keys()
+    assert done.stdout.splitlines() == list(wanted.values())
+    bundle_dir = tmp_path / "desktop/runtime/freehand"
+    expected = set(wanted)
+    if backend in ("rust", "both"):
+        expected.update(notices)
+        for name in notices:
+            assert (bundle_dir / name).read_bytes() == (tmp_path / name).read_bytes()
+    if backend == "rust":
+        expected.add("backend")
+        assert (bundle_dir / "backend").read_text().strip() == "rust"
+    assert {path.name for path in bundle_dir.iterdir()} == expected

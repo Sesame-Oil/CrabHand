@@ -30,7 +30,7 @@ fi
 "#).unwrap();
     fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
     let cmd = |root: &Path| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand-rs"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabhand"));
         cmd.current_dir(root)
             .env("FREEHAND_HOME", root.join("home"))
             .env("FREEHAND_COPILOT_PYTHON", &adapter)

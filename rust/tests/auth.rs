@@ -56,7 +56,7 @@ async fn exchange(
 }
 
 fn cmd(home: &Path, origin: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand-rs"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabhand"));
     cmd.current_dir(home)
         .env("FREEHAND_HOME", home)
         .env("FREEHAND_AUTH_BASE", origin)

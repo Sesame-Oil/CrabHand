@@ -19,7 +19,7 @@ use std::{
 };
 
 fn cmd(cwd: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand-rs"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabhand"));
     cmd.current_dir(cwd)
         .env("FREEHAND_HOME", cwd.join("home"))
         .env("CLOUDSDK_CONFIG", cwd.join("gcloud-config"))

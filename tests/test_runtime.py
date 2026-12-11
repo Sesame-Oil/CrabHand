@@ -583,10 +583,10 @@ def test_harbor_can_run_a_native_binary_without_bootstrapping_python(tmp_path, m
     spec = importlib.util.spec_from_file_location("test_native_harbor_adapter", path)
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
-    binary = tmp_path / "mock-freehand-rs"
+    binary = tmp_path / "mock-crabhand"
     binary.write_text(
         '#!/bin/sh\n'
-        '[ "$1" = "--version" ] && { echo "freehand-rs test"; exit 0; }\n'
+        '[ "$1" = "--version" ] && { echo "crabhand test"; exit 0; }\n'
         'test "$1 $2 $3" = "-p - --json" || exit 1\n'
         'test "$(cat)" = "Benchmark prompt" || exit 2\n'
         'mkdir -p "$FREEHAND_HOME/rust-sessions/1"\n'
@@ -622,7 +622,7 @@ def test_harbor_can_run_a_native_binary_without_bootstrapping_python(tmp_path, m
     asyncio.run(run())
     assert (context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens) == (17, 3, 5)
     assert context.cost_usd == 0.01
-    assert context.metadata["harness"] == "freehand-rs"
+    assert context.metadata["harness"] == "crabhand"
     assert (tmp_path / "logs" / "harness" / "log" / "events.jsonl").is_file()
 
 
