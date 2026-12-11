@@ -942,6 +942,152 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
 }
 
 #[tokio::test]
+async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_turn() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::Arc;
+    use tokio::{net::TcpListener as AsyncListener, sync::Semaphore, time::timeout};
+
+    let temp = tempfile::tempdir().unwrap();
+    let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let requests = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let mock = {
+        let requests = requests.clone();
+        let release = release.clone();
+        Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let requests = requests.clone();
+                let release = release.clone();
+                async move {
+                    requests.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    let text = if body.to_string().contains("Second task") {
+                        "Second completed"
+                    } else {
+                        "First completed"
+                    };
+                    (
+                        [("content-type", "text/event-stream")],
+                        responses(message(text)),
+                    )
+                }
+            }),
+        )
+    };
+    let backend = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let mut child = cmd(temp.path())
+        .args(["--api-base", &url, "--auth", "none", "web", "--no-browser"])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let stderr = child.stderr.take().unwrap();
+    let _child = Kill(child);
+    let line = BufReader::new(stderr).lines().next().unwrap().unwrap();
+    let (url, token) = line
+        .strip_prefix("Freehand Rust browser UI: ")
+        .unwrap()
+        .split_once('#')
+        .unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |path: &str, body: Option<Value>| {
+        let url = format!("{url}api/{path}");
+        let request = match body {
+            Some(body) => http.post(url).json(&body),
+            None => http.get(url),
+        };
+        request.header("x-freehand-token", token)
+    };
+    let mut sessions = Vec::new();
+    for text in ["First task", "Second task"] {
+        let accepted = send("run", Some(json!({"text":text})))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), 202);
+        let value: Value = accepted.json().await.unwrap();
+        sessions.push(value["session"].as_str().unwrap().to_owned());
+    }
+    timeout(Duration::from_secs(5), requests.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let view = || async {
+        send("status", None)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        view().await["active_sessions"].as_object().unwrap().len(),
+        2
+    );
+    let [first, second] = sessions.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(
+        send(&format!("stop?session={first}"), Some(json!({})))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let current = view().await;
+            if current["active_sessions"][first].is_null() {
+                assert_eq!(current["active_sessions"][second]["steerable"], true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    release.add_permits(2);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let current = view().await;
+            if current["busy"] == false {
+                let events = current["events"].as_array().unwrap();
+                assert!(events.iter().any(
+                    |event| event["session"] == *second && event["text"] == "Second completed"
+                ));
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event["session"] == *first
+                            && event["text"] == "First completed")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    backend.abort();
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
     let temp = tempfile::tempdir().unwrap();

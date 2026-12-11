@@ -144,7 +144,7 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
         "rewind" => {
             let _workspace = web
                 .workspace
-                .try_lock()
+                .try_write()
                 .map_err(|_| anyhow::anyhow!("workspace is running"))?;
             let what = action.what.as_deref().unwrap_or("conversation");
             anyhow::ensure!(
@@ -396,11 +396,11 @@ pub(super) async fn projects(State(web): State<Web>, headers: HeaderMap) -> Resp
         .iter()
         .map(|row| {
             let busy = if row.path == web.cwd {
-                web.job.lock().unwrap().busy
+                web.job.lock().unwrap().busy()
             } else {
                 states
                     .get(&row.path)
-                    .is_some_and(|project| project.job.lock().unwrap().busy)
+                    .is_some_and(|project| project.job.lock().unwrap().busy())
             };
             json!({"path":row.path,"name":row.name,"standalone":row.standalone,"busy":busy})
         })
@@ -733,7 +733,7 @@ pub(super) async fn copy_files(
         );
         let _workspace = web
             .workspace
-            .try_lock()
+            .try_write()
             .map_err(|_| anyhow::anyhow!("workspace is running"))?;
         let target = web
             .projects
@@ -744,7 +744,7 @@ pub(super) async fn copy_files(
             .workspace
             .clone();
         let _target = target
-            .try_lock()
+            .try_write()
             .map_err(|_| anyhow::anyhow!("destination workspace is running"))?;
         let copied = crate::workbench::copy_files(&web.cwd, &destination, &web.home, &input.paths)?;
         Ok(json!({"copied":copied}))

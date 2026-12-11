@@ -16,7 +16,7 @@ const attachmentList = $('attachments');
 const queueList = $('queued');
 let selected = '';
 let busy = false;
-let activeSession = null;
+let activeSessions = {};
 let steerable = false;
 let after = 0;
 let waitUntil = 0;
@@ -81,10 +81,12 @@ function add(text, formatted = false) {
   if (log.childElementCount > 256) log.firstElementChild.remove();
 }
 function controls() {
+  busy = Object.hasOwn(activeSessions, selected);
+  steerable = activeSessions[selected]?.steerable === true;
   const enabled = !(snapshotBusy || pendingFiles || changingSession || sending || switchingProject);
-  $('send').disabled = !enabled || (busy && (!steerable || selected !== activeSession || pictures.length > 0));
-  $('send').textContent = busy && selected === activeSession ? 'Send steering message' : 'Run';
-  $('queue').hidden = !busy || selected !== activeSession;
+  $('send').disabled = !enabled || (busy && (!steerable || pictures.length > 0));
+  $('send').textContent = busy ? 'Send steering message' : 'Run';
+  $('queue').hidden = !busy;
   $('queue').disabled = !enabled;
   $('stop').disabled = !busy;
   $('retry').disabled = !enabled || busy || !sessions.selectedOptions[0]?.dataset.pending;
@@ -154,6 +156,7 @@ async function switchSession(id, save = true) {
   $('completion').hidden = true;
   completionVersion += 1;
   selected = id;
+  waitUntil = 0;
   sessions.value = id;
   task.disabled = true;
   controls();
@@ -221,14 +224,13 @@ async function poll() {
     const next = await api('/api/status?after=' + after, 'GET', undefined, place);
     if (place !== workspace) return;
     document.body.dataset.ready = 'true';
-    busy = next.busy;
-    activeSession = next.active_session;
-    steerable = next.steerable;
+    activeSessions = next.active_sessions || {};
     rows = next.sessions.sort((a, b) => Number(b.pinned) - Number(a.pinned));
     const options = [new Option('New session', '')];
     for (const row of rows) {
       if (row.archived && row.id !== selected) continue;
-      const option = new Option((row.pinned ? '★ ' : '') + (row.title || row.id), row.id);
+      const prefix = Object.hasOwn(activeSessions, row.id) ? 'Running · ' : row.pinned ? '★ ' : '';
+      const option = new Option(prefix + (row.title || row.id), row.id);
       if (row.unfinished) option.dataset.pending = 'yes';
       options.push(option);
     }
@@ -243,9 +245,9 @@ async function poll() {
       pictures.push(...draft.images);
       renderAttachments(); editedDraft(); controls();
     })));
+    controls();
     status.textContent = waitUntil ? 'Retry in ' + Math.max(0, Math.ceil(waitUntil - Date.now() / 1000)) + 's'
       : busy ? 'Running…' : 'Ready';
-    controls();
   } catch (e) { status.textContent = e.message; }
   finally { setTimeout(poll, 1000); }
 }
@@ -273,21 +275,20 @@ async function stream() {
   } finally { setTimeout(stream, 1000); }
 }
 async function submit(pending, queued = false) {
-  if (sending || pendingFiles || changingSession || switchingProject || (busy && selected !== activeSession)) return;
+  if (sending || pendingFiles || changingSession || switchingProject) return;
   sending = true;
   controls();
   try {
     const previous = selected;
     clearTimeout(draftTimer);
     if (busy && steerable && !pending && !queued) {
-      await api('/api/steer', 'POST', { session: activeSession, text: task.value });
+      await api('/api/steer', 'POST', { session: selected, text: task.value });
     } else {
       const result = await api('/api/run', 'POST', {
         text: task.value, session: selected || null, retry: pending, queue: queued, images: pending ? [] : pictures,
       });
-      selected = activeSession = result.session;
-      steerable = result.steerable ?? steerable;
-      busy = true;
+      selected = result.session;
+      activeSessions[selected] = { steerable: result.steerable ?? steerable };
     }
     if (!pending) {
       task.value = '';
@@ -308,7 +309,8 @@ async function submit(pending, queued = false) {
 $('run').onsubmit = e => { e.preventDefault(); submit(false); };
 $('retry').onclick = () => submit(true);
 $('queue').onclick = () => submit(false, true);
-$('stop').onclick = () => api('/api/stop', 'POST').catch(e => { status.textContent = e.message; });
+$('stop').onclick = () => api('/api/stop?session=' + pathQuery(selected), 'POST')
+  .catch(e => { status.textContent = e.message; });
 async function completeInput() {
   const node = $('completion');
   const version = ++completionVersion;
@@ -490,7 +492,7 @@ async function openWorkspace(path) {
     await remember(draftData(), old);
     workspace = path;
     selected = '';
-    activeSession = null;
+    activeSessions = {};
     after = 0;
     busy = false;
     panel.hidden = true;

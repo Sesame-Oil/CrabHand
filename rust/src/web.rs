@@ -40,7 +40,7 @@ struct Web {
     store: Store,
     http: reqwest::Client,
     job: Arc<Mutex<Job>>,
-    workspace: Arc<tokio::sync::Mutex<()>>,
+    workspace: Arc<tokio::sync::RwLock<()>>,
     projects: Arc<Mutex<BTreeMap<PathBuf, Project>>>,
     #[cfg(unix)]
     terminals: crate::pty::Terminals,
@@ -53,7 +53,7 @@ struct Web {
 #[derive(Clone, Default)]
 struct Project {
     job: Arc<Mutex<Job>>,
-    workspace: Arc<tokio::sync::Mutex<()>>,
+    workspace: Arc<tokio::sync::RwLock<()>>,
     #[cfg(unix)]
     terminals: crate::pty::Terminals,
 }
@@ -115,21 +115,34 @@ impl FromRequestParts<Web> for Workspace {
 
 #[derive(Default)]
 struct Job {
-    busy: bool,
-    stop: Option<oneshot::Sender<()>>,
-    steer: Option<tokio::sync::mpsc::Sender<String>>,
-    active_session: Option<String>,
+    active: BTreeMap<String, Running>,
     queued: BTreeMap<String, VecDeque<Queued>>,
     events: VecDeque<(u64, Value)>,
     seq: u64,
 }
 
+struct Running {
+    started: u64,
+    stop: Option<oneshot::Sender<()>>,
+    steer: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
 impl Job {
-    fn push(&mut self, mut value: Value) {
+    fn busy(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    fn latest(&self) -> Option<(&String, &Running)> {
+        self.active
+            .iter()
+            .max_by_key(|(_, running)| running.started)
+    }
+
+    fn push(&mut self, session: &str, mut value: Value) {
         self.seq += 1;
         value["sequence"] = json!(self.seq);
         if value.get("session").is_none() {
-            value["session"] = json!(self.active_session);
+            value["session"] = json!(session);
         }
         if self.events.len() == 256 {
             self.events.pop_front();
@@ -322,12 +335,12 @@ async fn ping(State(web): State<Web>, headers: HeaderMap) -> Response {
 }
 
 fn busy(web: &Web) -> bool {
-    let primary = web.job.lock().unwrap().busy;
+    let primary = web.job.lock().unwrap().busy();
     let projects = web.projects.lock().unwrap();
     if primary
         || projects
             .values()
-            .any(|project| project.job.lock().unwrap().busy)
+            .any(|project| project.job.lock().unwrap().busy())
     {
         return true;
     }
@@ -422,8 +435,15 @@ async fn status(
                 .map(move |item| json!({"id":item.id,"text":item.text,"session":session}))
         })
         .collect();
-    Json(json!({"busy":job.busy, "steerable":job.steer.is_some(), "active_session":job.active_session,
-        "events":events, "sessions":sessions, "queued":queue})).into_response()
+    let active: BTreeMap<_, _> = job
+        .active
+        .iter()
+        .map(|(session, running)| (session, json!({"steerable":running.steer.is_some()})))
+        .collect();
+    let latest = job.latest();
+    Json(json!({"busy":job.busy(),"steerable":latest.is_some_and(|(_, running)| running.steer.is_some()),
+        "active_session":latest.map(|(id, _)| id),"active_sessions":active,
+        "events":events,"sessions":sessions,"queued":queue})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -485,17 +505,11 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
     };
     if input.queue {
         let mut job = web.job.lock().unwrap();
-        if job.busy {
-            let selected = input
-                .session
-                .as_ref()
-                .filter(|id| Some(*id) == job.active_session.as_ref());
-            let Some(selected) = selected else {
-                return error(
-                    StatusCode::CONFLICT,
-                    "this session cannot accept another queued message",
-                );
-            };
+        if let Some(selected) = input
+            .session
+            .as_ref()
+            .filter(|id| job.active.contains_key(*id))
+        {
             let queue = job.queued.entry(selected.clone()).or_default();
             if queue.len() >= 8 {
                 return error(StatusCode::CONFLICT, "the queue already has eight messages");
@@ -508,27 +522,46 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             });
             return (
                 StatusCode::ACCEPTED,
-                Json(json!({"session":job.active_session,"queue_id":id})),
+                Json(json!({"session":selected,"queue_id":id})),
             )
                 .into_response();
         }
     }
-    let Ok(workspace) = web.workspace.clone().try_lock_owned() else {
-        return error(StatusCode::CONFLICT, "the workspace is already in use");
-    };
     let mut job = web.job.lock().unwrap();
-    if job.busy {
-        return error(StatusCode::CONFLICT, "a task is already running");
+    if input
+        .session
+        .as_ref()
+        .is_some_and(|id| job.active.contains_key(id))
+    {
+        return error(StatusCode::CONFLICT, "this session is already running");
     }
-    let session = match input.session {
+    let selected = match input.session {
         Some(id) => session::find(&web.home, &web.cwd, Some(&id)).and_then(|s| {
             if s.cwd != web.cwd {
                 anyhow::bail!("session does not belong to this working directory");
             }
-            Session::open(&web.home, s)
+            Session::open(&web.home, s).map(|session| (session.config.clone(), Some(session)))
         }),
-        None => Session::create(&web.home, web.cwd.clone(), state::selected_config(&web)),
+        None => Ok((state::selected_config(&web), None)),
     };
+    let (cfg, selected) = match selected {
+        Ok(value) => value,
+        Err(error_message) => return error(StatusCode::BAD_REQUEST, &error_message.to_string()),
+    };
+    let lock = web.workspace.clone();
+    // File snapshots need an isolated turn so they cannot capture changes from another session.
+    let workspace = if cfg.snapshots {
+        lock.try_write_owned().map(|guard| (Some(guard), None))
+    } else {
+        lock.try_read_owned().map(|guard| (None, Some(guard)))
+    };
+    let Ok(workspace) = workspace else {
+        return error(
+            StatusCode::CONFLICT,
+            "the workspace is in use by an exclusive operation",
+        );
+    };
+    let session = selected.map_or_else(|| Session::create(&web.home, web.cwd.clone(), cfg), Ok);
     let session = match session {
         Ok(s) => s,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -539,12 +572,23 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
     let (stop, mut cancel) = oneshot::channel();
     let (send, steering) = Steering::interactive(&session.config);
     let steerable = true;
-    job.active_session = Some(id.clone());
-    job.steer = Some(send);
-    job.busy = true;
-    job.stop = Some(stop);
-    job.push(json!({"type":"user", "text":if input.retry { "(retry unfinished turn)" } else { text.trim() }}));
+    let started = job.seq;
+    job.active.insert(
+        id.clone(),
+        Running {
+            started,
+            steer: Some(send),
+            stop: Some(stop),
+        },
+    );
+    let user_text = if input.retry {
+        "(retry unfinished turn)"
+    } else {
+        text.trim()
+    };
+    job.push(&id, json!({"type":"user","text":user_text}));
     let shared = web.job.clone();
+    let running = id.clone();
     tokio::spawn(async move {
         let _workspace = workspace;
         let mut agent = Agent {
@@ -568,7 +612,7 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             let result = agent
                 .run_item_with_steering(
                     item,
-                    |e| shared.lock().unwrap().push(e),
+                    |e| shared.lock().unwrap().push(&running, e),
                     async {
                         (&mut cancel).await?;
                         Ok(())
@@ -578,15 +622,25 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                 .await;
             let mut job = shared.lock().unwrap();
             let failure = result.err().map(|e| e.to_string());
-            job.push(json!({"type":"result", "status":agent.session.info.status, "error":failure}));
-            if failure.is_none() {
+            job.push(
+                &running,
+                json!({"type":"result","status":agent.session.info.status,"error":failure}),
+            );
+            if failure.is_none()
+                && job
+                    .active
+                    .get(&running)
+                    .is_some_and(|active| active.stop.is_some())
+            {
                 if let Some(message) = job
                     .queued
                     .get_mut(&agent.session.info.id)
                     .and_then(VecDeque::pop_front)
                 {
                     let (send, channel) = Steering::interactive(&agent.session.config);
-                    job.steer = Some(send);
+                    if let Some(active) = job.active.get_mut(&running) {
+                        active.steer = Some(send);
+                    }
                     steering = channel;
                     let text = commands::expand(
                         agent.session.home(),
@@ -595,15 +649,12 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                         &message.text,
                     )
                     .unwrap_or(message.text);
-                    job.push(json!({"type":"user","text":text}));
+                    job.push(&running, json!({"type":"user","text":text}));
                     next = Some((text, message.images));
                     continue;
                 }
             }
-            job.busy = false;
-            job.stop = None;
-            job.steer = None;
-            job.active_session = None;
+            job.active.remove(&running);
             job.queued.retain(|_, queue| !queue.is_empty());
             break;
         }
@@ -723,7 +774,7 @@ async fn git_action(
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
-    let Ok(_workspace) = web.workspace.try_lock() else {
+    let Ok(_workspace) = web.workspace.try_write() else {
         return error(
             StatusCode::CONFLICT,
             "wait until the current task has finished",
@@ -764,18 +815,18 @@ async fn steer(
         );
     }
     let mut job = web.job.lock().unwrap();
-    if job.active_session.as_ref() != Some(&input.session)
-        || job
-            .steer
-            .as_ref()
-            .is_none_or(|tx| tx.try_send(text.to_owned()).is_err())
-    {
+    let can_send = job
+        .active
+        .get(&input.session)
+        .and_then(|turn| turn.steer.as_ref())
+        .is_some_and(|tx| tx.try_send(text.to_owned()).is_ok());
+    if !can_send {
         return error(
             StatusCode::CONFLICT,
             "this turn cannot accept another steering message",
         );
     }
-    job.push(json!({"type":"user", "text":text}));
+    job.push(&input.session, json!({"type":"user", "text":text}));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -795,7 +846,7 @@ fn snapshot_session(
             "open the URL printed by Freehand",
         )));
     }
-    if web.job.lock().unwrap().busy {
+    if web.job.lock().unwrap().active.contains_key(&target.session) {
         return Err(Box::new(error(
             StatusCode::CONFLICT,
             "wait until the current task has finished",
@@ -823,7 +874,7 @@ async fn snapshot_diff(
         Ok(session) => session,
         Err(error) => return *error,
     };
-    let Ok(_workspace) = web.workspace.try_lock() else {
+    let Ok(_workspace) = web.workspace.try_read() else {
         return error(StatusCode::CONFLICT, "the workspace is already in use");
     };
     match snapshots::diff(&session, None).await {
@@ -848,7 +899,7 @@ async fn snapshot_undo(
         Ok(session) => session,
         Err(error) => return *error,
     };
-    let Ok(_workspace) = web.workspace.try_lock() else {
+    let Ok(_workspace) = web.workspace.try_write() else {
         return error(StatusCode::CONFLICT, "the workspace is already in use");
     };
     match snapshots::undo(&session).await {
@@ -857,14 +908,28 @@ async fn snapshot_undo(
     }
 }
 
-async fn stop(Workspace(web): Workspace, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct StopTarget {
+    session: Option<String>,
+}
+
+async fn stop(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Query(target): Query<StopTarget>,
+) -> Response {
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "open the URL printed by Freehand");
     }
     let mut job = web.job.lock().unwrap();
-    job.steer = None;
-    if let Some(stop) = job.stop.take() {
-        let _ = stop.send(());
+    let session = target
+        .session
+        .or_else(|| job.latest().map(|(id, _)| id.clone()));
+    if let Some(active) = session.and_then(|id| job.active.get_mut(&id)) {
+        active.steer = None;
+        if let Some(stop) = active.stop.take() {
+            let _ = stop.send(());
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }
