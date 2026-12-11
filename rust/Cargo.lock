@@ -371,6 +371,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "reqwest",
+ "ring",
  "rpassword",
  "serde",
  "serde_json",

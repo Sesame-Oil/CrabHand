@@ -22,6 +22,8 @@ fn cmd(cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand-rs"));
     cmd.current_dir(cwd)
         .env("FREEHAND_HOME", cwd.join("home"))
+        .env("CLOUDSDK_CONFIG", cwd.join("gcloud-config"))
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
         .env("NO_PROXY", "127.0.0.1");
     cmd
 }

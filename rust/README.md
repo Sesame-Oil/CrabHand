@@ -68,7 +68,8 @@ to list commands.
   `freehand-rs login copilot --allow-plaintext --default`. All other agent providers run without this adapter.
 - Vertex AI Gemini and Claude via Google Application Default Credentials. Run `gcloud auth application-default login`,
   then `freehand-rs login vertex --project PROJECT` or `freehand-rs login vertex-claude --project PROJECT`. Set a
-  different model with `--model`. Rust uses `gcloud` to obtain the token; it does not store it in `auth.json`.
+  different model with `--model`. Rust supports user and service-account credential files and Google Cloud instance
+  credentials. Other credential file types use `gcloud` for token exchange. Access tokens stay in memory.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.
   The client falls back to HTTP if WebSocket transport is unavailable.
@@ -117,7 +118,7 @@ to list commands.
 | Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
 | GitHub | The web workbench opens the compare page to prepare pull requests |
 | Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
-| Vertex AI | The Google access token comes from `gcloud` |
+| Vertex AI | Federated credential files use `gcloud` |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running
