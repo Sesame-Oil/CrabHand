@@ -1,3 +1,7 @@
+mod acp;
+mod mcp_cli;
+#[cfg(unix)]
+mod mcp_persistent;
 mod web;
 
 use anyhow::{Context, Result, bail};
@@ -5,6 +9,7 @@ use clap::{Parser, Subcommand};
 use freehand_rs::{
     agent::Agent,
     auth::{self, Store},
+    commands,
     config::{self, Auth, Config, Provider, Settings},
     session::{self, Session},
 };
@@ -84,10 +89,24 @@ enum Action {
         #[arg(value_parser = ["openai", "anthropic"])]
         api_key: Option<String>,
     },
+    /// Serve an Agent Client Protocol v1 endpoint on stdio.
+    Acp,
+    /// List installed skills, including project skills when trusted.
+    Skills,
+    /// Configure or use Model Context Protocol servers.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<mcp_cli::Action>,
+    },
     /// Show which credentials are available without printing them.
     Status,
     /// List models from the configured provider.
     Models,
+    /// Create or merge a linked Git worktree.
+    Worktree {
+        #[command(subcommand)]
+        action: Worktree,
+    },
     /// Check the local Rust environment without making a network request.
     Doctor,
     /// List, export or delete Rust sessions.
@@ -111,6 +130,18 @@ enum Action {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Worktree {
+    /// Create a linked worktree on a new branch.
+    New {
+        branch: String,
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Merge this linked worktree into the branch in its main worktree.
+    MergeBack,
 }
 
 #[derive(Subcommand)]
@@ -288,7 +319,38 @@ fn stats(home: &Path, cwd: &Path, all: bool) -> Result<Value> {
     Ok(json!({"sessions":sessions.len(),"input_tokens":input,"output_tokens":output}))
 }
 
-async fn run(args: Args) -> Result<()> {
+fn show_skills(home: &Path, cwd: &Path, trusted: bool) {
+    let skills = commands::skills(home, cwd, trusted);
+    if skills.is_empty() {
+        println!("No skills. Put each skill in its own directory with a SKILL.md file in:");
+        for root in commands::skill_dirs(home, cwd, trusted) {
+            println!("  {}", root.display());
+        }
+    }
+    for skill in skills {
+        let description: String = skill.description.chars().take(100).collect();
+        println!(
+            "{}  {description}\n    {}",
+            skill.name,
+            skill.path.display()
+        );
+    }
+    if !trusted {
+        println!("Project skills are disabled. Use --trust-project to include them.");
+    }
+}
+
+fn expand(home: &Path, agent: &Agent, text: &str) -> String {
+    commands::expand(
+        home,
+        &agent.session.info.cwd,
+        agent.session.config.trusted,
+        text,
+    )
+    .unwrap_or_else(|| text.to_owned())
+}
+
+async fn run(args: Args) -> Result<ExitCode> {
     let home = config::home()?;
     let cwd = env::current_dir()?.canonicalize()?;
     let overrides = Settings {
@@ -331,6 +393,13 @@ async fn run(args: Args) -> Result<()> {
                 store.logout().await?;
             }
         }
+        Some(Action::Acp) => acp::serve(home, overrides, args.trust_project, store, http).await?,
+        Some(Action::Skills) => show_skills(&home, &cwd, args.trust_project),
+        Some(Action::Mcp { action }) => {
+            if !mcp_cli::run(&home, http, action).await? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Some(Action::Status) => println!("{}", serde_json::to_string_pretty(&store.status()?)?),
         Some(Action::Models) => {
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
@@ -360,6 +429,22 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
         }
+        Some(Action::Worktree { action }) => match action {
+            Worktree::New { branch, base } => {
+                println!(
+                    "{}",
+                    freehand_rs::worktree::create(&home, &cwd, &branch, base.as_deref())
+                        .await?
+                        .display()
+                );
+            }
+            Worktree::MergeBack => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&freehand_rs::worktree::merge_back(&cwd).await?)?
+                );
+            }
+        },
         Some(Action::Doctor) => {
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
             let bash = env::var_os("PATH")
@@ -432,9 +517,10 @@ async fn run(args: Args) -> Result<()> {
                 if task.trim().is_empty() {
                     bail!("task must not be empty");
                 }
+                let task = expand(&home, &agent, task.trim());
                 send_turn(
                     &mut agent,
-                    Some((task.trim(), &args.image)),
+                    Some((task.as_str(), &args.image)),
                     args.json,
                     false,
                 )
@@ -461,11 +547,34 @@ async fn run(args: Args) -> Result<()> {
                     if input.is_empty() {
                         continue;
                     }
-                    if matches!(input.as_str(), "/exit" | "/quit") {
-                        break;
+                    match input.as_str() {
+                        "/exit" | "/quit" => break,
+                        "/skills" => {
+                            show_skills(
+                                &home,
+                                &agent.session.info.cwd,
+                                agent.session.config.trusted,
+                            );
+                            continue;
+                        }
+                        "/help" => {
+                            println!(
+                                "/help  show commands\n/skills  list skills\n/retry  retry an unfinished turn\n/exit  leave"
+                            );
+                            for (name, command) in commands::available(
+                                &home,
+                                &agent.session.info.cwd,
+                                agent.session.config.trusted,
+                            ) {
+                                println!("/{name}  {}", command.description);
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
-                    let message =
-                        (input != "/retry").then_some((input.as_str(), images.as_slice()));
+                    let retry = input == "/retry";
+                    let input = expand(&home, &agent, &input);
+                    let message = (!retry).then_some((input.as_str(), images.as_slice()));
                     if let Err(error) = send_turn(&mut agent, message, false, true).await {
                         eprintln!("Error: {error:#}");
                     }
@@ -474,14 +583,14 @@ async fn run(args: Args) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
     match run(args).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error:#}");
             ExitCode::FAILURE

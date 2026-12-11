@@ -60,9 +60,47 @@ pub struct Reply {
     pub incomplete: bool,
 }
 
-pub fn user(provider: Provider, text: &str, images: &[PathBuf]) -> Result<Value> {
+pub fn user(provider: Provider, text: &str, paths: &[PathBuf]) -> Result<Value> {
+    let mut images = Vec::new();
+    for path in paths {
+        if fs::metadata(path)?.len() > 4_000_000 {
+            bail!("image is larger than 4 MB: {}", path.display());
+        }
+        let data = fs::read(path)?;
+        let kind =
+            image_mime(&data).with_context(|| format!("unsupported image: {}", path.display()))?;
+        images.push((kind, data));
+    }
+    Ok(user_body(provider, text, &images))
+}
+
+pub fn image_mime(data: &[u8]) -> Option<&'static str> {
+    match data {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+pub fn user_body(provider: Provider, text: &str, images: &[(&str, Vec<u8>)]) -> Value {
     if provider == Provider::OpenaiChat && images.is_empty() {
-        return Ok(json!({"role":"user", "content":text}));
+        return json!({"role":"user", "content":text});
     }
     let text_type = if provider == Provider::OpenaiResponses {
         "input_text"
@@ -70,44 +108,19 @@ pub fn user(provider: Provider, text: &str, images: &[PathBuf]) -> Result<Value>
         "text"
     };
     let mut content = vec![json!({"type":text_type, "text":text})];
-    for path in images {
-        if fs::metadata(path)?.len() > 4_000_000 {
-            bail!("image is larger than 4 MB: {}", path.display());
-        }
-        let data = fs::read(path)?;
-        let kind = match data.as_slice() {
-            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "image/png",
-            [0xff, 0xd8, 0xff, ..] => "image/jpeg",
-            [b'G', b'I', b'F', b'8', ..] => "image/gif",
-            [
-                b'R',
-                b'I',
-                b'F',
-                b'F',
-                _,
-                _,
-                _,
-                _,
-                b'W',
-                b'E',
-                b'B',
-                b'P',
-                ..,
-            ] => "image/webp",
-            _ => bail!("unsupported image: {}", path.display()),
-        };
-        let encoded = STANDARD.encode(&data);
+    for (kind, data) in images {
+        let encoded = STANDARD.encode(data);
         content.push(match provider {
             Provider::OpenaiResponses => json!({"type":"input_image", "image_url":format!("data:{kind};base64,{encoded}")}),
             Provider::OpenaiChat => json!({"type":"image_url", "image_url":{"url":format!("data:{kind};base64,{encoded}")}}),
             Provider::Anthropic => json!({"type":"image", "source":{"type":"base64","media_type":kind,"data":encoded}}),
         });
     }
-    Ok(if provider == Provider::OpenaiResponses {
+    if provider == Provider::OpenaiResponses {
         json!({"type":"message","role":"user","content":content})
     } else {
         json!({"role":"user","content":content})
-    })
+    }
 }
 
 pub fn tool_result(provider: Provider, id: &str, output: &str) -> Value {

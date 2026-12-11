@@ -1,7 +1,11 @@
 pub mod agent;
 pub mod auth;
+pub mod commands;
 pub mod config;
+pub mod mcp;
 pub mod provider;
 pub mod session;
 mod tool;
 mod usage;
+pub mod wire;
+pub mod worktree;

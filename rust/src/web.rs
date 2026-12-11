@@ -9,6 +9,7 @@ use axum::{
 use freehand_rs::{
     agent::Agent,
     auth::{Store, open_browser},
+    commands,
     config::Config,
     session::{self, Session},
 };
@@ -203,6 +204,8 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let id = session.info.id.clone();
+    let text = commands::expand(&web.home, &session.info.cwd, session.config.trusted, &text)
+        .unwrap_or(text);
     let (stop, cancel) = oneshot::channel();
     job.busy = true;
     job.stop = Some(stop);

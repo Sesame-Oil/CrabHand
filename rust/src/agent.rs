@@ -30,14 +30,30 @@ impl Agent {
     pub async fn run_with_cancel(
         &mut self,
         input: Option<(&str, &[PathBuf])>,
+        event: impl FnMut(Value),
+        cancelled: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<String> {
+        let input = if let Some((text, images)) = input {
+            Some((
+                text,
+                provider::user(self.session.config.provider, text, images)?,
+            ))
+        } else {
+            None
+        };
+        self.run_item(input, event, cancelled).await
+    }
+
+    pub async fn run_item(
+        &mut self,
+        input: Option<(&str, Value)>,
         mut event: impl FnMut(Value),
         cancelled: impl std::future::Future<Output = Result<()>>,
     ) -> Result<String> {
         let cfg = self.session.config.clone();
         self.session.reload_items()?;
         provider::repair(cfg.provider, &mut self.session.items);
-        if let Some((text, images)) = input {
-            let user = provider::user(cfg.provider, text, images)?;
+        if let Some((text, user)) = input {
             self.session.items.push(user);
             if self.session.info.title.is_none() {
                 self.session.info.title = Some(text.chars().take(100).collect());

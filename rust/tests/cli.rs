@@ -290,6 +290,9 @@ fn chat_and_anthropic_parse_streaming_text() {
 #[tokio::test]
 async fn browser_api_denies_missing_key_and_runs_a_task() {
     let temp = tempfile::tempdir().unwrap();
+    let commands = temp.path().join("home/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("check.md"), "Check $ARGUMENTS.").unwrap();
     let mock = server(
         "/v1/responses",
         vec![(
@@ -337,7 +340,7 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
     let out = http
         .post(format!("{url}api/run"))
         .header("x-freehand-token", token)
-        .json(&json!({"text":"try it"}))
+        .json(&json!({"text":"/check the website"}))
         .send()
         .await
         .unwrap();
@@ -366,5 +369,61 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(mock.task.join().unwrap().len(), 1);
+    let calls = mock.task.join().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["input"][0]["content"][0]["text"],
+        "Check the website."
+    );
+}
+
+#[test]
+fn headless_slash_commands_use_session_project_trust() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join(".freehand/commands")).unwrap();
+    std::fs::write(
+        root.join(".freehand/commands/notes.md"),
+        "Write notes on $ARGUMENTS.",
+    )
+    .unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("untrusted")),
+            ),
+            ("200 OK", "text/event-stream", responses(message("trusted"))),
+        ],
+    );
+    for flags in [&[][..], &["--trust-project"][..]] {
+        let out = cmd(root)
+            .args([
+                "--api-base",
+                &mock.url,
+                "--auth",
+                "none",
+                "-p",
+                "/notes releases",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let requests = mock.task.join().unwrap();
+    assert_eq!(
+        requests[0]["input"][0]["content"][0]["text"],
+        "/notes releases"
+    );
+    assert_eq!(
+        requests[1]["input"][0]["content"][0]["text"],
+        "Write notes on releases."
+    );
 }

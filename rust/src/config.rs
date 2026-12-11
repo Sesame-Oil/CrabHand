@@ -153,12 +153,30 @@ pub fn home() -> Result<PathBuf> {
 }
 
 pub fn settings(home: &std::path::Path) -> Result<Settings> {
+    serde_json::from_value(serde_json::Value::Object(document(home)?))
+        .with_context(|| format!("read {}", home.join("config.json").display()))
+}
+
+pub fn document(home: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>> {
     let path = home.join("config.json");
     match fs::read(&path) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
+}
+
+pub fn edit_document(
+    home: &std::path::Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+) -> Result<()> {
+    use crate::session::{private_dir, private_file, write_json};
+    private_dir(home)?;
+    let lock = private_file(&home.join("config.lock"), false)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let mut data = document(home)?;
+    edit(&mut data)?;
+    write_json(&home.join("config.json"), &data)
 }
