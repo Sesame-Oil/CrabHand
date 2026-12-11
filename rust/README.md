@@ -39,7 +39,9 @@ web dashboard. The terminal uses a line-based prompt; EOF and `/exit` quit, and 
 
 The prototype is not a drop-in replacement for the Python edition. It does not yet port the full-screen terminal UI,
 the original web/desktop UI, ACP, MCP, Copilot, Vertex, snapshots/worktrees, skills, WebSocket steering, or advanced
-context management. Provider support has been verified offline with scripted servers, not live sign-ins or endpoints.
+context management. Offline tests use loopback servers to exercise providers, OAuth/PKCE and token rotation; they do
+not validate live sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows
+without running the agent there.
 
 It reads compatible settings from `$FREEHAND_HOME/config.json` (default `~/.freehand`) and reuses `auth.json` with the
 same lock so rotated tokens stay synchronized. Rust sessions are separate in `$FREEHAND_HOME/rust-sessions`;

@@ -235,7 +235,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
-    async fn plan_limit_resumes_same_request_after_one_minute_without_rerunning_bash() {
+    async fn plan_limit_polls_then_waits_for_a_reported_reset_without_rerunning_bash() {
         type Requests = Arc<Mutex<Vec<Value>>>;
         async fn fake(
             State(requests): State<Requests>,
@@ -254,6 +254,10 @@ mod tests {
                 2 => (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(json!({"error":{"type":"usage_limit_reached"}})),
+                ),
+                3 => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error":{"type":"usage_limit_reached","resets_in_seconds":125}})),
                 ),
                 _ => (
                     StatusCode::OK,
@@ -298,12 +302,13 @@ mod tests {
                 Some(("count", &[])),
                 |event| {
                     if event["layer"] == "usage_limit" {
-                        waits.push(event["wait_s"].as_f64().unwrap());
+                        let seconds = event["wait_s"].as_f64().unwrap();
+                        waits.push((seconds, event["scheduled"].as_bool().unwrap()));
                         tokio::time::pause();
-                        paused_at = Some(tokio::time::Instant::now());
+                        paused_at = Some((tokio::time::Instant::now(), seconds));
                     } else if event["type"] == "model_call" {
-                        if let Some(start) = paused_at.take() {
-                            assert!(start.elapsed() >= Duration::from_secs(60));
+                        if let Some((start, seconds)) = paused_at.take() {
+                            assert!(start.elapsed() >= Duration::from_secs_f64(seconds));
                             tokio::time::resume();
                         }
                     }
@@ -313,14 +318,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, "done");
-        assert_eq!(waits, vec![60.0]);
+        assert_eq!(waits, vec![(60.0, false), (125.0, true)]);
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[1], requests[2]);
+        assert_eq!(requests[2], requests[3]);
         assert_eq!(
             std::fs::read_to_string(folder.path().join("count.txt")).unwrap(),
             "once\n"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plan_limit_can_be_cancelled_and_does_not_wait_if_disabled_or_over_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                post(|State(requests): State<Arc<AtomicUsize>>| async move {
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error":{"type":"usage_limit_reached"}})),
+                    )
+                }),
+            )
+            .with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (auto_resume, budget, expected_status) in [
+            (true, None, "error"),
+            (false, None, "stopped_usage_limit"),
+            (true, Some(59.0), "stopped_usage_limit"),
+        ] {
+            requests.store(0, Ordering::Relaxed);
+            let home = tempfile::tempdir().unwrap();
+            let cfg = Config::new(
+                Settings {
+                    api_base: Some(api_base.clone()),
+                    auto_resume_usage_limit: Some(auto_resume),
+                    retry_budget_s: budget,
+                    ..Settings::default()
+                },
+                Settings::default(),
+                false,
+            )
+            .unwrap();
+            let http = Client::builder().no_proxy().build().unwrap();
+            let mut store = Store::new(home.path(), http.clone());
+            store.fake_chatgpt = true;
+            let session = Session::create(home.path(), home.path().into(), cfg).unwrap();
+            let mut agent = Agent {
+                session,
+                store,
+                http,
+            };
+            let notify = Notify::new();
+            let mut waits = 0;
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                agent.run_with_cancel(
+                    Some(("test", &[])),
+                    |event| {
+                        if event["layer"] == "usage_limit" {
+                            waits += 1;
+                            notify.notify_one();
+                        }
+                    },
+                    async {
+                        notify.notified().await;
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+            .expect("usage limit test timed out")
+            .unwrap_err();
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+            assert_eq!(waits, usize::from(expected_status == "error"));
+            if expected_status == "error" {
+                assert_eq!(result.to_string(), "interrupted by user");
+            } else {
+                assert!(
+                    result
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(ApiError::plan_limit)
+                );
+            }
+            let id = agent.session.info.id.clone();
+            drop(agent);
+            let persisted = crate::session::find(home.path(), home.path(), Some(&id)).unwrap();
+            assert_eq!(persisted.status, expected_status);
+            assert!(persisted.unfinished);
+        }
         server.abort();
     }
 }

@@ -68,6 +68,8 @@ pub struct Store {
     http: Client,
     #[cfg(test)]
     pub(crate) fake_chatgpt: bool,
+    #[cfg(test)]
+    oauth_origin: Option<Url>,
 }
 
 impl Store {
@@ -77,6 +79,8 @@ impl Store {
             http,
             #[cfg(test)]
             fake_chatgpt: false,
+            #[cfg(test)]
+            oauth_origin: None,
         }
     }
 
@@ -252,7 +256,11 @@ impl Store {
     }
 
     async fn token(&self, fields: &[(&str, &str)]) -> Result<Value> {
-        let url = auth_base()?.join("/api/accounts/oauth/token")?;
+        #[cfg(test)]
+        let base = self.oauth_origin.clone().map_or_else(auth_base, Ok)?;
+        #[cfg(not(test))]
+        let base = auth_base()?;
+        let url = base.join("/api/accounts/oauth/token")?;
         let response = self
             .http
             .post(url)
@@ -585,4 +593,110 @@ pub fn open_browser(url: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use axum::{Form, Json, Router, extract::State, http::StatusCode, routing::post};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    #[tokio::test]
+    async fn expired_chatgpt_credentials_rotate_once_for_concurrent_readers() {
+        async fn refresh(
+            State(calls): State<Arc<AtomicUsize>>,
+            Form(form): Form<HashMap<String, String>>,
+        ) -> (StatusCode, Json<Value>) {
+            let count = calls.fetch_add(1, Ordering::Relaxed);
+            let expected = match count {
+                0 => "local-old-refresh-marker",
+                1 => "local-new-refresh-marker",
+                _ => return (StatusCode::BAD_REQUEST, Json(json!({}))),
+            };
+            let valid = [
+                ("grant_type", "refresh_token"),
+                ("client_id", "local-test-client"),
+                ("resource", OPENAI_BASE),
+                ("refresh_token", expected),
+            ];
+            if valid
+                .iter()
+                .any(|(key, value)| form.get(*key).is_none_or(|got| got != value))
+            {
+                return (StatusCode::BAD_REQUEST, Json(json!({})));
+            }
+            time::sleep(Duration::from_millis(50)).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token": format!("local-access-marker-{count}"),
+                    "refresh_token": "local-new-refresh-marker",
+                    "expires_in": 3600,
+                })),
+            )
+        }
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/api/accounts/oauth/token", post(refresh))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Client::builder().no_proxy().build().unwrap();
+        let mut store = Store::new(home.path(), http);
+        store.oauth_origin = Some(Url::parse(&origin).unwrap());
+        store
+            .save(&json!({
+                "active": "local-test-account",
+                "accounts": { "local-test-account": {
+                    "client_id": "local-test-client",
+                    "plan_usage": true,
+                    "access_token": "local-old-access-marker",
+                    "refresh_token": "local-old-refresh-marker",
+                    "expires_at": 1,
+                } },
+            }))
+            .unwrap();
+        let cfg = Config::new(
+            Settings::default(),
+            Settings {
+                auth: Some(Auth::Chatgpt),
+                ..Settings::default()
+            },
+            false,
+        )
+        .unwrap();
+        let second_reader = store.clone();
+        time::timeout(Duration::from_secs(10), async {
+            let (a, b) = tokio::try_join!(
+                store.credential(&cfg, false),
+                second_reader.credential(&cfg, false)
+            )
+            .unwrap();
+            for credential in [a, b] {
+                assert_eq!(credential.kind, Kind::Chatgpt);
+                assert!(credential.token.as_deref() == Some("local-access-marker-0"));
+                assert_eq!(credential.subject.as_deref(), Some("local-test-account"));
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let fresh_reader = store.clone();
+            let cached = fresh_reader.credential(&cfg, false).await.unwrap();
+            assert!(cached.token.as_deref() == Some("local-access-marker-0"));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let forced = store.credential(&cfg, true).await.unwrap();
+            assert!(forced.token.as_deref() == Some("local-access-marker-1"));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        })
+        .await
+        .expect("local OAuth refresh test timed out");
+        server.abort();
+    }
 }
