@@ -7,9 +7,12 @@ const run = document.querySelector('#run');
 const send = document.querySelector('#send');
 const stop = document.querySelector('#stop');
 const retry = document.querySelector('#retry');
+const diff = document.querySelector('#diff');
+const undo = document.querySelector('#undo');
 let after = 0;
 let busy = false;
 let wait = 0;
+let snapshotBusy = false;
 let wanted = '';
 async function api(path, method = 'GET', data) {
   const res = await fetch(path, { method, cache: 'no-store', headers: {
@@ -27,9 +30,10 @@ function add(text) {
   if (log.children.length > 256) log.firstElementChild.remove();
 }
 function controls() {
-  send.disabled = busy;
+  send.disabled = busy || snapshotBusy;
+  diff.disabled = undo.disabled = busy || snapshotBusy || !sessions.value;
   stop.disabled = !busy;
-  retry.disabled = busy || !sessions.value || !sessions.selectedOptions[0]?.dataset.pending;
+  retry.disabled = snapshotBusy || busy || !sessions.value || !sessions.selectedOptions[0]?.dataset.pending;
 }
 sessions.onchange = () => { wanted = sessions.value; controls(); };
 async function poll() {
@@ -49,6 +53,7 @@ async function poll() {
       after = e.sequence;
       if (e.type === 'user') add(`You: ${e.text}`);
       if (e.type === 'text') add(e.text);
+      if (e.type === 'snapshot_error') add(e.message);
       if (e.type === 'tool_start') add(`Running ${e.name}`);
       if (e.type === 'retry') { wait = e.retry_at; add(`${e.reason}. Retrying in ${Math.ceil(e.wait_s)}s.`); }
       if (e.type === 'model_call' || e.type === 'result') wait = 0;
@@ -71,4 +76,24 @@ async function submit(pending) {
 run.onsubmit = e => { e.preventDefault(); submit(false); };
 retry.onclick = () => submit(true);
 stop.onclick = async () => { try { await api('/api/stop', 'POST'); } catch (e) { add(e.message); } };
+async function snapshot(restore) {
+  const session = sessions.value;
+  if (!session || busy || snapshotBusy) return;
+  if (restore && !window.confirm('Undo the last recorded turn’s file changes? The conversation will stay.')) return;
+  snapshotBusy = true;
+  controls();
+  try {
+    if (restore) {
+      await api('/api/snapshots/undo', 'POST', { session });
+      add('Undid the last recorded file changes.');
+    } else {
+      const result = await api(`/api/snapshots?session=${encodeURIComponent(session)}`);
+      add((result.patch || 'No included file changes.') + (result.truncated ? '\n[Diff truncated]' : ''));
+    }
+  } catch (e) { add(e.message); }
+  finally { snapshotBusy = false; controls(); }
+}
+diff.onclick = () => snapshot(false);
+undo.onclick = () => snapshot(true);
+
 poll();

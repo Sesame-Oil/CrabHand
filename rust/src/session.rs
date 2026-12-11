@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub const ACP_MCP_ENV: &str = "FREEHAND_RS_ACP_MCP";
+
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,6 +86,7 @@ pub struct Session {
     pub config: Config,
     pub items: Vec<Value>,
     pub prompt: String,
+    pub acp_mcp: Option<PathBuf>,
     _lock: File,
 }
 
@@ -184,6 +187,7 @@ impl Session {
             config,
             items: vec![],
             prompt,
+            acp_mcp: None,
             _lock: lock,
         };
         session.save()?;
@@ -204,6 +208,7 @@ impl Session {
             config,
             items,
             prompt,
+            acp_mcp: None,
             _lock: lock,
         })
     }

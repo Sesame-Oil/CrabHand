@@ -35,6 +35,7 @@ pub enum Auth {
     Auto,
     Chatgpt,
     ApiKey,
+    Google,
     None,
 }
 
@@ -49,6 +50,7 @@ pub struct Settings {
     pub reasoning_effort: Option<String>,
     pub auto_resume_usage_limit: Option<bool>,
     pub stream: Option<bool>,
+    pub snapshots: Option<bool>,
     pub retry_budget_s: Option<f64>,
     pub bash_timeout_s: Option<u64>,
     pub max_turns: Option<usize>,
@@ -65,6 +67,8 @@ pub struct Config {
     pub reasoning_effort: Option<String>,
     pub auto_resume_usage_limit: bool,
     pub stream: bool,
+    #[serde(default)]
+    pub snapshots: bool,
     pub retry_budget_s: Option<f64>,
     pub bash_timeout_s: u64,
     pub max_turns: usize,
@@ -103,6 +107,7 @@ impl Config {
                 .or(settings.auto_resume_usage_limit)
                 .unwrap_or(true),
             stream: overrides.stream.or(settings.stream).unwrap_or(true),
+            snapshots: overrides.snapshots.or(settings.snapshots).unwrap_or(false),
             retry_budget_s: settings.retry_budget_s,
             bash_timeout_s: settings.bash_timeout_s.unwrap_or(120).max(1),
             max_turns: settings.max_turns.unwrap_or(1000).max(1),
@@ -123,6 +128,9 @@ impl Config {
             || url.host().is_none()
         {
             bail!("API base must be an HTTP(S) URL without credentials, query, or fragment");
+        }
+        if self.auth == Auth::Google {
+            crate::vertex::validate(&url, self.provider, &self.model)?;
         }
         if self.auth == Auth::Chatgpt && !self.allows_plan_auth() {
             bail!("ChatGPT sign-in may only be used with the official OpenAI Responses API");

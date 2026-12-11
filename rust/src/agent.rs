@@ -2,6 +2,7 @@ use crate::{
     auth::{Kind, Store},
     provider::{self, ApiError, Reply},
     session::{Session, now, private_dir},
+    snapshots::{self, Pending},
     tool, usage,
 };
 use anyhow::{Context, Result, bail};
@@ -65,13 +66,25 @@ impl Agent {
         self.session.info.status = "running".into();
         self.session.save()?;
         event(json!({"type":"session", "id":self.session.info.id}));
+        let mut snapshot = None;
         let result = tokio::select! {
-            result = self.turn(&mut event) => result,
+            result = self.turn(&mut event, &mut snapshot) => result,
             interrupted = cancelled => match interrupted {
                 Ok(()) => Err(anyhow::anyhow!("interrupted by user")),
                 Err(error) => Err(error),
             },
         };
+        if let Some(snapshot) = snapshot {
+            match tokio::time::timeout(Duration::from_secs(40), snapshot.finish(&self.session))
+                .await
+            {
+                Ok(Ok(Some(id))) => event(json!({"type":"snapshot", "id":id})),
+                Ok(Ok(None)) => (),
+                _ => event(
+                    json!({"type":"snapshot_error", "message":"Could not finish turn snapshot"}),
+                ),
+            }
+        }
         let usage_limit = result
             .as_ref()
             .err()
@@ -91,7 +104,12 @@ impl Agent {
         result
     }
 
-    async fn turn(&mut self, event: &mut impl FnMut(Value)) -> Result<String> {
+    async fn turn(
+        &mut self,
+        event: &mut impl FnMut(Value),
+        snapshot: &mut Option<Pending>,
+    ) -> Result<String> {
+        let mut checked_snapshot = false;
         let cfg = self.session.config.clone();
         let logs = self.session.dir.join("outputs");
         let mut text = String::new();
@@ -110,6 +128,23 @@ impl Agent {
             self.session.items.extend(reply.items);
             self.session.save()?;
             for (index, call) in reply.calls.iter().enumerate() {
+                if cfg.snapshots && !checked_snapshot && call.name == "bash" {
+                    checked_snapshot = true;
+                    let label = self.session.info.title.as_deref().unwrap_or("turn");
+                    match tokio::time::timeout(
+                        Duration::from_secs(40),
+                        snapshots::Pending::start(&self.session, label),
+                    )
+                    .await
+                    {
+                        Ok(Ok(checkpoint)) => *snapshot = Some(checkpoint),
+                        Ok(Err(error)) => {
+                            return Err(error)
+                                .context("could not start turn snapshot; Bash was not run");
+                        }
+                        Err(_) => bail!("starting the turn snapshot timed out; Bash was not run"),
+                    }
+                }
                 private_dir(&logs)?;
                 let path = logs.join(format!("{turn}-{}.txt", index + 1));
                 event(json!({"type":"tool_start", "name":call.name, "args":call.args}));
@@ -119,6 +154,7 @@ impl Agent {
                     &path,
                     cfg.bash_timeout_s,
                     &cfg.api_key_env,
+                    self.session.acp_mcp.as_deref(),
                 )
                 .await;
                 self.session
@@ -172,7 +208,7 @@ impl Agent {
                 .trace(&json!({"type":"error", "call":turn, "message":error.to_string()}))?;
             let api = error.downcast_ref::<ApiError>();
             if api.is_some_and(|e| e.status == 401)
-                && credential.kind == Kind::Chatgpt
+                && matches!(credential.kind, Kind::Chatgpt | Kind::Google)
                 && !refreshed
             {
                 force_refresh = true;

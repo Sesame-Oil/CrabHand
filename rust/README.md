@@ -1,6 +1,6 @@
 # Freehand Rust
 
-A native port of the Freehand agent harness. The Rust executable does not launch Python. It can run Bash tools with
+A native port of the Freehand agent harness. The Rust harness does not run through Python. It can run Bash tools with
 all the permissions of the current user; use a container for untrusted work. Only enable `--trust-project` for a folder
 whose instructions you intend to send to the model.
 
@@ -25,30 +25,40 @@ From any working directory, run `freehand-rs`. To update it, rebuild and run the
 ```sh
 freehand-rs
 freehand-rs --trust-project
+freehand-rs --tui
 freehand-rs --trust-project -p 'Review this project and summarize the tests' --json
 freehand-rs -c -p 'Continue from the previous task'
 freehand-rs --resume-pending              # retry a stalled turn without appending a new user message
 freehand-rs web --no-browser              # open the loopback URL printed on stderr
 freehand-rs acp                           # configure your editor to launch this over stdio
+freehand-rs --snapshots --tui
+freehand-rs snapshots diff
+freehand-rs snapshots undo
 freehand-rs --trust-project skills
 freehand-rs mcp list
 freehand-rs worktree new feature/example --base main
 ```
 
 The browser URL grants access to the agent. Do not share it. The web interface is a minimal local UI, not the original
-web dashboard. The terminal uses a line-based prompt: `/help` lists commands, `/exit` or EOF quits, and `/retry`
-retries an unfinished turn.
+web dashboard. The terminal uses a line prompt by default. `--tui` opens a native full-screen view with an editable
+composer, scrollback, and Ctrl+C cancellation. `/help` lists commands, `/exit` quits, and `/retry` retries an unfinished
+turn. This is not a clone of the Python TUI.
 
 ## What is implemented
 
 - Rust CLI, terminal interaction, headless execution and JSONL events; a loopback-only browser server with run/stop.
 - OpenAI Responses, OpenAI-compatible Chat Completions and Anthropic Messages over HTTP, including SSE parsing,
   image attachments through `--image FILE`, and tool call results.
+- Vertex AI Gemini and Claude via Google Application Default Credentials. Run `gcloud auth application-default login`,
+  then `freehand-rs login vertex --project PROJECT` or `freehand-rs login vertex-claude --project PROJECT`. Set a
+  different model with `--model`. Rust uses `gcloud` to obtain the token; it does not store it in `auth.json`.
 - Bash execution with timeout and Unix process-group cancellation; editable transcripts and model request traces.
 - ChatGPT sign-in with browser OAuth/PKCE and token refresh; OpenAI/Anthropic API key storage and model listing.
 - Rust session list, continue, retry, export and trash; trace inspection, usage counts and an offline `doctor` command.
-- ACP v1 over stdio: create, load and replay session messages, send text and images or embedded resources, and
-  cancel a running prompt. Sign in from the CLI before using an editor that needs credentials.
+- ACP v1 over stdio: create and load sessions, replay messages and tool results, send text, images and embedded
+  resources, and cancel a running prompt. On Unix, editor-provided stdio and streamable HTTP MCP servers are
+  reachable via `freehand-rs mcp` from Bash during the active turn. Their connection details are not persisted.
+  Sign in from the CLI before using an editor that needs credentials.
 - MCP servers from the user's `config.json`: `mcp add`, `list`, `remove`, `tools` and `call`, using stdio or streamable
   HTTP. `mcp add NAME --persistent -- COMMAND [ARGS...]` keeps a Unix stdio server alive across invocations (five
   minutes idle). In `--env` and `--header` values, `${NAME}` expands from the environment at runtime.
@@ -58,6 +68,11 @@ retries an unfinished turn.
 - Git worktrees: `worktree new BRANCH [--base REF]` prints the created path; run `worktree merge-back` from a linked
   worktree to merge its branch into the branch checked out in the main worktree. It refuses dirty tracked files
   or an ongoing Git operation and does not push. Run `freehand-rs` from the new path to start a separate session.
+- Opt-in file snapshots: `--snapshots` or `"snapshots": true` in config records changes around turns that run Bash.
+  Preview or undo the last recorded files with `/diff` and `/undo`, `snapshots diff` and `snapshots undo`, or the
+  local web UI. Undo does not rewind the conversation or change the project's Git index. It refuses to apply if
+  the reverse patch overlaps current edits. Snapshots exclude ignored files, nested Git repositories, files over
+  1 MiB, and the Freehand data directory. Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
 - ChatGPT plan reset: after a recognized plan-limit error, wait for the reported reset or poll every 60 seconds if no
   reset was reported. Wait at most 5 hours 5 minutes (or `retry_budget_s`, if lower). Only the blocked request is
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not
@@ -69,11 +84,11 @@ The Rust edition is not a drop-in replacement for the Python edition:
 
 | Area | Still missing or different |
 | --- | --- |
-| Terminal, web and desktop | Full-screen terminal, the original web dashboard and workbench, and desktop packaging |
-| ACP | Editor-supplied MCP servers and full history replay (e.g. earlier tool calls) |
+| Terminal, web and desktop | Native terminal and minimal web UI; no original workbench or desktop packaging |
+| ACP | Unix-only editor-supplied MCP connections last for the active turn |
 | MCP and skills | CLI and explicit skill commands only; no automatic announcements in model context |
-| Git | Worktree creation and merge are CLI-only; snapshots, undo and Git dashboard actions are not ported |
-| Agent and providers | Copilot, Vertex, WebSocket steering, and advanced context management |
+| Git | Worktrees are CLI-only; snapshots do not support multi-turn rewind, force restore or per-file selection |
+| Agent and providers | Copilot, WebSocket steering, and advanced context management |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
 sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running

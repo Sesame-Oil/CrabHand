@@ -1,7 +1,10 @@
 mod acp;
+#[cfg(unix)]
+mod acp_mcp;
 mod mcp_cli;
 #[cfg(unix)]
 mod mcp_persistent;
+mod terminal;
 mod web;
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +15,7 @@ use freehand_rs::{
     commands,
     config::{self, Auth, Config, Provider, Settings},
     session::{self, Session},
+    snapshots,
 };
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +28,9 @@ use std::{
 #[derive(Parser)]
 #[command(version, about = "Freehand's native Rust agent harness")]
 struct Args {
+    /// Use the full-screen terminal instead of the line prompt.
+    #[arg(long, conflicts_with = "headless")]
+    tui: bool,
     /// Run one task without the interactive prompt; '-' reads stdin.
     #[arg(
         short = 'p',
@@ -60,6 +67,9 @@ struct Args {
     /// Include this folder's AGENTS.md or CLAUDE.md in model context. Bash is not sandboxed.
     #[arg(long)]
     trust_project: bool,
+    /// Record file snapshots before and after turns that use Bash.
+    #[arg(long)]
+    snapshots: bool,
     #[arg(long)]
     no_auto_resume: bool,
     #[arg(long)]
@@ -73,10 +83,16 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Sign in with ChatGPT, or securely save an OpenAI/Anthropic API key.
+    /// Sign in with ChatGPT, save an API key, or configure Google Vertex AI.
     Login {
-        #[arg(value_parser = ["openai", "anthropic"])]
+        #[arg(value_parser = ["openai", "anthropic", "vertex", "vertex-claude"])]
         api_key: Option<String>,
+        /// Google Cloud project ID for vertex or vertex-claude.
+        #[arg(long)]
+        project: Option<String>,
+        /// Vertex AI location (default: global).
+        #[arg(long, requires = "project")]
+        location: Option<String>,
         #[arg(long, default_value_t = 1455)]
         port: u16,
         #[arg(long)]
@@ -116,6 +132,13 @@ enum Action {
         #[command(subcommand)]
         action: Option<Sessions>,
     },
+    /// List, preview, or undo recorded file changes for a Rust session.
+    Snapshots {
+        #[arg(long)]
+        session: Option<String>,
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
     /// Print the model request/response trace of a Rust session.
     Trace { id: Option<String> },
     /// Serve a local browser interface.
@@ -130,6 +153,13 @@ enum Action {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum SnapshotAction {
+    List,
+    Diff { id: Option<String> },
+    Undo,
 }
 
 #[derive(Subcommand)]
@@ -180,6 +210,7 @@ fn emit(event: Value, json_mode: bool, interactive: bool) {
             event["wait_s"],
             event["reason"].as_str().unwrap_or_default()
         ),
+        Some("snapshot_error") => eprintln!("{}", event["message"].as_str().unwrap_or_default()),
         Some("tool_start") => eprintln!("[tool] {}", event["name"].as_str().unwrap_or_default()),
         Some("text") if interactive => println!("{}", event["text"].as_str().unwrap_or_default()),
         _ => (),
@@ -215,12 +246,16 @@ fn find_config(home: &Path, cwd: &Path, args: &Args, mut overrides: Settings) ->
         if let Some(effort) = overrides.reasoning_effort.take() {
             s.config.reasoning_effort = Some(effort);
         }
+        if args.snapshots {
+            s.config.snapshots = true;
+        }
         if args.no_auto_resume {
             s.config.auto_resume_usage_limit = false;
         }
         if args.no_stream {
             s.config.stream = false;
         }
+        s.config.validate()?;
         return Ok(s);
     }
     let cfg = Config::new(config::settings(home)?, overrides, args.trust_project)?;
@@ -361,6 +396,7 @@ async fn run(args: Args) -> Result<ExitCode> {
         model: args.model.clone(),
         reasoning_effort: args.effort.clone(),
         stream: args.no_stream.then_some(false),
+        snapshots: args.snapshots.then_some(true),
         auto_resume_usage_limit: args.no_auto_resume.then_some(false),
         ..Settings::default()
     };
@@ -369,8 +405,25 @@ async fn run(args: Args) -> Result<ExitCode> {
     match args.command {
         Some(Action::Login {
             api_key: Some(provider),
+            project,
+            location,
             ..
         }) => {
+            if matches!(provider.as_str(), "vertex" | "vertex-claude") {
+                freehand_rs::vertex::configure(
+                    &home,
+                    provider == "vertex-claude",
+                    &project.context("use --project with login vertex or login vertex-claude")?,
+                    location.as_deref().unwrap_or("global"),
+                )?;
+                println!(
+                    "Configured Vertex AI. Set up credentials with `gcloud auth application-default login`."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            if project.is_some() {
+                bail!("--project is only for Vertex AI");
+            }
             let key = rpassword::prompt_password(format!("{}: ", key_name(&provider)))?;
             if key.trim().is_empty() {
                 bail!("API key may not be empty");
@@ -385,7 +438,14 @@ async fn run(args: Args) -> Result<ExitCode> {
             port,
             no_browser,
             new_account,
-        }) => store.login(port, new_account, no_browser).await?,
+            project,
+            ..
+        }) => {
+            if project.is_some() {
+                bail!("--project is only for Vertex AI");
+            }
+            store.login(port, new_account, no_browser).await?;
+        }
         Some(Action::Logout { api_key }) => {
             if let Some(provider) = api_key {
                 store.save_key(key_name(&provider), None).await?;
@@ -403,6 +463,11 @@ async fn run(args: Args) -> Result<ExitCode> {
         Some(Action::Status) => println!("{}", serde_json::to_string_pretty(&store.status()?)?),
         Some(Action::Models) => {
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
+            if cfg.auth == Auth::Google {
+                bail!(
+                    "Vertex AI does not list models from this endpoint; set --model to the model ID"
+                );
+            }
             let credential = store.credential(&cfg, false).await?;
             let base = cfg.api_base.trim_end_matches('/');
             let base = if cfg.provider == Provider::Anthropic && !base.ends_with("/v1") {
@@ -488,6 +553,26 @@ async fn run(args: Args) -> Result<ExitCode> {
                 println!("Moved {} to Rust session trash.", s.info.id);
             }
         },
+        Some(Action::Snapshots {
+            session: id,
+            action,
+        }) => {
+            let target = Session::open(&home, session::find(&home, &cwd, id.as_deref())?)?;
+            match action {
+                SnapshotAction::List => {
+                    for entry in snapshots::list(&target)? {
+                        println!("{}\t{}", entry.id, entry.label);
+                    }
+                }
+                SnapshotAction::Diff { id } => {
+                    print!("{}", snapshots::diff(&target, id.as_deref()).await?)
+                }
+                SnapshotAction::Undo => println!(
+                    "Undid file changes in snapshot {}.",
+                    snapshots::undo(&target).await?
+                ),
+            }
+        }
         Some(Action::Trace { id }) => {
             let s = session::find(&home, &cwd, id.as_deref())?;
             let file = home.join("rust-sessions").join(s.id).join("trace.jsonl");
@@ -525,6 +610,8 @@ async fn run(args: Args) -> Result<ExitCode> {
                     false,
                 )
                 .await?;
+            } else if args.tui {
+                terminal::run(home, agent, args.image).await?;
             } else {
                 eprintln!(
                     "Freehand Rust · {} · {} · /exit to leave",
@@ -557,9 +644,24 @@ async fn run(args: Args) -> Result<ExitCode> {
                             );
                             continue;
                         }
+                        "/diff" => {
+                            match snapshots::diff(&agent.session, None).await {
+                                Ok(diff) => print!("{diff}"),
+                                Err(error) => eprintln!("Error: {error}"),
+                            }
+                            continue;
+                        }
+                        "/undo" => {
+                            match snapshots::undo(&agent.session).await {
+                                Ok(id) => println!("Undid file changes in snapshot {id}."),
+                                Err(error) => eprintln!("Error: {error}"),
+                            }
+                            continue;
+                        }
                         "/help" => {
                             println!(
-                                "/help  show commands\n/skills  list skills\n/retry  retry an unfinished turn\n/exit  leave"
+                                "/help  show commands\n/skills  list skills\n/retry  retry an unfinished turn\n\
+                                 /diff  preview last snapshot\n/undo  undo file changes\n/exit  leave"
                             );
                             for (name, command) in commands::available(
                                 &home,

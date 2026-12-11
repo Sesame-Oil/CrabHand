@@ -1,6 +1,6 @@
 use crate::{
     auth::Credential,
-    config::{Config, Provider},
+    config::{Auth, Config, Provider},
     session::now,
 };
 use anyhow::{Context, Result, bail};
@@ -260,7 +260,11 @@ pub fn request(cfg: &Config, items: &[Value], prompt: &str, session: &str, plan:
             Provider::Anthropic => (),
         }
     }
-    body
+    if cfg.auth == Auth::Google && cfg.provider == Provider::Anthropic {
+        crate::vertex::wire_body(body)
+    } else {
+        body
+    }
 }
 
 pub async fn send(
@@ -269,19 +273,29 @@ pub async fn send(
     credential: &Credential,
     body: &Value,
 ) -> Result<Reply> {
+    let google = cfg.auth == Auth::Google;
+    let vertex_claude = google && cfg.provider == Provider::Anthropic;
     let suffix = match cfg.provider {
-        Provider::OpenaiResponses => "/responses",
-        Provider::OpenaiChat => "/chat/completions",
-        Provider::Anthropic => "/messages",
+        Provider::OpenaiResponses => "/responses".into(),
+        Provider::OpenaiChat => "/chat/completions".into(),
+        Provider::Anthropic if vertex_claude => {
+            let action = if body["stream"] == true {
+                "streamRawPredict"
+            } else {
+                "rawPredict"
+            };
+            format!("/publishers/anthropic/models/{}:{action}", cfg.model)
+        }
+        Provider::Anthropic => "/messages".into(),
     };
     let base = cfg.api_base.trim_end_matches('/');
-    let base = if cfg.provider == Provider::Anthropic && !base.ends_with("/v1") {
+    let base = if cfg.provider == Provider::Anthropic && !vertex_claude && !base.ends_with("/v1") {
         format!("{base}/v1")
     } else {
         base.into()
     };
     let mut req = http.post(format!("{base}{suffix}")).json(body);
-    if cfg.provider == Provider::Anthropic {
+    if cfg.provider == Provider::Anthropic && !google {
         req = req.header("anthropic-version", "2023-06-01");
         if let Some(token) = &credential.token {
             req = req.header("x-api-key", token);

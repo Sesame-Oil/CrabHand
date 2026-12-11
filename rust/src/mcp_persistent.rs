@@ -132,7 +132,7 @@ impl Detach for Command {
     }
 }
 
-async fn exchange(stream: &mut UnixStream, value: &Value) -> Result<()> {
+pub(crate) async fn exchange(stream: &mut UnixStream, value: &Value) -> Result<()> {
     let mut data = serde_json::to_vec(value)?;
     ensure!(
         data.len() <= wire::MAX_MESSAGE,
@@ -143,7 +143,7 @@ async fn exchange(stream: &mut UnixStream, value: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn receive(stream: &mut UnixStream) -> Result<Value> {
+pub(crate) async fn receive(stream: &mut UnixStream) -> Result<Value> {
     let mut data = Vec::new();
     ensure!(
         wire::line(&mut BufReader::new(stream), &mut data).await?,
@@ -152,7 +152,7 @@ async fn receive(stream: &mut UnixStream) -> Result<Value> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-async fn request(path: &Path, value: &Value) -> Result<Value> {
+pub(crate) async fn request(path: &Path, value: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(path).await?;
     exchange(&mut stream, value).await?;
     let reply = receive(&mut stream).await?;

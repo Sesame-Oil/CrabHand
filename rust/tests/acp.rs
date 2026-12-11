@@ -184,3 +184,112 @@ async fn acp_create_prompt_cancel_and_replay() {
     editor.close().await;
     mock.abort();
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn editor_mcp_configuration_is_turn_scoped_and_not_saved() {
+    use axum::{http::HeaderMap, response::IntoResponse};
+    let exe = env!("CARGO_BIN_EXE_freehand-rs").replace('\'', "'\\''");
+    let app = Router::new().route("/v1/responses", post(move |Json(data): Json<Value>| {
+        let command = format!("'{exe}' mcp call editor-work hello");
+        async move {
+            let input = data["input"].as_array().unwrap().last().unwrap();
+            if input["type"] == "function_call_output" {
+                assert!(input["output"].as_str().unwrap().contains("scoped result"));
+                return Json(json!({"status":"completed","output":[{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"done"}]}]}));
+            }
+            Json(json!({"status":"completed","output":[{"type":"function_call","call_id":"f1","name":"bash",
+                "arguments":json!({"command":command}).to_string()}]}))
+        }
+    })).route("/mcp", post(|headers: HeaderMap, Json(msg): Json<Value>| async move {
+        assert_eq!(headers["x-demo-header"], "${HOME}");
+        let result = match msg["method"].as_str().unwrap() {
+            "initialize" => json!({"protocolVersion":"2025-06-18"}),
+            "notifications/initialized" => return axum::http::StatusCode::ACCEPTED.into_response(),
+            "tools/call" => {
+                assert_eq!(msg["params"]["name"], "hello");
+                json!({"content":[{"type":"text","text":"scoped result"}]})
+            }
+            _ => panic!("unexpected MCP request"),
+        };
+        Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    let mut editor = Editor::start(&cwd, &format!("{url}/v1"));
+    editor
+        .req(1, "initialize", json!({"protocolVersion":1}))
+        .await;
+    assert_eq!(
+        editor.next().await["result"]["agentCapabilities"]["mcpCapabilities"]["http"],
+        true
+    );
+    let spec = json!({"type":"http", "name":"editor-work", "url":format!("{url}/mcp"),
+        "headers":[{"name":"x-demo-header","value":"${HOME}"}]});
+    editor
+        .req(
+            2,
+            "session/new",
+            json!({"cwd":cwd,"mcpServers":[spec,spec]}),
+        )
+        .await;
+    assert_eq!(editor.next().await["error"]["code"], -32602);
+    editor
+        .req(3, "session/new", json!({"cwd":cwd,"mcpServers":[spec]}))
+        .await;
+    let created = editor.next().await;
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    editor
+        .req(
+            4,
+            "session/prompt",
+            json!({"sessionId":sid,"prompt":[{"type":"text","text":"hello"}]}),
+        )
+        .await;
+    for kind in ["tool_call", "tool_call_update", "agent_message_chunk"] {
+        assert_eq!(
+            editor.next().await["params"]["update"]["sessionUpdate"],
+            kind
+        );
+    }
+    assert_eq!(editor.next().await["result"]["stopReason"], "end_turn");
+    editor.close().await;
+    let mut replay = Editor::start(&cwd, &format!("{url}/v1"));
+    replay
+        .req(5, "initialize", json!({"protocolVersion":1}))
+        .await;
+    assert_eq!(replay.next().await["id"], 5);
+    replay
+        .req(
+            6,
+            "session/load",
+            json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    for kind in [
+        "user_message_chunk",
+        "tool_call",
+        "tool_call_update",
+        "agent_message_chunk",
+    ] {
+        assert_eq!(
+            replay.next().await["params"]["update"]["sessionUpdate"],
+            kind
+        );
+    }
+    assert_eq!(replay.next().await["id"], 6);
+    replay.close().await;
+    let home = cwd.join("home");
+    assert!(!home.join("config.json").exists());
+    for name in ["config.json", "session.json", "trace.jsonl"] {
+        let saved =
+            std::fs::read_to_string(home.join("rust-sessions").join(sid).join(name)).unwrap();
+        assert!(!saved.contains("x-demo-header"));
+        assert!(!saved.contains(&format!("{url}/mcp")));
+    }
+    mock.abort();
+}

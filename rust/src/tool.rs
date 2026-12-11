@@ -1,4 +1,7 @@
-use crate::{provider::ToolCall, session::write_atomic};
+use crate::{
+    provider::ToolCall,
+    session::{ACP_MCP_ENV, write_atomic},
+};
 use anyhow::{Context, Result};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -44,6 +47,7 @@ pub async fn run(
     output_file: &Path,
     default_timeout: u64,
     api_key_env: &str,
+    acp_mcp: Option<&Path>,
 ) -> String {
     if call.name != "bash" {
         return format!("unknown tool: {}", call.name);
@@ -59,7 +63,7 @@ pub async fn run(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(default_timeout)
         .clamp(1, 86400);
-    match exec(command, cwd, seconds, api_key_env).await {
+    match exec(command, cwd, seconds, api_key_env, acp_mcp).await {
         Ok(Some((out, tag))) => {
             if let Err(e) = write_atomic(output_file, out.as_bytes()) {
                 return format!("{out}\n{tag}\nlog write failed: {e}");
@@ -83,6 +87,7 @@ async fn exec(
     cwd: &Path,
     seconds: u64,
     api_key_env: &str,
+    acp_mcp: Option<&Path>,
 ) -> Result<Option<(String, String)>> {
     let mut cmd = Command::new("bash");
     cmd.args(["-lc", command])
@@ -90,7 +95,11 @@ async fn exec(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .env_remove(ACP_MCP_ENV);
+    if let Some(path) = acp_mcp {
+        cmd.env(ACP_MCP_ENV, path);
+    }
     for name in [
         api_key_env,
         "OPENAI_API_KEY",

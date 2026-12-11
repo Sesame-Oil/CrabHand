@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -26,6 +27,7 @@ const CALLBACK: &str = "/auth/callback";
 pub enum Kind {
     Chatgpt,
     ApiKey,
+    Google,
     None,
 }
 
@@ -62,10 +64,13 @@ fn auth_base() -> Result<Url> {
     Ok(url)
 }
 
+type GoogleCache = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
+
 #[derive(Clone)]
 pub struct Store {
     home: PathBuf,
     http: Client,
+    google: GoogleCache,
     #[cfg(test)]
     pub(crate) fake_chatgpt: bool,
     #[cfg(test)]
@@ -77,6 +82,7 @@ impl Store {
         Self {
             home: home.into(),
             http,
+            google: Default::default(),
             #[cfg(test)]
             fake_chatgpt: false,
             #[cfg(test)]
@@ -168,6 +174,24 @@ impl Store {
             return Ok(Credential {
                 kind: Kind::None,
                 token: None,
+                subject: None,
+            });
+        }
+        if cfg.auth == Auth::Google {
+            cfg.validate()?;
+            let mut cache = self.google.lock().await;
+            if refresh
+                || cache
+                    .as_ref()
+                    .is_none_or(|(when, _)| when.elapsed() >= Duration::from_secs(60))
+            {
+                *cache = None;
+                let token = crate::vertex::access_token().await?;
+                *cache = Some((Instant::now(), token));
+            }
+            return Ok(Credential {
+                kind: Kind::Google,
+                token: cache.as_ref().map(|(_, token)| token.clone()),
                 subject: None,
             });
         }

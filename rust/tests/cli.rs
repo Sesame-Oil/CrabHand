@@ -295,11 +295,21 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
     std::fs::write(commands.join("check.md"), "Check $ARGUMENTS.").unwrap();
     let mock = server(
         "/v1/responses",
-        vec![(
-            "200 OK",
-            "text/event-stream",
-            responses(message("web worked")),
-        )],
+        vec![
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(
+                    json!({"type":"function_call", "call_id":"t1", "name":"bash",
+                "arguments":json!({"command":"echo web > web.txt"}).to_string()}),
+                ),
+            ),
+            (
+                "200 OK",
+                "text/event-stream",
+                responses(message("web worked")),
+            ),
+        ],
     );
     let mut child = cmd(temp.path())
         .args([
@@ -307,6 +317,7 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
             &mock.url,
             "--auth",
             "none",
+            "--snapshots",
             "web",
             "--no-browser",
         ])
@@ -345,6 +356,8 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         .await
         .unwrap();
     assert_eq!(out.status(), 202);
+    let started: Value = out.json().await.unwrap();
+    let sid = started["session"].as_str().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         let status: Value = http
@@ -369,8 +382,29 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let snapshot = format!("{url}api/snapshots?session={sid}");
+    assert_eq!(http.get(&snapshot).send().await.unwrap().status(), 403);
+    let diff: Value = http
+        .get(&snapshot)
+        .header("x-freehand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(diff["patch"].as_str().unwrap().contains("+web"));
+    let out = http
+        .post(format!("{url}api/snapshots/undo"))
+        .header("x-freehand-token", token)
+        .json(&json!({"session":sid}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), 200);
+    assert!(!temp.path().join("web.txt").exists());
     let calls = mock.task.join().unwrap();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[0]["input"][0]["content"][0]["text"],
         "Check the website."
@@ -426,4 +460,194 @@ fn headless_slash_commands_use_session_project_trust() {
         requests[1]["input"][0]["content"][0]["text"],
         "Write notes on releases."
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn snapshots_undo_a_bash_turn_without_touching_the_index_or_later_edits() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("story.txt"), "before\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+    std::fs::write(root.join("ignored"), "keep original ignored file").unwrap();
+    std::fs::write(root.join("binary"), [0, 1, 2]).unwrap();
+    git(&["add", "story.txt"]);
+    let index = std::fs::read(root.join(".git/index")).unwrap();
+    let script = "printf 'after\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n' > story.txt; printf ignored > ignored; \
+        printf '\\000\\011' > binary; printf new > new.txt";
+    let command = json!({"type":"function_call","id":"fc1","call_id":"call1","name":"bash",
+        "arguments":json!({"command":script}).to_string()});
+    let mock = server(
+        "/v1/responses",
+        vec![
+            ("200 OK", "text/event-stream", responses(command)),
+            ("200 OK", "text/event-stream", responses(message("done"))),
+        ],
+    );
+    let out = cmd(root)
+        .args([
+            "--api-base",
+            &mock.url,
+            "--auth",
+            "none",
+            "--snapshots",
+            "-p",
+            "edit",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("\"type\":\"snapshot\""),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let diff = cmd(root).args(["snapshots", "diff"]).output().unwrap();
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let patch = String::from_utf8_lossy(&diff.stdout);
+    assert!(patch.contains("-before\n+after"));
+    assert!(patch.contains("GIT binary patch"));
+    assert!(!patch.contains("ignored"));
+    std::fs::write(root.join("story.txt"), "conflict\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    let undo = cmd(root).args(["snapshots", "undo"]).output().unwrap();
+    assert!(!undo.status.success());
+    assert!(String::from_utf8_lossy(&undo.stderr).contains("no files were changed"));
+    assert!(root.join("new.txt").exists());
+    std::fs::write(
+        root.join("story.txt"),
+        "after\n2\n3\n4\n5\n6\n7\nlater edit\n",
+    )
+    .unwrap();
+    let undo = cmd(root).args(["snapshots", "undo"]).output().unwrap();
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("story.txt")).unwrap(),
+        "before\n2\n3\n4\n5\n6\n7\nlater edit\n"
+    );
+    assert_eq!(std::fs::read(root.join("binary")).unwrap(), [0, 1, 2]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("ignored")).unwrap(),
+        "ignored"
+    );
+    assert!(!root.join("new.txt").exists());
+    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(mock.task.join().unwrap().len(), 2);
+}
+
+#[test]
+#[cfg(unix)]
+fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
+    use std::{
+        fs::File,
+        io::ErrorKind,
+        os::fd::{AsRawFd, FromRawFd},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![(
+            "200 OK",
+            "text/event-stream",
+            responses(message("viewport reply")),
+        )],
+    );
+    let mut master = -1;
+    let mut slave = -1;
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the two writable descriptors are initialized by openpty, and the window size lives through the call.
+    let result = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::addr_of_mut!(size),
+        )
+    };
+    assert_eq!(result, 0);
+    // SAFETY: openpty returned two new, owned descriptors.
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    // SAFETY: fcntl only changes the master's file status flags.
+    assert_ne!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        -1
+    );
+    let mut child = cmd(root.path())
+        .env("TERM", "xterm")
+        .args(["--api-base", &mock.url, "--auth", "none", "--tui"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    fn screen(master: &mut File, rendered: &mut Vec<u8>, marker: &[u8]) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut buffer = [0; 8192];
+        while Instant::now() < end {
+            match master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => rendered.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) => panic!("read terminal: {e}"),
+            }
+            if rendered.windows(marker.len()).any(|chunk| chunk == marker) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+    let mut rendered = Vec::new();
+    let started = screen(&mut master, &mut rendered, b"Freehand Rust");
+    let answered = started
+        && master.write_all(b"from terminal\r").is_ok()
+        && screen(&mut master, &mut rendered, b"viewport reply");
+    let exited = answered
+        && master.write_all(b"/quit\r").is_ok()
+        && screen(&mut master, &mut rendered, b"\x1b[?1049l");
+    if !exited {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        started && answered && exited && status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered)
+    );
+    let calls = mock.task.join().unwrap();
+    assert_eq!(calls[0]["input"][0]["content"][0]["text"], "from terminal");
 }

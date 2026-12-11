@@ -38,7 +38,39 @@ impl Wire {
     }
 
     async fn replay(&self, sid: &str, items: &[Value]) -> Result<()> {
+        let mut tools = HashMap::new();
         for item in items {
+            let tool_event = match (item["type"].as_str(), item["role"].as_str()) {
+                (Some("function_call"), _) => {
+                    Some(saved_call(item, &item["call_id"], item, &mut tools))
+                }
+                (Some("function_call_output"), _) => {
+                    saved_result(&item["call_id"], &item["output"], &mut tools)
+                }
+                (_, Some("tool")) => {
+                    saved_result(&item["tool_call_id"], &item["content"], &mut tools)
+                }
+                _ => None,
+            };
+            if let Some(event) = tool_event {
+                self.queue.send(update(sid, event)).await?;
+            }
+            for call in item["tool_calls"].as_array().into_iter().flatten() {
+                let event = saved_call(call, &call["id"], &call["function"], &mut tools);
+                self.queue.send(update(sid, event)).await?;
+            }
+            for thought in item["summary"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+            {
+                if item["type"] == "reasoning" {
+                    self.queue
+                        .send(update(sid, text_chunk("agent_thought_chunk", thought)))
+                        .await?;
+                }
+            }
             let kind = match item["role"].as_str() {
                 Some("user") => "user_message_chunk",
                 Some("assistant") => "agent_message_chunk",
@@ -49,6 +81,21 @@ impl Wire {
             }
             for block in item["content"].as_array().into_iter().flatten() {
                 let content = match block["type"].as_str() {
+                    Some("tool_use") => saved_call(block, &block["id"], block, &mut tools),
+                    Some("tool_result") => {
+                        let Some(result) =
+                            saved_result(&block["tool_use_id"], &block["content"], &mut tools)
+                        else {
+                            continue;
+                        };
+                        result
+                    }
+                    Some("thinking") => {
+                        let Some(thought) = block["thinking"].as_str() else {
+                            continue;
+                        };
+                        text_chunk("agent_thought_chunk", thought)
+                    }
                     Some("text" | "input_text" | "output_text") => {
                         let Some(text) = block["text"].as_str() else {
                             continue;
@@ -77,8 +124,44 @@ impl Wire {
                 self.queue.send(update(sid, content)).await?;
             }
         }
+        for tid in tools.into_values() {
+            let value =
+                json!({"sessionUpdate":"tool_call_update","toolCallId":tid,"status":"failed"});
+            self.queue.send(update(sid, value)).await?;
+        }
         Ok(())
     }
+}
+
+fn saved_call(
+    item: &Value,
+    id: &Value,
+    function: &Value,
+    calls: &mut HashMap<String, String>,
+) -> Value {
+    let tid = uuid::Uuid::new_v4().to_string();
+    if let Some(id) = id.as_str() {
+        calls.insert(id.into(), tid.clone());
+    }
+    let input = function["arguments"]
+        .as_str()
+        .and_then(|args| serde_json::from_str::<Value>(args).ok())
+        .unwrap_or_else(|| item["input"].clone());
+    let title = input["description"]
+        .as_str()
+        .or_else(|| function["name"].as_str())
+        .unwrap_or("Tool");
+    json!({"sessionUpdate":"tool_call","toolCallId":tid,"title":title,"kind":"execute",
+        "status":"in_progress","rawInput":input})
+}
+
+fn saved_result(id: &Value, value: &Value, calls: &mut HashMap<String, String>) -> Option<Value> {
+    let tid = calls.remove(id.as_str()?)?;
+    let result = value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    Some(tool_result(&tid, &result))
 }
 
 fn reply(id: Value, result: RpcResult<Value>) -> Value {
@@ -201,22 +284,32 @@ fn turn_update(event: &Value, tool: &mut Option<String>) -> Option<Value> {
         "tool_end" => {
             let tid = tool.take()?;
             let result = event["result"].as_str().unwrap_or_default();
-            let status = if result.lines().last() == Some("[exit 0]") {
-                "completed"
-            } else {
-                "failed"
-            };
-            json!({"sessionUpdate":"tool_call_update","toolCallId":tid,"status":status,
-                "content":[{"type":"content","content":{"type":"text","text":result}}]})
+            tool_result(&tid, result)
         }
         _ => return None,
     };
     Some(value)
 }
 
+fn tool_result(tid: &str, result: &str) -> Value {
+    let status = if result.lines().last() == Some("[exit 0]") {
+        "completed"
+    } else {
+        "failed"
+    };
+    json!({"sessionUpdate":"tool_call_update","toolCallId":tid,"status":status,
+        "content":[{"type":"content","content":{"type":"text","text":result}}]})
+}
+
 struct Active {
     id: Value,
     cancel: Option<oneshot::Sender<()>>,
+}
+
+struct Conversation {
+    cwd: PathBuf,
+    #[cfg(unix)]
+    mcp: crate::acp_mcp::Specs,
 }
 
 struct Server {
@@ -227,7 +320,7 @@ struct Server {
     store: Store,
     http: Client,
     initialized: bool,
-    sessions: HashMap<String, PathBuf>,
+    sessions: HashMap<String, Conversation>,
     active: HashMap<String, Active>,
     turns: JoinSet<(String, RpcResult<Value>)>,
 }
@@ -257,7 +350,7 @@ impl Server {
                 self.initialized = true;
                 json!({"protocolVersion":1,"agentInfo":{"name":"freehand-rs","version":env!("CARGO_PKG_VERSION")},
                     "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},
-                    "mcpCapabilities":{"http":false,"sse":false}},"authMethods":[]})
+                    "mcpCapabilities":{"http":cfg!(unix),"sse":false}},"authMethods":[]})
             }
             _ if !self.initialized => {
                 return Err(RpcError(-32600, "Initialize the connection first"));
@@ -265,7 +358,7 @@ impl Server {
             "session/new" | "session/load" => self.open(params, method == "session/load").await?,
             "session/prompt" | "session/cancel" => {
                 let sid = field(params, "sessionId")?;
-                let cwd = self
+                let conversation = self
                     .sessions
                     .get(sid)
                     .ok_or(RpcError(-32602, "Unknown sessionId"))?;
@@ -274,12 +367,23 @@ impl Server {
                         return Err(BUSY);
                     }
                     let prompt = prompt(params)?;
+                    let cwd = &conversation.cwd;
                     let selected = session::find(&self.home, cwd, Some(sid)).map_err(|_| BUSY)?;
                     if selected.id != sid || selected.cwd != *cwd {
                         return Err(BUSY);
                     }
                     let session = Session::open(&self.home, selected).map_err(|_| BUSY)?;
-                    self.start(id.clone(), session, prompt);
+                    #[cfg(unix)]
+                    let broker =
+                        crate::acp_mcp::Broker::start(self.http.clone(), conversation.mcp.clone())
+                            .map_err(|_| RpcError(-32000, "Could not start session MCP broker"))?;
+                    self.start(
+                        id.clone(),
+                        session,
+                        prompt,
+                        #[cfg(unix)]
+                        broker,
+                    );
                     return Ok(None);
                 }
                 if let Some(cancel) = self
@@ -297,6 +401,7 @@ impl Server {
     }
 
     async fn open(&mut self, params: &Value, load: bool) -> RpcResult<Value> {
+        #[cfg(not(unix))]
         if params
             .get("mcpServers")
             .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
@@ -314,6 +419,9 @@ impl Server {
             ));
         }
         let cwd = cwd.canonicalize().map_err(|_| INTERNAL)?;
+        #[cfg(unix)]
+        let mcp = crate::acp_mcp::validate(params.get("mcpServers"), &cwd, &self.home)
+            .map_err(|_| RpcError(-32602, "Invalid or duplicate client-provided MCP server"))?;
         let session = if load {
             let sid = field(params, "sessionId")?;
             if self.active.contains_key(sid) {
@@ -350,7 +458,14 @@ impl Server {
             .map_err(|_| INTERNAL)?
             .map_err(|_| INTERNAL)?;
         }
-        self.sessions.insert(sid.clone(), cwd);
+        self.sessions.insert(
+            sid.clone(),
+            Conversation {
+                cwd,
+                #[cfg(unix)]
+                mcp,
+            },
+        );
         Ok(if load {
             json!({})
         } else {
@@ -358,7 +473,13 @@ impl Server {
         })
     }
 
-    fn start(&mut self, id: Value, session: Session, prompt: Prompt) {
+    fn start(
+        &mut self,
+        id: Value,
+        session: Session,
+        prompt: Prompt,
+        #[cfg(unix)] broker: Option<crate::acp_mcp::Broker>,
+    ) {
         let sid = session.info.id.clone();
         let (cancel, stop) = oneshot::channel();
         self.active.insert(
@@ -376,6 +497,10 @@ impl Server {
         let wire = self.wire.clone();
         let home = self.home.clone();
         self.turns.spawn(async move {
+            #[cfg(unix)]
+            if let Some(broker) = &broker {
+                agent.session.acp_mcp = Some(broker.path.clone());
+            }
             let mut tool = None;
             let text = commands::expand(
                 &home,
@@ -419,6 +544,8 @@ impl Server {
                     )),
                 }
             };
+            #[cfg(unix)]
+            drop(broker);
             (sid, stop_reason.map(|reason| json!({"stopReason":reason})))
         });
     }

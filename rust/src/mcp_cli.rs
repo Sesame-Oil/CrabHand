@@ -76,6 +76,8 @@ enum ClientConnection {
     Direct(Connection),
     #[cfg(unix)]
     Proxy(crate::mcp_persistent::Proxy),
+    #[cfg(unix)]
+    Editor(Editor),
 }
 
 impl ClientConnection {
@@ -84,6 +86,10 @@ impl ClientConnection {
             Self::Direct(connection) => connection.tools().await,
             #[cfg(unix)]
             Self::Proxy(proxy) => proxy.tools().await,
+            #[cfg(unix)]
+            Self::Editor(editor) => Ok(serde_json::from_value(
+                editor.send(serde_json::json!({"op":"tools"})).await?,
+            )?),
         }
     }
     async fn call(&mut self, tool: &str, args: serde_json::Map<String, Value>) -> Result<Value> {
@@ -91,8 +97,46 @@ impl ClientConnection {
             Self::Direct(connection) => connection.call(tool, args).await,
             #[cfg(unix)]
             Self::Proxy(proxy) => proxy.call(tool, args).await,
+            #[cfg(unix)]
+            Self::Editor(editor) => {
+                editor
+                    .send(serde_json::json!({"op":"call", "tool":tool, "arguments":args}))
+                    .await
+            }
         }
     }
+}
+
+#[cfg(unix)]
+struct Editor {
+    socket: std::path::PathBuf,
+    name: String,
+    deadline: Duration,
+}
+
+#[cfg(unix)]
+impl Editor {
+    async fn send(&self, mut message: Value) -> Result<Value> {
+        message["name"] = serde_json::json!(self.name);
+        message["timeout"] = serde_json::json!(self.deadline.as_secs_f64());
+        crate::acp_mcp::ask(
+            &self.socket,
+            &message,
+            self.deadline.saturating_add(Duration::from_secs(1)),
+        )
+        .await
+    }
+}
+
+#[cfg(unix)]
+async fn editor_names(path: &Path) -> Result<Vec<String>> {
+    let names = crate::acp_mcp::ask(
+        path,
+        &serde_json::json!({"op":"list"}),
+        Duration::from_secs(2),
+    )
+    .await?;
+    Ok(serde_json::from_value(names)?)
 }
 
 fn spec(home: &Path, server: &str) -> Result<Spec> {
@@ -111,6 +155,20 @@ async fn connect(
         .ok()
         .filter(|d| !d.is_zero())
         .context("timeout must be a positive finite number of seconds")?;
+    #[cfg(unix)]
+    if let Some(socket) = crate::acp_mcp::socket() {
+        if editor_names(&socket)
+            .await?
+            .iter()
+            .any(|name| name == server)
+        {
+            return Ok(ClientConnection::Editor(Editor {
+                socket,
+                name: server.to_owned(),
+                deadline,
+            }));
+        }
+    }
     let spec = spec(home, server)?;
     if spec.persistent && spec.url.is_none() {
         #[cfg(unix)]
@@ -201,8 +259,18 @@ pub async fn run(home: &Path, http: Client, action: Option<Action>) -> Result<bo
     match action.unwrap_or(Action::List) {
         Action::List => {
             let servers = mcp::servers(home)?;
-            if servers.is_empty() {
+            #[cfg(unix)]
+            let editor = match crate::acp_mcp::socket() {
+                Some(socket) => editor_names(&socket).await?,
+                None => Vec::new(),
+            };
+            #[cfg(not(unix))]
+            let editor: Vec<String> = Vec::new();
+            if servers.is_empty() && editor.is_empty() {
                 println!("No MCP servers. Use `freehand-rs mcp add` to add one.");
+            }
+            for name in editor {
+                println!("{name}  ACP session server");
             }
             for (name, spec) in servers {
                 // URL queries and command arguments may carry credentials.

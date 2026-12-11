@@ -21,7 +21,7 @@ use tokio::{
 
 const PROTOCOL: &str = "2025-06-18";
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Spec {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +38,8 @@ pub struct Spec {
     pub cwd: Option<PathBuf>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub persistent: bool,
+    #[serde(skip)]
+    pub literal: bool,
 }
 
 impl Spec {
@@ -128,7 +130,16 @@ fn expand(mut text: &str) -> String {
 pub fn expanded_env(spec: &Spec) -> BTreeMap<&str, String> {
     spec.env
         .iter()
-        .map(|(key, value)| (key.as_str(), expand(value)))
+        .map(|(key, value)| {
+            (
+                key.as_str(),
+                if spec.literal {
+                    value.clone()
+                } else {
+                    expand(value)
+                },
+            )
+        })
         .collect()
 }
 
@@ -217,13 +228,14 @@ struct Http {
 
 impl Http {
     fn new(client: HttpClient, url: Url, spec: Spec) -> Result<Self> {
+        let literal = spec.literal;
         let headers = spec
             .headers
             .into_iter()
             .map(|(key, value)| {
                 let key = HeaderName::try_from(key).context("invalid MCP header name")?;
-                let mut value =
-                    HeaderValue::try_from(expand(&value)).context("invalid MCP header value")?;
+                let mut value = HeaderValue::try_from(if literal { value } else { expand(&value) })
+                    .context("invalid MCP header value")?;
                 value.set_sensitive(true);
                 Ok((key, value))
             })

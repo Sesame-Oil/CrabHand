@@ -279,7 +279,7 @@ pub fn available(home: &Path, cwd: &Path, project: bool) -> BTreeMap<String, Sla
             );
         }
     }
-    for name in ["help", "exit", "quit", "retry", "skills"] {
+    for name in ["help", "exit", "quit", "retry", "skills", "diff", "undo"] {
         found.remove(name);
     }
     found

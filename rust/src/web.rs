@@ -12,6 +12,7 @@ use freehand_rs::{
     commands,
     config::Config,
     session::{self, Session},
+    snapshots,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +34,7 @@ struct Web {
     store: Store,
     http: reqwest::Client,
     job: Arc<Mutex<Job>>,
+    workspace: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -76,6 +78,7 @@ pub async fn serve(
         store,
         http,
         job: Arc::default(),
+        workspace: Arc::default(),
     };
     let router = Router::new()
         .route("/", get(page))
@@ -83,6 +86,8 @@ pub async fn serve(
         .route("/api/status", get(status))
         .route("/api/run", post(run))
         .route("/api/stop", post(stop))
+        .route("/api/snapshots", get(snapshot_diff))
+        .route("/api/snapshots/undo", post(snapshot_undo))
         .with_state(web);
     eprintln!("Freehand Rust browser UI: {url}");
     if !no_browser {
@@ -186,6 +191,9 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
             "a task is required, or choose a session to retry",
         );
     }
+    let Ok(workspace) = web.workspace.clone().try_lock_owned() else {
+        return error(StatusCode::CONFLICT, "the workspace is already in use");
+    };
     let mut job = web.job.lock().unwrap();
     if job.busy {
         return error(StatusCode::CONFLICT, "a task is already running");
@@ -212,6 +220,7 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
     job.push(json!({"type":"user", "text":if input.retry { "(retry unfinished turn)" } else { text.trim() }}));
     let shared = web.job.clone();
     tokio::spawn(async move {
+        let _workspace = workspace;
         let mut agent = Agent {
             session,
             store: web.store,
@@ -231,6 +240,84 @@ async fn run(State(web): State<Web>, headers: HeaderMap, Json(input): Json<Input
         job.push(json!({"type":"result", "status":agent.session.info.status, "error":failure}));
     });
     (StatusCode::ACCEPTED, Json(json!({"session":id}))).into_response()
+}
+
+#[derive(Deserialize)]
+struct SnapshotTarget {
+    session: String,
+}
+
+fn snapshot_session(
+    web: &Web,
+    headers: &HeaderMap,
+    target: SnapshotTarget,
+) -> Result<Session, Box<Response>> {
+    if !authorized(web, headers) {
+        return Err(Box::new(error(
+            StatusCode::FORBIDDEN,
+            "open the URL printed by Freehand",
+        )));
+    }
+    if web.job.lock().unwrap().busy {
+        return Err(Box::new(error(
+            StatusCode::CONFLICT,
+            "wait until the current task has finished",
+        )));
+    }
+    let entry = session::find(&web.home, &web.cwd, Some(&target.session))
+        .ok()
+        .filter(|s| s.cwd == web.cwd && s.id == target.session);
+    let entry = entry.ok_or_else(|| {
+        Box::new(error(
+            StatusCode::NOT_FOUND,
+            "no matching session in this directory",
+        ))
+    })?;
+    Session::open(&web.home, entry)
+        .map_err(|_| Box::new(error(StatusCode::CONFLICT, "session is not available")))
+}
+
+async fn snapshot_diff(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(target): Query<SnapshotTarget>,
+) -> Response {
+    let session = match snapshot_session(&web, &headers, target) {
+        Ok(session) => session,
+        Err(error) => return *error,
+    };
+    let Ok(_workspace) = web.workspace.try_lock() else {
+        return error(StatusCode::CONFLICT, "the workspace is already in use");
+    };
+    match snapshots::diff(&session, None).await {
+        Ok(patch) => {
+            const LIMIT: usize = 400_000;
+            let mut end = patch.len().min(LIMIT);
+            while !patch.is_char_boundary(end) {
+                end -= 1;
+            }
+            Json(json!({"patch":&patch[..end], "truncated":end < patch.len()})).into_response()
+        }
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+    }
+}
+
+async fn snapshot_undo(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Json(target): Json<SnapshotTarget>,
+) -> Response {
+    let session = match snapshot_session(&web, &headers, target) {
+        Ok(session) => session,
+        Err(error) => return *error,
+    };
+    let Ok(_workspace) = web.workspace.try_lock() else {
+        return error(StatusCode::CONFLICT, "the workspace is already in use");
+    };
+    match snapshots::undo(&session).await {
+        Ok(id) => Json(json!({"snapshot":id})).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+    }
 }
 
 async fn stop(State(web): State<Web>, headers: HeaderMap) -> Response {
