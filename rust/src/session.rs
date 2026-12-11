@@ -208,6 +208,17 @@ fn list_directory(root: &Path, cwd: Option<&Path>) -> Result<Vec<Info>> {
     Ok(infos)
 }
 
+#[derive(Debug)]
+pub struct SessionLookupError(String);
+
+impl std::fmt::Display for SessionLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SessionLookupError {}
+
 pub fn find(home: &Path, cwd: &Path, id: Option<&str>) -> Result<Info> {
     let entries = list(home, if id.is_some() { None } else { Some(cwd) })?;
     if let Some(id) = id {
@@ -215,9 +226,11 @@ pub fn find(home: &Path, cwd: &Path, id: Option<&str>) -> Result<Info> {
             return Ok(exact.clone());
         }
         let mut matches = entries.into_iter().filter(|s| s.id.starts_with(id));
-        let first = matches.next().context("no matching Rust session")?;
+        let first = matches
+            .next()
+            .ok_or_else(|| SessionLookupError(format!("no Rust session matches {id:?}")))?;
         if matches.next().is_some() {
-            bail!("more than one session matches {id:?}");
+            return Err(SessionLookupError(format!("more than one session matches {id:?}")).into());
         }
         return Ok(first);
     }

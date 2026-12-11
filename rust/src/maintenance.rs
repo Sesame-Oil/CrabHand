@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use freehand_rs::usage::{Total, from_wire};
+use freehand_rs::usage::{ReportPrices, Total, from_wire};
 use freehand_rs::{config::Config, services, session};
 use serde_json::Value;
 use serde_json::json;
@@ -8,7 +8,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 
 fn on_path(name: &str) -> bool {
@@ -47,14 +47,14 @@ pub fn doctor(home: &Path, cwd: &Path, cfg: &Config, credentials: &Value) -> boo
         home.display(),
         cfg.provider
     );
-    let bash = on_path("bash");
+    let bash = freehand_rs::agent::UserShell::bash_available();
     let configured = credentials["chatgpt"] == true
         || credentials["api_keys_saved"]
             .as_array()
             .is_some_and(|keys| keys.iter().any(|key| key == &cfg.api_key_env))
         || env::var_os(&cfg.api_key_env).is_some_and(|value| !value.is_empty());
     println!(
-        "Git on PATH: {}\nBash on PATH: {bash}\nCredentials configured: {configured}",
+        "Git on PATH: {}\nBash available: {bash}\nCredentials configured: {configured}",
         on_path("git")
     );
     let proxies: Vec<_> = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
@@ -299,33 +299,58 @@ fn lines(file: &Path) -> impl Iterator<Item = Value> {
     fs::File::open(file)
         .ok()
         .into_iter()
-        .flat_map(|file| BufReader::new(file).lines())
+        .flat_map(|file| BufReader::new(file).split(b'\n'))
         .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+        .filter_map(|bytes| serde_json::from_str(&String::from_utf8_lossy(&bytes)).ok())
 }
 
-fn files(root: &Path, depth: usize, target: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() && depth > 0 => files(&path, depth - 1, target),
-            Ok(kind) if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") => {
-                target.push(path)
-            }
-            _ => (),
-        }
+#[derive(Default)]
+struct UsageGroup {
+    sessions: HashSet<String>,
+    usage: Total,
+}
+
+impl UsageGroup {
+    fn record(&mut self, session: &str, total: &Total) {
+        self.sessions.insert(session.to_owned());
+        self.usage.add(total);
     }
 }
 
-fn external_usage(groups: &mut BTreeMap<(String, String), Total>, root: &Path, days: f64) {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-        - days * 86400.0;
+// Match **/rollout-*.jsonl for Codex and */*.jsonl for Claude; never follow directory symlinks.
+fn log_files(root: &Path, depth: Option<usize>) -> Vec<PathBuf> {
+    let mut dirs = vec![(root.to_owned(), 0)];
     let mut paths = Vec::new();
-    files(&root.join(".codex/sessions"), 5, &mut paths);
-    for file in paths.drain(..) {
+    while let Some((dir, level)) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth.is_none_or(|max| level < max) {
+                dirs.push((path, level + 1));
+            } else if kind.is_file()
+                && depth.is_none_or(|n| level == n)
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn nonempty_object(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| !object.is_empty())
+}
+
+fn external_usage(
+    groups: &mut BTreeMap<(String, String), UsageGroup>,
+    root: &Path,
+    since: f64,
+    prices: &ReportPrices,
+) {
+    for file in log_files(&root.join(".codex/sessions"), None) {
         if was_modified(&file).is_none_or(|date| date < since)
             || !file
                 .file_name()
@@ -339,14 +364,17 @@ fn external_usage(groups: &mut BTreeMap<(String, String), Total>, root: &Path, d
         for row in lines(&file) {
             let payload = &row["payload"];
             if row["type"] == "turn_context" {
-                if let Some(value) = payload["model"].as_str() {
+                if let Some(value) = payload["model"].as_str().filter(|s| !s.is_empty()) {
                     model = value.into();
                 }
             }
-            if row["type"] == "event_msg" && payload["type"] == "token_count" {
+            if row["type"] == "event_msg"
+                && payload["type"] == "token_count"
+                && nonempty_object(&payload["info"])
+            {
                 if let Some(usage) = payload["info"]
                     .get("total_token_usage")
-                    .filter(|v| v.is_object())
+                    .filter(|v| nonempty_object(v))
                 {
                     let mut value = from_wire(usage);
                     value.cached_tokens = usage["cached_input_tokens"].as_u64().unwrap_or_default();
@@ -360,41 +388,36 @@ fn external_usage(groups: &mut BTreeMap<(String, String), Total>, root: &Path, d
         }
         if let Some(mut total) = total {
             total.calls = calls;
-            total.unpriced_calls = calls;
+            prices.apply(&model, &mut total);
+            let sid = file.file_stem().unwrap_or_default().to_string_lossy();
             groups
                 .entry(("Codex".into(), model))
                 .or_default()
-                .add(&total);
+                .record(&sid, &total);
         }
     }
-    files(&root.join(".claude/projects"), 2, &mut paths);
-    let mut seen = HashSet::new();
-    for file in paths {
+    for file in log_files(&root.join(".claude/projects"), Some(1)) {
         if was_modified(&file).is_none_or(|date| date < since) {
             continue;
         }
+        let mut seen = HashSet::new();
+        let sid = file.file_stem().unwrap_or_default().to_string_lossy();
         for row in lines(&file).filter(|row| row["type"] == "assistant") {
             let message = &row["message"];
             let id = message["id"].as_str();
             let request_id = row["requestId"].as_str();
-            if !message["usage"].is_object()
-                || (id.is_some()
-                    && !seen.insert((
-                        id.unwrap_or_default().to_owned(),
-                        request_id.unwrap_or_default().to_owned(),
-                    )))
+            if !nonempty_object(&message["usage"])
+                || !seen.insert((id.map(str::to_owned), request_id.map(str::to_owned)))
             {
                 continue;
             }
             let mut total = from_wire(&message["usage"]);
-            total.unpriced_calls = 1;
+            let model = message["model"].as_str().unwrap_or_default();
+            prices.apply(model, &mut total);
             groups
-                .entry((
-                    "Claude Code".into(),
-                    message["model"].as_str().unwrap_or_default().into(),
-                ))
+                .entry(("Claude Code".into(), model.to_owned()))
                 .or_default()
-                .add(&total);
+                .record(&sid, &total);
         }
     }
 }
@@ -407,7 +430,7 @@ pub fn stats(home: &Path, cwd: &Path, all: bool, days: f64, by_model: bool) -> R
     let since = session::now() - days * 86400.0;
     let sessions = session::list(home, if all { None } else { Some(cwd) })?;
     let mut totals = Total::default();
-    let mut groups: BTreeMap<(String, String), Total> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String), UsageGroup> = BTreeMap::new();
     let mut count = 0;
     for selected in sessions.iter().filter(|row| row.updated >= since) {
         count += 1;
@@ -430,25 +453,26 @@ pub fn stats(home: &Path, cwd: &Path, all: bool, days: f64, by_model: bool) -> R
             groups
                 .entry(("Freehand".into(), model.into()))
                 .or_default()
-                .add(&total);
+                .record(&selected.id, &total);
         }
     }
     if let Some(root) = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
     {
-        external_usage(&mut groups, &root, days);
+        external_usage(&mut groups, &root, since, &ReportPrices::load(home));
     }
-    let mut split: BTreeMap<(String, String), Total> = BTreeMap::new();
+    let mut split: BTreeMap<(String, String), UsageGroup> = BTreeMap::new();
     for ((tool, model), value) in groups {
-        split
+        let group = split
             .entry((tool, if by_model { model } else { String::new() }))
-            .or_default()
-            .add(&value);
+            .or_default();
+        group.sessions.extend(value.sessions);
+        group.usage.add(&value.usage);
     }
     let groups: Vec<_> = split
         .into_iter()
-        .map(|((tool, model), total)| json!({"tool":tool,"model":model,"usage":total}))
+        .map(|((tool, model), group)| json!({"tool":tool,"model":model,"sessions":group.sessions.len(),"usage":group.usage}))
         .collect();
     let mut result = serde_json::to_value(totals)?;
     result["sessions"] = json!(count);

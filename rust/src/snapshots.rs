@@ -141,6 +141,32 @@ fn git_path(cwd: &Path, filename: &Path) -> Result<PathBuf> {
     Ok(cwd.join(filename))
 }
 
+#[cfg(windows)]
+fn git_argument_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::path::Prefix;
+
+    // Git for Windows can initialize a verbatim path but reject it on the next command.
+    let mut parts = path.components();
+    let mut root = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:\\", char::from(drive))),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut root = OsString::from(r"\\");
+                root.push(server);
+                root.push("\\");
+                root.push(share);
+                root.push("\\");
+                root
+            }
+            _ => return path.into(),
+        },
+        _ => return path.into(),
+    };
+    parts.next();
+    root.push(parts.as_path());
+    PathBuf::from(root).into()
+}
+
 impl Store {
     fn open(session: &Session) -> Result<Self> {
         let cwd = session.info.cwd.canonicalize()?;
@@ -181,10 +207,13 @@ impl Store {
     }
 
     async fn git(&self, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
+        let (directory, workspace) = (&self.git_dir, &self.cwd);
+        #[cfg(windows)]
+        let (directory, workspace) = (git_argument_path(directory), git_argument_path(workspace));
         let mut git_dir = OsString::from("--git-dir=");
-        git_dir.push(&self.git_dir);
+        git_dir.push(directory.as_os_str());
         let mut work_tree = OsString::from("--work-tree=");
-        work_tree.push(&self.cwd);
+        work_tree.push(workspace.as_os_str());
         let mut command = Command::new("git");
         command
             .current_dir(&self.cwd)
@@ -215,7 +244,7 @@ impl Store {
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.git_dir.join("no-global-config"));
+            .env("GIT_CONFIG_GLOBAL", directory.join("no-global-config"));
         let mut child = command.spawn().context("start Git snapshot command")?;
         let mut stdin = child.stdin.take();
         let result = timeout(Duration::from_secs(30), async {

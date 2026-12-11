@@ -59,7 +59,7 @@ struct Args {
     /// Continue the most recent Rust session in this directory.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     latest: bool,
-    /// Open a Rust session by its ID or unique prefix.
+    /// Open a session by ID or prefix; without an ID, pick one (or use the latest with -p).
     #[arg(long, value_name = "ID", num_args=0..=1, default_missing_value = "")]
     resume: Option<String>,
     #[arg(long, visible_alias = "fork-session")]
@@ -312,7 +312,7 @@ enum Worktree {
 #[derive(Subcommand)]
 enum Sessions {
     List,
-    /// Produce a Markdown transcript or the raw JSON transcript.
+    /// Export a transcript as Markdown, HTML, or raw JSON.
     Export {
         id: String,
         #[arg(long, conflicts_with = "html")]
@@ -401,6 +401,47 @@ impl std::fmt::Display for MissingApiCredentials {
 
 impl std::error::Error for MissingApiCredentials {}
 
+fn select_session(home: &Path, cwd: &Path, args: &Args) -> Result<Option<session::Info>> {
+    if let Some(id) = args.resume.as_deref().filter(|id| !id.is_empty()) {
+        return session::find(home, cwd, Some(id)).map(Some);
+    }
+    if !args.latest && args.resume.is_none() && !args.resume_pending {
+        return Ok(None);
+    }
+    let sessions = session::list(home, Some(cwd))?;
+    if args.resume.is_some() && args.print.is_none() && !args.resume_pending {
+        for (index, row) in sessions.iter().enumerate() {
+            eprintln!(
+                "{}  {}  {}",
+                index + 1,
+                row.id,
+                row.title.as_deref().unwrap_or_default()
+            );
+        }
+        let answer = line("Session number or ID: ")?
+            .filter(|value| !value.is_empty())
+            .context("no session selected")?;
+        if let Some(row) = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| sessions.get(index))
+        {
+            return Ok(Some(row.clone()));
+        }
+        return session::find(home, cwd, Some(&answer)).map(Some);
+    }
+    let selected = sessions.into_iter().next();
+    if selected.is_none() {
+        anyhow::ensure!(
+            args.print.is_some() && !args.fork,
+            "no Rust sessions in this working directory yet"
+        );
+        eprintln!("No earlier session in this directory; starting a new one.");
+    }
+    Ok(selected)
+}
+
 fn find_config(
     home: &Path,
     cwd: &Path,
@@ -408,33 +449,7 @@ fn find_config(
     overrides: Settings,
     store: &Store,
 ) -> Result<Session> {
-    if args.latest || args.resume.is_some() || args.resume_pending {
-        let explicit = args.resume.as_deref();
-        let choice;
-        let id = if explicit == Some("") {
-            let sessions = session::list(home, Some(cwd))?;
-            for (index, row) in sessions.iter().enumerate() {
-                eprintln!(
-                    "{}  {}  {}",
-                    index + 1,
-                    row.id,
-                    row.title.as_deref().unwrap_or_default()
-                );
-            }
-            let answer = line("Session number or ID: ")?
-                .filter(|value| !value.is_empty())
-                .context("no session selected")?;
-            choice = answer
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| index.checked_sub(1))
-                .and_then(|index| sessions.get(index))
-                .map_or(answer, |row| row.id.clone());
-            Some(choice.as_str())
-        } else {
-            explicit
-        };
-        let selected = session::find(home, cwd, id)?;
+    if let Some(selected) = select_session(home, cwd, args)? {
         let mut s = Session::open(home, selected)?;
         if overrides.snapshots.is_none() {
             s.config.snapshots = config::settings(home)?.snapshots.unwrap_or(true);
@@ -972,10 +987,18 @@ async fn run(args: Args) -> Result<ExitCode> {
             all,
             limit,
         }) => {
-            for s in session::list(&home, if all { None } else { Some(&cwd) })?
-                .into_iter()
-                .take(limit)
-            {
+            let sessions = session::list(&home, if all { None } else { Some(&cwd) })?;
+            if sessions.is_empty() {
+                println!(
+                    "{}",
+                    if all {
+                        "No sessions yet."
+                    } else {
+                        "No sessions here yet."
+                    }
+                );
+            }
+            for s in sessions.into_iter().take(limit) {
                 println!(
                     "{}\t{}\t{}\t{}",
                     s.id,
@@ -1002,14 +1025,19 @@ async fn run(args: Args) -> Result<ExitCode> {
                 } else if html
                     || output
                         .as_ref()
-                        .and_then(|p| p.extension())
-                        .is_some_and(|ext| ext == "html")
+                        .and_then(|p| p.extension()?.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+                        })
                 {
                     html_export(&s.history_items()?)
                 } else {
                     markdown(&s.history_items()?)
                 };
                 emit_output(output.as_deref(), &data)?;
+                if let Some(path) = output {
+                    println!("Exported to {}", path.display());
+                }
             }
             Sessions::Delete { id, yes } => {
                 let s = Session::open(&home, session::find(&home, &cwd, Some(&id))?)?;
@@ -1162,9 +1190,25 @@ async fn run(args: Args) -> Result<ExitCode> {
             serde_json::to_string_pretty(&maintenance::stats(&home, &cwd, all, days, by_model)?)?
         ),
         None => {
+            let mut stdin_task = String::new();
+            let mut task = args.print.as_deref().map(str::trim);
+            if task == Some("-") {
+                io::stdin().read_to_string(&mut stdin_task)?;
+                task = Some(stdin_task.trim());
+            }
+            if task == Some("") {
+                eprintln!(
+                    "No task: give it after -p, or use `-p -` and write it to standard input."
+                );
+                return Ok(ExitCode::from(2));
+            }
             let session = match find_config(&home, &cwd, &args, overrides, &store) {
                 Err(error) if error.is::<freehand_rs::models::UnsupportedEffort>() => {
                     eprintln!("{error}");
+                    return Ok(ExitCode::from(2));
+                }
+                Err(error) if args.print.is_some() && error.is::<session::SessionLookupError>() => {
+                    eprintln!("{error} (see `crabhand sessions --all`).");
                     return Ok(ExitCode::from(2));
                 }
                 Err(error) if error.is::<MissingApiCredentials>() => {
@@ -1187,15 +1231,8 @@ async fn run(args: Args) -> Result<ExitCode> {
             };
             if args.resume_pending {
                 send_turn(&mut agent, None, args.json, false).await?;
-            } else if let Some(mut task) = args.print {
-                if task == "-" {
-                    task.clear();
-                    io::stdin().read_to_string(&mut task)?;
-                }
-                if task.trim().is_empty() {
-                    bail!("task must not be empty");
-                }
-                let task = expand(&home, &agent, task.trim());
+            } else if let Some(task) = task {
+                let task = expand(&home, &agent, task);
                 send_turn(
                     &mut agent,
                     Some((task.as_str(), &args.image)),

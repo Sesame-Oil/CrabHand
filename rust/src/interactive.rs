@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use freehand_rs::{
     agent::Agent,
-    config, context, instructions, mcp, models,
+    config, context, mcp, models,
     session::{self, Session},
     snapshots,
 };
@@ -267,16 +267,26 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
             "Copied to the clipboard.".into()
         }
         "/export" => {
-            let filename = if arg.is_empty() {
-                "freehand-session.html"
+            let path = if arg.is_empty() {
+                cwd.join(format!("freehand-{}.html", agent.session.info.id))
+            } else if let Some(relative) = arg.strip_prefix("~/") {
+                match env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+                    Some(home) => PathBuf::from(home).join(relative),
+                    None => cwd.join(arg),
+                }
             } else {
-                arg
+                cwd.join(arg)
             };
-            let path = cwd.join(filename);
-            session::write_atomic(
-                &path,
-                crate::html_export(&agent.session.history_items()?).as_bytes(),
-            )?;
+            let items = agent.session.history_items()?;
+            let markdown = path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+            });
+            let export = if markdown {
+                crate::markdown(&items)
+            } else {
+                crate::html_export(&items)
+            };
+            session::write_atomic(&path, export.as_bytes())?;
             format!("Exported {}", path.display())
         }
         _ if input.starts_with('!') => {
@@ -289,17 +299,6 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
         _ => return Ok(None),
     };
     Ok(Some(message))
-}
-
-pub fn visible(role: &str, content: &str) -> Option<String> {
-    if role == "user" {
-        let message = instructions::user_text(content);
-        (!message.starts_with("[harness]")).then(|| format!("user: {message}"))
-    } else if role == "assistant" {
-        Some(format!("assistant: {content}"))
-    } else {
-        None
-    }
 }
 
 async fn clipboard(text: &str) -> Result<()> {

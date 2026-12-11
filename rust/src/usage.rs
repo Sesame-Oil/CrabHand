@@ -1,7 +1,7 @@
 use crate::{provider::ApiError, session::Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, sync::LazyLock};
+use std::{fs, path::Path, sync::LazyLock};
 
 const MIN_POLL_S: f64 = 60.0;
 const MAX_USAGE_WAIT_S: f64 = 5.0 * 3600.0 + 5.0 * 60.0;
@@ -69,6 +69,61 @@ fn tokens(raw: &Value, key: &str) -> u64 {
     raw[key].as_u64().unwrap_or_default()
 }
 
+fn cached_rate<'a>(cache: &'a Value, model: &str, base: &str) -> Option<&'a Value> {
+    [model, base, &base.to_ascii_lowercase()]
+        .into_iter()
+        .find_map(|key| {
+            cache["models"][key]
+                .get("pricing")
+                .filter(|price| price.is_object())
+        })
+}
+
+fn rate_cost(rate: &Value, usage: &Total) -> f64 {
+    let input = rate["input"].as_f64().unwrap_or_default();
+    let regular = usage
+        .input_tokens
+        .saturating_sub(usage.cached_tokens)
+        .saturating_sub(usage.cache_write_tokens);
+    regular as f64 * input
+        + usage.cached_tokens as f64 * rate["cached_input"].as_f64().unwrap_or_default()
+        + usage.cache_write_tokens as f64 * rate["cache_write"].as_f64().unwrap_or(input)
+        + usage.output_tokens as f64 * rate["output"].as_f64().unwrap_or_default()
+}
+
+/// Price historical tool totals at base API rates, not as one long-context request.
+pub struct ReportPrices(Value);
+
+impl ReportPrices {
+    pub fn load(home: &Path) -> Self {
+        Self(
+            fs::read(home.join("models.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn apply(&self, model: &str, total: &mut Total) {
+        let base = base_model(model);
+        let price = PRICING
+            .get(model)
+            .or_else(|| PRICING.get(&base))
+            .or_else(|| cached_rate(&self.0, model, &base))
+            .filter(|rate| {
+                ["input", "output", "cached_input"]
+                    .iter()
+                    .all(|field| rate[*field].as_f64().is_some())
+            });
+        if let Some(rate) = price {
+            total.cost_usd = rate_cost(rate, total);
+            total.unpriced_calls = 0;
+        } else {
+            total.unpriced_calls = total.calls;
+        }
+    }
+}
+
 pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
     let mut current = from_wire(raw);
     let model = &session.config.model;
@@ -82,9 +137,7 @@ pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
         .or_else(|| {
             let cache: Value =
                 serde_json::from_slice(&fs::read(session.home().join("models.json")).ok()?).ok()?;
-            [model, &base, &base.to_ascii_lowercase()]
-                .into_iter()
-                .find_map(|key| cache["models"][key].get("pricing").cloned())
+            cached_rate(&cache, model, &base).cloned()
         });
     let cost = price
         .as_ref()
@@ -96,15 +149,7 @@ pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
             } else {
                 price
             };
-            let input = rate["input"].as_f64().unwrap_or_default();
-            let regular = current
-                .input_tokens
-                .saturating_sub(current.cached_tokens)
-                .saturating_sub(current.cache_write_tokens);
-            regular as f64 * input
-                + current.cached_tokens as f64 * rate["cached_input"].as_f64().unwrap_or_default()
-                + current.cache_write_tokens as f64 * rate["cache_write"].as_f64().unwrap_or(input)
-                + current.output_tokens as f64 * rate["output"].as_f64().unwrap_or_default()
+            rate_cost(rate, &current)
         })
         .or_else(|| raw["cost_usd"].as_f64().or_else(|| raw["cost"].as_f64()));
     current.cost_usd = cost.unwrap_or_default();

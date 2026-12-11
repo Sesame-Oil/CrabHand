@@ -12,6 +12,53 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(windows)]
+fn find_bash() -> Option<std::path::PathBuf> {
+    let system = env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("WINDIR").map(std::path::PathBuf::from));
+    let path: Vec<_> = env::var_os("PATH")
+        .iter()
+        .flat_map(|value| env::split_paths(value))
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    let native = path.iter().filter_map(|dir| {
+        // Windows ships a bash.exe launcher that requires a WSL distribution.
+        let wsl = system.as_ref().is_some_and(|root| {
+            ["System32", "SysWOW64", "Sysnative"].iter().any(|part| {
+                dir.to_string_lossy()
+                    .eq_ignore_ascii_case(&root.join(part).to_string_lossy())
+            })
+        });
+        (!wsl).then(|| dir.join("bash.exe"))
+    });
+    let git_on_path = path.iter().filter_map(|dir| {
+        dir.join("git.exe")
+            .is_file()
+            .then(|| dir.parent().map(|root| root.join("bin/bash.exe")))
+            .flatten()
+    });
+    let installed = [
+        ("ProgramFiles", "Git/bin/bash.exe"),
+        ("ProgramW6432", "Git/bin/bash.exe"),
+        ("ProgramFiles(x86)", "Git/bin/bash.exe"),
+        ("LocalAppData", "Programs/Git/bin/bash.exe"),
+    ]
+    .into_iter()
+    .filter_map(|(var, relative)| env::var_os(var).map(|dir| Path::new(&dir).join(relative)));
+    native.chain(git_on_path).chain(installed).find(|candidate| candidate.is_file())
+}
+
+fn bash(command: &str, cwd: &Path) -> Result<Command> {
+    #[cfg(windows)]
+    let program = find_bash().context("Bash not found. Install Git for Windows or add Bash to PATH")?;
+    #[cfg(not(windows))]
+    let program = "bash";
+    let mut child = Command::new(program);
+    child.args(["-lc", command]).current_dir(cwd);
+    Ok(child)
+}
+
 const MODEL_LIMIT: usize = 40_000;
 const CAPTURE_LIMIT: usize = 4_000_000;
 const CORE: &[&str] = &[
@@ -254,6 +301,13 @@ pub struct UserShell {
 }
 
 impl UserShell {
+    pub fn bash_available() -> bool {
+        #[cfg(windows)]
+        return find_bash().is_some();
+        #[cfg(not(windows))]
+        return env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|p| p.join("bash").is_file()));
+    }
+
     pub fn new(session: &Session) -> Self {
         Self {
             cwd: session.info.cwd.clone(),
@@ -269,8 +323,7 @@ impl UserShell {
 
     pub async fn run(&self, command: &str, on_output: impl FnMut(&str)) -> Result<String> {
         let _lease = crate::snapshots::TurnLease::start_at(&self.home, &self.cwd).ok();
-        let mut cmd = Command::new("bash");
-        cmd.args(["-lc", command]).current_dir(&self.cwd);
+        let mut cmd = bash(command, &self.cwd)?;
         strip_keys(&mut cmd, &self.key_env);
         let (out, status) = capture(cmd, None, on_output)
             .await?
@@ -308,16 +361,14 @@ async fn exec(
     timeout_s: Duration,
     on_output: impl FnMut(&str),
 ) -> Result<Option<(String, Option<i32>)>> {
-    let mut cmd = Command::new("bash");
+    let mut cmd = bash(command, &session.info.cwd)?;
     let mut environment: BTreeMap<_, _> = env::vars_os().collect();
     environment.insert("FREEHAND_HOME".into(), session.home().as_os_str().into());
     environment.insert("FREEHAND_SESSION".into(), session.dir.as_os_str().into());
     if let Some(policy) = &session.config.runtime.shell_environment_policy {
         environment = policy.apply(environment);
     }
-    cmd.args(["-lc", command])
-        .current_dir(&session.info.cwd)
-        .env_clear()
+    cmd.env_clear()
         .envs(environment)
         .env_remove(ACP_MCP_ENV);
     if let Some(path) = &session.acp_mcp {

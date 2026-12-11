@@ -40,8 +40,11 @@ crabhand --trust-project
 crabhand --tui
 crabhand --trust-project -p 'Review this project and summarize the tests' --json
 crabhand -c -p 'Continue from the previous task'
+crabhand --resume SESSION_ID -p 'Follow up'
+printf '%s\n' 'Explain this output' | crabhand -p -
+crabhand sessions export SESSION_ID -o transcript.html
 crabhand --resume-pending              # retry a stalled turn without appending a new user message
-crabhand web --no-browser              # open the loopback URL printed on stderr
+crabhand web --no-open                 # open the loopback URL printed on stderr
 crabhand acp                           # configure your editor to launch this over stdio
 crabhand --snapshots --tui
 crabhand snapshots diff
@@ -51,15 +54,24 @@ crabhand mcp list
 crabhand worktree new feature/example --base main
 ```
 
-The browser URL grants access to the agent. An interactive terminal opens an editable full-screen composer with
-scrollback, command history, Tab completion and Ctrl+C cancellation. Press Ctrl+G to edit your draft in `$VISUAL`
-(or `$EDITOR`) without sending it. Up and Down browse history and return to your unsent draft; Ctrl+R searches
-it, Ctrl+F searches visible scrollback, and Alt+P picks a model. Ctrl+V attaches a clipboard image on macOS and
-on Linux with `wl-paste` or `xclip`. `!` runs a command and shares its output with the next model request;
-`!!` runs it locally without sharing. Both work during a model turn; Escape stops just the shell command.
-Ctrl+O folds or expands commands' output, including output arriving live. `/login` opens the sign-in choices;
-`/logout` removes saved credentials without changing environment variables.
-Use `--line` for the line prompt and `/help` to list commands.
+As in Python Freehand, `-c` (or `--resume` without an ID) selects the latest session in the current directory
+when used with `-p`. If there is no earlier session to continue, it starts a new one unless `--fork` is set.
+An empty task or an unknown explicit session ID exits with code 2. `sessions export` defaults to Markdown;
+use `--html` or an `.html`/`.htm` output path for HTML (case-insensitive). Both `web --no-open` and
+`web --no-browser` are accepted.
+
+The browser URL grants access to the agent. The full-screen terminal follows the Python Freehand layout: your
+messages are shaded, replies render Markdown, activity appears above the composer, and the footer shows the model,
+effort, estimated context use and cost. Type `?` for shortcuts or `/` for the command menu. Enter sends the draft
+(or queues it during a turn), Alt+Enter and Ctrl+J start a new line, and Up on an empty input withdraws a pending
+message if it hasn't been passed to the provider. Ctrl+G opens `$VISUAL` or `$EDITOR`; Ctrl+R searches history,
+Ctrl+F searches the conversation, Alt+P picks a model, and Alt+Up/Down jump between your messages. Ctrl+V attaches
+a clipboard image on macOS and on Linux with `wl-paste` or `xclip`. `!` runs a shell command and shares its output;
+`!!` runs locally. Escape stops a running command or turn, and Ctrl+O expands command output. `/login` shows the
+sign-in options; `/logout` removes saved credentials without changing environment variables. `/mouse` toggles
+mouse-wheel scrolling (off by default, so the terminal handles selection).
+Use `/export notes.md` (or `.markdown`) for a Markdown transcript, or `/export` to save the current
+conversation as an HTML file named after the session. Use `--line` for the line prompt and `/help` to list commands.
 
 ## What is implemented
 
@@ -145,7 +157,9 @@ Use `--line` for the line prompt and `/help` to list commands.
 
 | Area | Remaining differences |
 | --- | --- |
-| Terminal and workbench | Rust has its own terminal and browser layouts, with fewer editor shortcuts and review controls |
+| CLI | `status` and `stats` print JSON in Rust, and `update` rebuilds from a Rust checkout. |
+| Terminal | Rust has simpler Markdown styling, paste handling, mouse selection and sign-in prompts. |
+| Workbench | Rust has its own browser layout with fewer review controls. |
 | Editor and terminal integration | Persistent editor-supplied MCP subprocesses and the integrated PTY require Unix |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live

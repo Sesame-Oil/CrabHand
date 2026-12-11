@@ -218,16 +218,20 @@ def test_print_mode_uses_a_trusted_projects_commands(tmp_path, monkeypatch):
     assert task.endswith("The project's own way.\n\nnow\n")
 
 
-def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("resume_flag", ["-c", "--resume"])
+def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkeypatch, capsys, resume_flag):
     srv = FakeResponses([[say("first done")], [say("The second answer.")]])
     try:
         session.save_setting("api_base", srv.url)
         monkeypatch.chdir(tmp_path)
-        assert cli.main(["-p", "first task"]) == 0
-        assert cli.main(["-c", "--model", "other-model", "-p", "and now this"]) == 0
+        assert cli.main([resume_flag, "-p", "first task"]) == 0
+        first = capsys.readouterr()
+        assert "No earlier session in this directory; starting a new one." in first.err
+        assert first.out == "first done\n"
+        assert cli.main([resume_flag, "--model", "other-model", "-p", "and now this"]) == 0
     finally:
         srv.close()
-    assert capsys.readouterr().out == "first done\nThe second answer.\n"
+    assert capsys.readouterr().out == "The second answer.\n"
     users = [i["content"][0]["text"] for i in srv.requests[1]["input"] if i.get("role") == "user"]
     assert users[0].endswith("first task\n") and users[1] == "and now this"
     assert srv.requests[1]["model"] == "other-model"

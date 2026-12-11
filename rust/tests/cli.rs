@@ -119,6 +119,155 @@ fn responses(item: Value) -> String {
 }
 
 #[test]
+fn cli_rejects_empty_tasks_and_unknown_session_ids_without_creating_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    for task in ["", "  ", "-"] {
+        let output = cmd(temp.path())
+            .args(["--auth", "none", "-p", task, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("No task"));
+    }
+    let output = cmd(temp.path())
+        .args(["--resume", "missing-session", "-p", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("crabhand sessions --all"));
+    assert!(!temp.path().join("home/rust-sessions").exists());
+}
+
+#[test]
+fn cli_print_reads_stdin_and_resumes_the_latest_session_without_prompting() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        ["first answer", "second answer", "third answer"]
+            .map(|answer| ("200 OK", "text/event-stream", responses(message(answer))))
+            .into(),
+    );
+    let mut child = cmd(temp.path())
+        .args([
+            "--api-base",
+            &mock.url,
+            "--auth",
+            "none",
+            "-c",
+            "-p",
+            " - ",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"first from stdin
+",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let events = |out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(String::from_utf8_lossy(&output.stderr).contains("starting a new one"));
+    let first = events(output);
+    assert_eq!(first[0]["resumed"], false);
+    assert_eq!(first.last().unwrap()["summary"], "first answer");
+    for (selector, task, answer) in [
+        ("--resume", "second task", "second answer"),
+        ("--continue", "third task", "third answer"),
+    ] {
+        let output = cmd(temp.path())
+            .args([selector, "-p", task, "--json"])
+            .output()
+            .unwrap();
+        let continued = events(output);
+        assert_eq!(continued[0]["id"], first[0]["id"]);
+        assert_eq!(continued[0]["resumed"], true);
+        assert_eq!(continued.last().unwrap()["summary"], answer);
+    }
+    let requests = mock.task.join().unwrap();
+    let users: Vec<_> = requests[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .map(|item| {
+            freehand_rs::instructions::user_text(item["content"][0]["text"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(users, ["first from stdin", "second task", "third task"]);
+}
+
+#[test]
+fn cli_sessions_reports_empty_lists() {
+    let temp = tempfile::tempdir().unwrap();
+    for (args, expected) in [
+        (&["sessions"][..], "No sessions here yet."),
+        (&["sessions", "--all"][..], "No sessions yet."),
+    ] {
+        let output = cmd(temp.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
+
+#[test]
+fn cli_sessions_export_selects_html_by_extension() {
+    use freehand_rs::{config::Config, session::Session};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let cfg = Config::new(Default::default(), Default::default(), false).unwrap();
+    let mut session = Session::create(&home, temp.path().canonicalize().unwrap(), cfg).unwrap();
+    session.items.push(message("<example>"));
+    session.save().unwrap();
+    let id = session.info.id.clone();
+    drop(session);
+
+    for (name, html) in [
+        ("notes.html", true),
+        ("notes.HTM", true),
+        ("notes.HTML", true),
+        ("notes.md", false),
+    ] {
+        let out = cmd(temp.path())
+            .args(["sessions", "export", &id, "-o", name])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("Exported to {name}")
+        );
+        let text = std::fs::read_to_string(temp.path().join(name)).unwrap();
+        assert_eq!(text.starts_with("<!doctype html>"), html);
+        assert!(text.contains(if html { "&lt;example&gt;" } else { "<example>" }));
+    }
+}
+
+#[test]
 fn session_login_and_logout_keep_secret_input_out_of_the_conversation() {
     let temp = tempfile::tempdir().unwrap();
     let run = |input: &str| {
@@ -2352,8 +2501,17 @@ cat 'sample image.png'
         false
     }
     let mut rendered = Vec::new();
-    let started = screen(&mut master, &mut rendered, b"Freehand Rust");
-    let edited = started
+    let started = screen(&mut master, &mut rendered, b"Ask anything");
+    let shortcuts = started
+        && master.write_all(b"?").is_ok()
+        && screen(&mut master, &mut rendered, b"search history")
+        && master.write_all(b"\x1b").is_ok();
+    rendered.clear();
+    let edited = shortcuts
+        && screen(&mut master, &mut rendered, b"Ask anything")
+        && master.write_all(b"/zzzz\r").is_ok()
+        && screen(&mut master, &mut rendered, b"No command /zzzz.")
+        && master.write_all(b"\x03").is_ok()
         && master.write_all(b"/help\r").is_ok()
         && screen(&mut master, &mut rendered, b"Ctrl+G edits draft")
         && master.write_all(b"\x12help").is_ok()
@@ -2374,8 +2532,10 @@ cat 'sample image.png'
     rendered.clear();
     let running = attached
         && master
-            .write_all(b"\x1b[200~from terminal\nwith image \x1b[201~@sam\t\r")
+            .write_all(b"\x1b[200~from terminal\nwith image \x1b[201~@sam")
             .is_ok()
+        && screen(&mut master, &mut rendered, b"sample image.png")
+        && master.write_all(b"\t\r").is_ok()
         && screen(&mut master, &mut rendered, b"Starting");
     rendered.clear();
     let private = running
@@ -2390,13 +2550,15 @@ cat 'sample image.png'
         && go.send(()).is_ok()
         && screen(&mut master, &mut rendered, b"viewport reply")
         && screen(&mut master, &mut rendered, b"follow-up reply")
-        && screen(&mut master, &mut rendered, b"Ready");
+        && screen(&mut master, &mut rendered, b"Worked for");
     rendered.clear();
-    let quit = answered
+    let found = answered
         && master.write_all(b"\x06viewport").is_ok()
         && screen(&mut master, &mut rendered, b"Find conversation")
-        && master.write_all(b"\r").is_ok()
-        && screen(&mut master, &mut rendered, b"Ready")
+        && master.write_all(b"\x1b").is_ok();
+    rendered.clear();
+    let quit = found
+        && screen(&mut master, &mut rendered, b"Ask anything")
         && master.write_all(b"/quit\r").is_ok();
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = if quit {
@@ -2420,6 +2582,7 @@ cat 'sample image.png'
         String::from_utf8_lossy(&rendered)
     );
     assert!(screen(&mut master, &mut rendered, b"\x1b[?1049l"));
+    assert!(screen(&mut master, &mut rendered, b"Session saved"));
     let calls = task.join().unwrap();
     assert!(calls[1]["input"].to_string().contains("shared-active"));
     assert!(!calls[1]["input"].to_string().contains("private-active"));
@@ -2440,4 +2603,55 @@ cat 'sample image.png'
             .unwrap()
             .starts_with("data:image/png;base64,")
     );
+}
+
+#[test]
+fn interactive_export_uses_markdown_for_markdown_extensions_and_html_by_default() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let mock = server(
+        "/v1/responses",
+        vec![(
+            "200 OK",
+            "text/event-stream",
+            responses(message("Reply <&>")),
+        )],
+    );
+    let initial = cmd(root)
+        .args(["--api-base", &mock.url, "--auth", "none", "-p", "Export me"])
+        .output()
+        .unwrap();
+    assert!(initial.status.success(), "{initial:?}");
+    assert_eq!(mock.task.join().unwrap().len(), 1);
+
+    let sessions = cmd(root).args(["sessions", "list"]).output().unwrap();
+    assert!(sessions.status.success(), "{sessions:?}");
+    let text = String::from_utf8(sessions.stdout).unwrap();
+    let id = text.split_whitespace().next().unwrap();
+    let cli = cmd(root).args(["sessions", "export", id]).output().unwrap();
+    assert!(cli.status.success(), "{cli:?}");
+
+    let mut interactive = cmd(root)
+        .args(["-c", "--line"])
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    interactive
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/export notes.md\n/export ~/second.MARKDOWN\n/export\n/quit\n")
+        .unwrap();
+    let result = interactive.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    for filename in ["notes.md", "second.MARKDOWN"] {
+        assert_eq!(std::fs::read(root.join(filename)).unwrap(), cli.stdout);
+    }
+    let html = std::fs::read_to_string(root.join(format!("freehand-{id}.html"))).unwrap();
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains("Reply &lt;&amp;&gt;"));
 }

@@ -1,0 +1,481 @@
+use super::{clean, truncate, width};
+use crossterm::style::Color;
+use freehand_rs::{agent::Agent, config::Provider};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::{env, path::PathBuf};
+
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "Conversation",
+        "/diff",
+        "file changes since your last message",
+    ),
+    ("", "/undo", "put back files from before your last message"),
+    ("", "/copy", "copy a reply or a code block"),
+    ("", "/fork", "go on in a copy of this conversation"),
+    ("", "/context", "open the model's transcript in your editor"),
+    (
+        "",
+        "/thinking",
+        "show or hide the model's reasoning summaries",
+    ),
+    ("", "/export", "save this session as HTML or Markdown"),
+    ("", "/rewind", "rewind to before one of your messages"),
+    ("", "/retry", "retry the unfinished turn"),
+    ("Session", "/new", "start a new session in this directory"),
+    ("", "/resume", "switch to an earlier session"),
+    ("", "/rename", "give this session a title"),
+    ("", "/status", "model, context and cost of this session"),
+    ("", "/quit", "leave (Ctrl+D also works)"),
+    ("Model", "/model", "switch the model"),
+    ("", "/effort", "change the model's reasoning effort"),
+    ("", "/usage", "this session's tokens and cost"),
+    ("", "/connection", "switch the saved connection"),
+    ("Setup", "/login", "sign in with ChatGPT or save an API key"),
+    ("", "/logout", "remove a sign-in or saved API key"),
+    ("", "/mcp", "your MCP servers and their tools"),
+    ("", "/skills", "the skills this session is told about"),
+    ("", "/theme", "dark or light colours, or auto"),
+    ("", "/vim", "toggle vim keys in the input"),
+    ("", "/mouse", "toggle mouse wheel scrolling"),
+    ("", "/help", "commands and keys"),
+];
+
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("/", "commands"),
+    ("@", "mention a file"),
+    ("!", "shell command"),
+    ("enter", "send"),
+    ("alt+enter", "new line"),
+    ("↑ ↓", "history"),
+    ("ctrl+r", "search history"),
+    ("ctrl+g", "edit in $EDITOR"),
+    ("alt+p", "switch model"),
+    ("esc", "stop the model"),
+    ("esc esc", "rewind, or clear"),
+    ("ctrl+o", "command output"),
+    ("ctrl+v", "paste an image"),
+    ("pgup pgdn", "scroll"),
+    ("ctrl+f", "search"),
+    ("alt+↑ ↓", "your messages"),
+    ("ctrl+l", "redraw"),
+    ("ctrl+d", "quit"),
+];
+
+pub fn cells(text: &str) -> usize {
+    text.chars().map(width).sum()
+}
+
+pub fn fit(text: &str, columns: usize) -> String {
+    if cells(text) <= columns {
+        text.into()
+    } else if columns == 0 {
+        String::new()
+    } else {
+        format!("{}…", truncate(text, columns - 1))
+    }
+}
+
+fn tail(text: &str, columns: usize) -> String {
+    if cells(text) <= columns {
+        return text.into();
+    }
+    let mut left = columns.saturating_sub(1);
+    let suffix: Vec<_> = text
+        .chars()
+        .rev()
+        .take_while(|c| {
+            let w = width(*c);
+            if w > left {
+                return false;
+            }
+            left -= w;
+            true
+        })
+        .collect();
+    format!("…{}", suffix.into_iter().rev().collect::<String>())
+}
+
+pub fn shortcut_page(columns: usize, height: usize, page: usize) -> (Vec<String>, usize) {
+    let key = SHORTCUTS.iter().map(|(s, _)| cells(s)).max().unwrap_or(0) + 1;
+    let what = SHORTCUTS.iter().map(|(_, s)| cells(s)).max().unwrap_or(0) + 1;
+    let cols = (columns / (2 + key + what)).clamp(1, 3);
+    let rows = SHORTCUTS.len().div_ceil(cols);
+    let height = height.max(2);
+    let count = if rows > height { height - 1 } else { height };
+    let pages = rows.div_ceil(count);
+    let page = page.min(pages - 1);
+    let mut lines = Vec::new();
+    for row in page * count..(page * count + count).min(rows) {
+        let mut line = String::new();
+        for col in 0..cols {
+            if let Some((label, summary)) = SHORTCUTS.get(col * rows + row) {
+                line.push_str(&format!(
+                    "  {label:<key$}{summary:<what$}",
+                    key = key + label.chars().count() - cells(label)
+                ));
+            }
+        }
+        lines.push(fit(line.trim_end(), columns));
+    }
+    if pages > 1 {
+        lines.push(fit(
+            &format!(" {}/{} · ↑↓ more · esc close", page + 1, pages),
+            columns,
+        ));
+    }
+    (lines, pages)
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub accent: Color,
+    pub dim: Color,
+    pub rule: Color,
+    pub shell: Color,
+    pub band: Color,
+}
+
+impl Palette {
+    pub fn new(theme: Option<&str>, colorfgbg: Option<&str>) -> Self {
+        let light = match theme {
+            Some("light") => true,
+            Some("dark") => false,
+            _ => colorfgbg
+                .and_then(|s| s.rsplit(';').next()?.parse::<u8>().ok())
+                .is_some_and(|s| matches!(s, 7 | 9..=15)),
+        };
+        let rgb = |(r, g, b)| Color::Rgb { r, g, b };
+        let (accent, dim, rule, shell, band) = if light {
+            (
+                (107, 63, 242),
+                (102, 102, 107),
+                (180, 180, 174),
+                (217, 42, 94),
+                (233, 233, 228),
+            )
+        } else {
+            (
+                (164, 139, 255),
+                (156, 156, 161),
+                (85, 85, 92),
+                (255, 77, 141),
+                (38, 38, 43),
+            )
+        };
+        Self {
+            accent: rgb(accent),
+            dim: rgb(dim),
+            rule: rgb(rule),
+            shell: rgb(shell),
+            band: rgb(band),
+        }
+    }
+}
+
+pub struct Footer {
+    model: String,
+    provider: String,
+    folder: String,
+    context: Option<usize>,
+    cost: Option<String>,
+}
+
+impl Footer {
+    pub fn new(agent: &Agent) -> Self {
+        let cfg = &agent.session.config;
+        let cwd = &agent.session.info.cwd;
+        let home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let folder = home
+            .and_then(|home| cwd.strip_prefix(home).ok())
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    "~".into()
+                } else {
+                    format!("~/{}", p.display())
+                }
+            })
+            .unwrap_or_else(|| cwd.display().to_string());
+        #[cfg(windows)]
+        let folder = folder.strip_prefix(r"\\?\").map_or_else(
+            || folder.clone(),
+            |path| {
+                path.strip_prefix(r"UNC\")
+                    .map_or_else(|| path.to_owned(), |unc| format!(r"\\{unc}"))
+            },
+        );
+        let context = cfg
+            .context_window
+            .filter(|&n| n != 0 && agent.session.info.calls != 0)
+            .map(|n| {
+                let used = freehand_rs::context::info(&agent.session)["estimated_input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0);
+                ((used as f64 / n as f64) * 100.0).round().min(100.0) as usize
+            });
+        let usd = agent.session.info.usage.cost_usd;
+        Self {
+            model: clean(&format!(
+                "{} · {}",
+                cfg.model,
+                cfg.reasoning_effort.as_deref().unwrap_or("none")
+            ))
+            .replace('\n', " "),
+            provider: if cfg.provider == Provider::OpenaiResponses {
+                String::new()
+            } else {
+                serde_json::to_value(cfg.provider)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            },
+            folder: clean(&folder).replace('\n', " "),
+            context,
+            cost: (usd >= 0.01).then(|| format!("${usd:.2}")),
+        }
+    }
+
+    pub fn banner(&self, columns: usize) -> Vec<String> {
+        let mark = ["   ⢰⠋⢳", "   ⢸ ⡼", "   ⣼⠞⠁", "⣠⠴⠚⣇⣠⠤⠖⠒⠂", " ⡴⢋⡇", " ⢧⡼"];
+        let draw = columns >= 33;
+        let room = columns.saturating_sub(if draw { 14 } else { 2 });
+        let mut model = self.model.clone();
+        if !self.provider.is_empty() && cells(&model) + 3 + cells(&self.provider) <= room {
+            model.push_str(" · ");
+            model.push_str(&self.provider);
+        }
+        let lines = [
+            String::new(),
+            format!("CrabHand  v{}", env!("CARGO_PKG_VERSION")),
+            "Give the model a freehand!".into(),
+            String::new(),
+            fit(&model, room),
+            tail(&self.folder, room),
+        ];
+        if draw {
+            lines
+                .iter()
+                .zip(mark)
+                .map(|(line, mark)| format!("  {mark:9}   {line}"))
+                .collect()
+        } else {
+            lines[1..].iter().map(|line| format!("  {line}")).collect()
+        }
+    }
+
+    pub fn line(&self, columns: usize, hint: &str, flash: bool) -> String {
+        let model = format!("  {}", self.model);
+        let model_hint = if hint.is_empty() {
+            model.clone()
+        } else {
+            format!("{model}   {hint}")
+        };
+        let percent = self
+            .context
+            .map(|n| format!("{n}% context"))
+            .unwrap_or_default();
+        let right = |context: &str, cost: Option<&str>| match (context.is_empty(), cost) {
+            (false, Some(cost)) => format!("{context}   {cost}  "),
+            (false, None) => format!("{context}  "),
+            (true, Some(cost)) => format!("{cost}  "),
+            _ => String::new(),
+        };
+        if let Some(level) = self.context {
+            for n in (8..=24.min(columns / 5)).rev() {
+                let used = (level * n).div_ceil(100);
+                let bar = format!("context {}{}", "━".repeat(used), "─".repeat(n - used));
+                if let Some(line) = align(&model_hint, &right(&bar, self.cost.as_deref()), columns)
+                {
+                    return line;
+                }
+            }
+        }
+        for (left, cost) in [
+            (&model_hint, self.cost.as_deref()),
+            (&model_hint, None),
+            (if flash { &model_hint } else { &model }, None),
+        ] {
+            if let Some(line) = align(left, &right(&percent, cost), columns) {
+                return line;
+            }
+        }
+        fit(if flash { hint } else { &model }, columns)
+    }
+}
+
+fn align(left: &str, right: &str, columns: usize) -> Option<String> {
+    let used = cells(left) + cells(right);
+    (used + if right.is_empty() { 0 } else { 2 } <= columns)
+        .then(|| format!("{left}{}{right}", " ".repeat(columns - used)))
+}
+
+pub fn token_count(n: u64) -> String {
+    match n {
+        1_000_000.. => format!("{:.1}M", n as f64 / 1e6),
+        1_000.. => format!("{:.1}K", n as f64 / 1e3),
+        _ => n.to_string(),
+    }
+}
+
+pub fn duration(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    }
+}
+
+pub fn markdown(source: &str) -> String {
+    let source = clean(source);
+    let mut out = String::new();
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut code = false;
+    let mut quote = 0usize;
+    let mut in_row = false;
+    let mut cell = false;
+    let newline = |s: &mut String| {
+        if !s.ends_with('\n') && !s.is_empty() {
+            s.push('\n');
+        }
+    };
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    for ev in Parser::new_ext(&source, options) {
+        match ev {
+            Event::Start(Tag::Heading { .. }) => newline(&mut out),
+            Event::End(TagEnd::Heading(level)) => {
+                newline(&mut out);
+                if level <= HeadingLevel::H2 {
+                    out.push('\n');
+                }
+            }
+            Event::Start(Tag::List(n)) => {
+                newline(&mut out);
+                lists.push(n);
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+                newline(&mut out);
+            }
+            Event::Start(Tag::Item) => {
+                newline(&mut out);
+                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                if let Some(Some(n)) = lists.last_mut() {
+                    out.push_str(&format!("{n}. "));
+                    *n += 1;
+                } else {
+                    out.push_str("• ");
+                }
+            }
+            Event::End(TagEnd::Item) => newline(&mut out),
+            Event::Start(Tag::CodeBlock(_)) => {
+                newline(&mut out);
+                code = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                newline(&mut out);
+                code = false;
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                newline(&mut out);
+                quote += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                newline(&mut out);
+                quote = quote.saturating_sub(1);
+            }
+            Event::Start(Tag::TableRow | Tag::TableHead) => {
+                newline(&mut out);
+                in_row = true;
+                cell = false;
+            }
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                newline(&mut out);
+                in_row = false;
+            }
+            Event::Start(Tag::TableCell) if in_row => {
+                if cell {
+                    out.push_str(" │ ");
+                }
+                cell = true;
+            }
+            Event::End(TagEnd::Paragraph) => {
+                newline(&mut out);
+                if lists.is_empty() && !in_row {
+                    out.push('\n');
+                }
+            }
+            Event::Text(s) | Event::Code(s) | Event::Html(s) | Event::InlineHtml(s) => {
+                if code {
+                    for line in s.lines() {
+                        out.push_str("  ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                } else {
+                    if quote > 0 && (out.is_empty() || out.ends_with('\n')) {
+                        out.push_str(&"│ ".repeat(quote));
+                    }
+                    out.push_str(&s);
+                }
+            }
+            Event::SoftBreak => out.push(' '),
+            Event::HardBreak => newline(&mut out),
+            Event::Rule => {
+                newline(&mut out);
+                out.push_str("────────\n");
+            }
+            Event::TaskListMarker(checked) => out.push_str(if checked { "☑ " } else { "☐ " }),
+            _ => (),
+        }
+    }
+    clean(out.trim_matches('\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_page_on_small_terminals_and_keep_the_exit_visible() {
+        let (first, pages) = shortcut_page(39, 7, 0);
+        assert_eq!(pages, 3);
+        assert!(first.last().unwrap().contains("1/3 · ↑↓ more · esc close"));
+        assert!(
+            shortcut_page(39, 7, 2)
+                .0
+                .iter()
+                .any(|line| line.contains("ctrl+d"))
+        );
+    }
+
+    #[test]
+    fn footer_drops_the_bar_before_the_hint_and_cost() {
+        let footer = Footer {
+            model: "abcdefghijklmnop · low".into(),
+            provider: String::new(),
+            folder: String::new(),
+            context: Some(42),
+            cost: Some("$1.23".into()),
+        };
+        let narrow = footer.line(67, "? for shortcuts", false);
+        assert!(narrow.contains("42% context"));
+        assert!(narrow.contains("$1.23"));
+        assert!(narrow.contains("? for shortcuts"));
+        assert!(!narrow.contains('━'));
+        assert!(footer.line(100, "? for shortcuts", false).contains('━'));
+    }
+
+    #[test]
+    fn markdown_keeps_text_and_formats_blocks_without_raw_markers() {
+        let draft =
+            "## 결과\n\n**한글** and `inline`\n\n- first\n- second\n\n```rs\nlet x = 1;\n```";
+        let display = markdown(draft);
+        assert!(display.contains("결과\n\n한글 and inline"));
+        assert!(display.contains("• first\n• second"));
+        assert!(display.contains("  let x = 1;"));
+        assert!(!display.contains("```"));
+    }
+}
