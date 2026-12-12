@@ -39,8 +39,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("", "/mcp", "your MCP servers and their tools"),
     ("", "/skills", "the skills this session is told about"),
     ("", "/theme", "dark or light colours, or auto"),
-    ("", "/vim", "toggle vim keys in the input"),
-    ("", "/mouse", "toggle mouse wheel scrolling"),
+    ("", "/vim", "[on|off] vim keys in the input"),
+    ("", "/mouse", "[on|off] wheel scrolls, drag copies"),
     ("", "/help", "commands and keys"),
 ];
 
@@ -176,7 +176,48 @@ impl Palette {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Bar {
+    Line,
+    #[default]
+    Wide,
+    Block,
+}
+
+impl Bar {
+    fn width(self, columns: usize) -> usize {
+        let (standard, wide) = match columns {
+            ..72 => (0, 0),
+            72..90 => (12, 16),
+            90..100 => (16, 24),
+            100..140 => (24, 40),
+            _ => (32, 48),
+        };
+        if matches!(self, Self::Wide) {
+            wide
+        } else {
+            standard
+        }
+    }
+
+    fn display(self, columns: usize, percent: usize) -> String {
+        if matches!(self, Self::Block) {
+            let eighths = (percent * columns * 8 + 50) / 100;
+            let blocks = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+            (0..columns)
+                .map(|i| blocks[eighths.saturating_sub(i * 8).min(8)])
+                .collect()
+        } else {
+            let used = ((percent * columns + 50) / 100)
+                .max(usize::from(percent > 0))
+                .min(columns);
+            format!("{}{}", "━".repeat(used), "─".repeat(columns - used))
+        }
+    }
+}
+
 pub struct Footer {
+    bar: Bar,
     model: String,
     provider: String,
     folder: String,
@@ -220,6 +261,11 @@ impl Footer {
             });
         let usd = agent.session.info.usage.cost_usd;
         Self {
+            bar: match super::settings(agent.session.home())["context_bar"].as_str() {
+                Some("line") => Bar::Line,
+                Some("block") => Bar::Block,
+                _ => Bar::Wide,
+            },
             model: clean(&format!(
                 "{} · {}",
                 cfg.model,
@@ -286,9 +332,8 @@ impl Footer {
             _ => String::new(),
         };
         if let Some(level) = self.context {
-            for n in (8..=24.min(columns / 5)).rev() {
-                let used = (level * n).div_ceil(100);
-                let bar = format!("context {}{}", "━".repeat(used), "─".repeat(n - used));
+            for n in (8..=self.bar.width(columns)).rev() {
+                let bar = format!("context {}", self.bar.display(n, level));
                 if let Some(line) = align(&model_hint, &right(&bar, self.cost.as_deref()), columns)
                 {
                     return line;
@@ -455,8 +500,17 @@ mod tests {
     }
 
     #[test]
+    fn bar_width_and_partial_blocks_match_terminal_settings() {
+        assert_eq!(Bar::Wide.width(71), 0);
+        assert_eq!(Bar::Wide.width(100), 40);
+        assert_eq!(Bar::Line.width(100), 24);
+        assert_eq!(Bar::Block.display(3, 50), "█▌ ");
+    }
+
+    #[test]
     fn footer_drops_the_bar_before_the_hint_and_cost() {
         let footer = Footer {
+            bar: Bar::Wide,
             model: "abcdefghijklmnop · low".into(),
             provider: String::new(),
             folder: String::new(),

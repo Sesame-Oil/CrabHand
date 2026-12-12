@@ -1,14 +1,15 @@
 //! Interactive terminal state and input routing. Render a local view of agent events while
 //! keeping draft editing and terminal lifetimes independent of persisted conversation content.
 
-mod layout;
+pub(crate) mod layout;
+mod scroll;
 
 use anyhow::{Context, Result, ensure};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     },
     execute, queue,
     style::{
@@ -322,7 +323,14 @@ enum PickerKind {
     Select(&'static str, &'static str),
 }
 
+enum ResumeEdit {
+    Rename(String),
+    Trash(String),
+}
+
 struct Picker {
+    everywhere: bool,
+    edit_session: Option<ResumeEdit>,
     loading: Option<futures_util::future::BoxFuture<'static, Result<Vec<String>>>>,
     kind: PickerKind,
     draft: Composer,
@@ -335,6 +343,8 @@ struct Picker {
 impl Picker {
     fn open(kind: PickerKind, choices: Vec<String>, view: &mut View) -> Self {
         let picker = Self {
+            everywhere: false,
+            edit_session: None,
             loading: None,
             kind,
             choices,
@@ -348,13 +358,66 @@ impl Picker {
     }
 
     fn label(&self) -> &'static str {
+        match &self.edit_session {
+            Some(ResumeEdit::Rename(_)) => return "Rename session · Enter saves · Esc cancels",
+            Some(ResumeEdit::Trash(_)) => return "Move to Trash? Type yes and press Enter · Esc cancels",
+            None => (),
+        }
         match self.kind {
             PickerKind::Model if self.loading.is_some() => "Loading models…",
             PickerKind::Model => "Switch model",
             PickerKind::History => "Search input history",
             PickerKind::Conversation => "Find conversation",
+            PickerKind::Select("/resume", _) if self.everywhere => {
+                "All folders · Ctrl+A here · Ctrl+R rename · Ctrl+D delete"
+            }
             PickerKind::Select(_, title) => title,
         }
+    }
+
+    fn resume_key(&mut self, view: &mut View, agent: &Agent, code: KeyCode, ctrl: bool) -> Result<bool> {
+        let home = agent.session.home();
+        if self.edit_session.is_some() {
+            if code == KeyCode::Enter {
+                let input = view.input.text();
+                let input = input.trim();
+                let edit = self.edit_session.as_ref().unwrap();
+                let id = match edit { ResumeEdit::Rename(id) | ResumeEdit::Trash(id) => id };
+                if !input.is_empty() && (matches!(edit, ResumeEdit::Rename(_)) || input == "yes") {
+                    let info = freehand_rs::session::find(home, &agent.session.info.cwd, Some(id))?;
+                    ensure!(info.id == *id && info.id != agent.session.info.id, "Choose another session");
+                    let mut target = freehand_rs::session::Session::open(home, info)?;
+                    match edit {
+                        ResumeEdit::Rename(_) => target.rename(input)?,
+                        ResumeEdit::Trash(_) => target.trash()?,
+                    }
+                }
+            } else if code != KeyCode::Esc && !(ctrl && code == KeyCode::Char('c')) {
+                if !ctrl { view.input.edit(code); self.update(view); }
+                return Ok(true);
+            }
+            self.edit_session = None;
+            view.input.take();
+        } else if ctrl && code == KeyCode::Char('a') {
+            self.everywhere = !self.everywhere;
+        } else if ctrl && matches!(code, KeyCode::Char('r' | 'd')) {
+            let Some(row) = self.update(view) else { return Ok(true); };
+            let Some((id, title)) = row.split_once("  ") else { return Ok(true); };
+            view.input.take();
+            self.edit_session = Some(if code == KeyCode::Char('r') {
+                view.input.set(title);
+                ResumeEdit::Rename(id.into())
+            } else {
+                ResumeEdit::Trash(id.into())
+            });
+            self.choices = vec![row];
+            self.update(view);
+            return Ok(true);
+        } else { return Ok(false); }
+        self.index = 0;
+        self.choices = session_choices(agent, self.everywhere)?;
+        self.update(view);
+        Ok(true)
     }
 
     fn offered(&self, query: &str) -> Vec<&str> {
@@ -362,7 +425,7 @@ impl Picker {
             .choices
             .iter()
             .map(String::as_str)
-            .filter(|line| clean(line).to_lowercase().contains(query))
+            .filter(|line| self.edit_session.is_some() || clean(line).to_lowercase().contains(query))
             .collect();
         if matches!(self.kind, PickerKind::History) {
             choices.reverse();
@@ -562,6 +625,7 @@ struct View {
     palette: Palette,
     commands: Vec<(String, String)>,
     lines: VecDeque<Scrollback>,
+    pane: scroll::Pane,
     input: Composer,
     scroll: usize,
     dirty: bool,
@@ -573,6 +637,7 @@ struct View {
     tool_live: Option<String>,
     output_expanded: bool,
     thinking: bool,
+    summary: String,
     shortcuts: Option<usize>,
     shortcut_pages: usize,
     menu_index: usize,
@@ -597,6 +662,7 @@ impl View {
                 .map(|&(_, c, d)| (c.into(), d.into()))
                 .collect(),
             lines: VecDeque::new(),
+            pane: scroll::Pane::default(),
             input: Composer::default(),
             scroll: 0,
             dirty: true,
@@ -608,13 +674,14 @@ impl View {
             tool_live: None,
             output_expanded: false,
             thinking: prefs["show_thinking"] == "full",
+            summary: String::new(),
             shortcuts: None,
             shortcut_pages: 1,
             menu_index: 0,
             menu_closed: false,
             files: None,
             modal: None,
-            vim_normal: prefs["editor_mode"] == "vim",
+            vim_normal: false,
         };
         for (name, command) in commands::available(
             agent.session.home(),
@@ -630,7 +697,7 @@ impl View {
             .session
             .history_items()
             .unwrap_or_else(|_| agent.session.items.clone());
-        for item in &history[history.len().saturating_sub(100)..] {
+        for item in &history {
             let content = crate::interactive::text(item);
             match item["role"].as_str() {
                 Some("user") => {
@@ -647,9 +714,6 @@ impl View {
     }
     fn push(&mut self, line: Scrollback) {
         self.lines.push_back(line);
-        if self.lines.len() > 500 {
-            self.lines.pop_front();
-        }
         self.dirty = true;
     }
     fn styled(&mut self, text: &str, tone: Tone) {
@@ -694,6 +758,7 @@ impl View {
         self.status("Starting…");
     }
     fn finish_turn(&mut self, result: &Result<String>) {
+        self.flush_summary();
         if let Some(started) = self.turn.take() {
             if result.is_ok() {
                 self.styled(
@@ -731,6 +796,7 @@ impl View {
                 output.trim_end().lines().last().unwrap_or("")
             });
         }
+        if !self.summary.is_empty() { return Some(&self.summary); }
         (!self.live.is_empty()).then_some(self.live.as_str())
     }
     fn toggle_output(&mut self) {
@@ -747,7 +813,26 @@ impl View {
         self.status = clean(status).replace('\n', " ");
         self.dirty = true;
     }
+    async fn copy(&mut self, text: &str) {
+        match crate::interactive::clipboard(text).await {
+            Ok(()) => self.status("Copied to the clipboard"),
+            Err(error) => self.add(&error.to_string()),
+        }
+    }
+    fn appearance(&mut self, prefs: &Value) {
+        self.thinking = prefs["show_thinking"] == "full";
+        if !self.thinking { self.summary.clear(); }
+        self.palette = Palette::new(prefs["theme"].as_str(), std::env::var("COLORFGBG").ok().as_deref());
+        self.dirty = true;
+    }
+    fn flush_summary(&mut self) {
+        if !self.summary.is_empty() {
+            let summary = std::mem::take(&mut self.summary);
+            self.styled(&summary, Tone::Info);
+        }
+    }
     fn on_event(&mut self, event: Value) {
+        if event["type"] != "reasoning_delta" { self.flush_summary(); }
         match event["type"].as_str() {
             Some("text") => {
                 self.live.clear();
@@ -780,8 +865,8 @@ impl View {
                 }
             }
             Some("reasoning_delta") if self.thinking => {
-                if self.live.len() < 64_000 {
-                    self.live
+                if self.summary.len() < 64_000 {
+                    self.summary
                         .push_str(&clean(event["text"].as_str().unwrap_or_default()));
                     self.dirty = true;
                 }
@@ -1013,12 +1098,22 @@ impl View {
             0
         };
         let visible = top.saturating_sub(activity.is_some() as usize + queued_count + 1);
-        let log = self.scroll_rows(cols, visible.saturating_add(self.scroll).max(1));
-        let end = log
-            .len()
-            .saturating_sub(self.scroll.min(log.len().saturating_sub(1)));
-        for (y, (text, tone)) in log[end.saturating_sub(visible)..end].iter().enumerate() {
+        let limit = if self.scroll > 0 || self.pane.tracking() { usize::MAX } else { visible.max(1) };
+        let log = self.scroll_rows(cols, limit);
+        let page = self.pane.viewport(log.len(), &mut self.scroll, visible, cols);
+        for (y, row) in page.enumerate() {
+            let (text, tone) = &log[row];
             queue!(out, MoveTo(0, y as u16))?;
+            if self.scroll > 0 && y + 1 == visible && visible > 1 && !self.pane.tracking() {
+                let hint = format!("  ↓ {} newer lines · scroll down, PgDn or End", self.scroll);
+                paint(out, y, self.palette.dim, &hint, cols)?;
+                continue;
+            }
+            if let Some(range) = self.pane.highlight(row, text) {
+                queue!(out, Print(&text[..range.start]), SetAttribute(Attribute::Reverse),
+                    Print(&text[range.clone()]), SetAttribute(Attribute::Reset), Print(&text[range.end..]))?;
+                continue;
+            }
             match tone {
                 Tone::User => queue!(
                     out,
@@ -1138,6 +1233,7 @@ fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
 }
 
 struct Active {
+    dir: PathBuf,
     config: Config,
     pending: Option<Config>,
     handle: JoinHandle<(Agent, Result<String>)>,
@@ -1184,6 +1280,7 @@ fn begin(
     output: mpsc::Sender<Value>,
 ) -> Active {
     let (cancel, stop) = oneshot::channel();
+    let dir = agent.session.dir.clone();
     let config = agent.session.config.clone();
     let live_steering = config.can_steer();
     let (steer, steering) = Steering::interactive(&agent.session.config);
@@ -1202,6 +1299,7 @@ fn begin(
         (agent, result)
     });
     Active {
+        dir,
         config,
         pending: None,
         handle,
@@ -1309,6 +1407,20 @@ fn busy_picker(
     picker
 }
 
+fn preference_picker(name: &str) -> Option<(PickerKind, Vec<String>)> {
+    Some(match name {
+        "/theme" => (
+            PickerKind::Select("/theme", "Terminal theme"),
+            ["auto", "dark", "light"].map(str::to_owned).into(),
+        ),
+        "/thinking" => (
+            PickerKind::Select("/thinking", "Reasoning summaries"),
+            ["titles", "full", "off"].map(str::to_owned).into(),
+        ),
+        _ => return None,
+    })
+}
+
 async fn command_picker(
     name: &str,
     agent: &Agent,
@@ -1327,16 +1439,8 @@ async fn command_picker(
                 .map(str::to_owned)
                 .collect(),
         ),
-        "/theme" => (
-            PickerKind::Select("/theme", "Terminal theme"),
-            ["auto", "dark", "light"].map(str::to_owned).into(),
-        ),
-        "/thinking" => (
-            PickerKind::Select("/thinking", "Reasoning summaries"),
-            ["titles", "full", "off"].map(str::to_owned).into(),
-        ),
         "/resume" => (
-            PickerKind::Select("/resume", "Resume a session"),
+            PickerKind::Select("/resume", "Resume · Ctrl+A all folders · Ctrl+R rename · Ctrl+D delete"),
             session_choices(agent, false)?,
         ),
         "/login" => {
@@ -1358,6 +1462,7 @@ fn session_choices(agent: &Agent, all: bool) -> Result<Vec<String>> {
         (!all).then_some(&agent.session.info.cwd),
     )?
     .into_iter()
+    .filter(|info| info.id != agent.session.info.id)
     .map(|info| {
         format!(
             "{}  {}",
@@ -1383,23 +1488,12 @@ fn selection_command(name: &str, selected: &str) -> String {
 fn refresh_view(view: &mut View, agent: &Agent) {
     let prefs = settings(agent.session.home());
     view.footer = Footer::new(agent);
-    view.thinking = prefs["show_thinking"] == "full";
-    view.palette = Palette::new(
-        prefs["theme"].as_str(),
-        std::env::var("COLORFGBG").ok().as_deref(),
-    );
-}
-
-fn scroll_limit(view: &View) -> usize {
-    let (cols, _) = terminal::size().unwrap_or((80, 24));
-    view.scroll_rows(usize::from(cols.saturating_sub(1)).max(1), SCROLLBACK_ROWS)
-        .len()
-        .saturating_sub(1)
+    view.appearance(&prefs);
 }
 
 fn jump_message(view: &mut View, older: bool) {
     let (cols, _) = terminal::size().unwrap_or((80, 24));
-    let rows = view.scroll_rows(usize::from(cols.saturating_sub(1)).max(1), SCROLLBACK_ROWS);
+    let rows = view.scroll_rows(usize::from(cols.saturating_sub(1)).max(1), usize::MAX);
     let marks = rows.iter().rev().enumerate().filter_map(|(i, (s, tone))| {
         (matches!(tone, Tone::User) && s.starts_with(" › ")).then_some(i)
     });
@@ -1443,7 +1537,7 @@ pub async fn run(
     initial: Option<String>,
 ) -> Result<()> {
     let mut screen = Screen::enter()?;
-    let mut mouse = settings(&home)["mouse"].as_bool().unwrap_or(false);
+    let mut mouse = settings(&home)["mouse"].as_bool().unwrap_or(true);
     screen.mouse(mouse)?;
     let mut cwd = agent.session.info.cwd.clone();
     let mut view = View::new(&agent);
@@ -1471,6 +1565,8 @@ pub async fn run(
             ));
         }
     }
+    let mut quitting = false;
+    let mut last_eof = None::<Instant>;
     let mut edit_prefix = false;
     let mut escape = None::<std::time::Instant>;
     let mut cleared_draft = None;
@@ -1494,7 +1590,7 @@ pub async fn run(
     let mut running_clipboard_files = Vec::new();
     let mut history_draft = String::new();
     let mut vim = settings(&home)["editor_mode"] == "vim";
-    let mut insert = !vim;
+    let mut insert = true;
     let mut queued = VecDeque::<String>::new();
     let mut shell: Option<ShellJob> = None;
     let mut shell_note = None;
@@ -1559,6 +1655,21 @@ pub async fn run(
                 if let Some(note) = shell_note.take() {
                     if let Err(error) = completed.record_shell(&note) { view.add(&error.to_string()); }
                 }
+                if view.turn.is_some_and(|start| start.elapsed() >= Duration::from_secs(30)) && !quitting {
+                    let prefs = settings(&home);
+                    match prefs["notify"].as_str() {
+                        Some("off") => (),
+                        #[cfg(target_os = "macos")]
+                        Some("system") => {
+                            tokio::spawn(async {
+                                let _ = tokio::process::Command::new("osascript")
+                                    .args(["-e", r#"display notification "Turn finished" with title "CrabHand""#])
+                                    .status().await;
+                            });
+                        }
+                        _ => execute!(screen.0, Print(char::from(7)))?,
+                    }
+                }
                 view.finish_turn(&result);
                 let switched = pending.map(|cfg| completed.session.switch_config(cfg)).transpose();
                 if let Err(error) = &switched {
@@ -1566,6 +1677,7 @@ pub async fn run(
                 }
                 view.footer = Footer::new(&completed);
                 agent = Some(completed);
+                if quitting { break; }
                 if let Err(error) = &result {
                     view.add(&format!("Error: {error:#}"));
                 }
@@ -1603,16 +1715,13 @@ pub async fn run(
                     view.flash = None;
                     view.dirty = true;
                 }
-                if !event::poll(Duration::ZERO)? { continue; }
+                if quitting || !event::poll(Duration::ZERO)? { continue; }
                 let key = match event::read()? {
                     Event::Resize(..) => { view.dirty = true; continue; }
-                    Event::Mouse(event) => {
-                        match event.kind {
-                            MouseEventKind::ScrollUp => view.scroll = (view.scroll + 3).min(scroll_limit(&view)),
-                            MouseEventKind::ScrollDown => view.scroll = view.scroll.saturating_sub(3),
-                            _ => continue,
+                    Event::Mouse(event) if mouse => {
+                        if let Some(text) = view.mouse_event(event) {
+                            view.copy(&text).await;
                         }
-                        view.dirty = true;
                         continue;
                     }
                     Event::Paste(text) => {
@@ -1630,13 +1739,16 @@ pub async fn run(
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                 let alt = modifiers.contains(KeyModifiers::ALT);
                 if let Some(search) = &mut picker {
-                    if matches!(search.kind, PickerKind::Select("/resume", _)) && ctrl && code == KeyCode::Char('a') {
+                    if matches!(search.kind, PickerKind::Select("/resume", _)) {
                         if let Some(current) = &agent {
-                            search.choices = session_choices(current, true)?;
-                            search.index = 0;
-                            search.update(&mut view);
+                            match search.resume_key(&mut view, current, code, ctrl) {
+                                Ok(true) => continue,
+                                Err(error) => { view.add(&error.to_string()); continue; }
+                                Ok(false) => (),
+                            }
                         }
-                    } else if code == KeyCode::Esc || (ctrl && code == KeyCode::Char('c')) {
+                    }
+                    if code == KeyCode::Esc || (ctrl && code == KeyCode::Char('c')) {
                         let search = picker.take().unwrap();
                         view.scroll = search.scroll;
                         view.input = search.draft;
@@ -1651,6 +1763,18 @@ pub async fn run(
                         view.status("");
                         if matches!(search.kind, PickerKind::History) {
                             if let Some(selected) = selected { view.input.set(&selected); }
+                        } else if matches!(search.kind, PickerKind::Select("/copy", _)) {
+                            if let Some(text) = selected { view.copy(&text).await; }
+                        } else if let PickerKind::Select(cmd @ ("/thinking" | "/theme"), _) = search.kind {
+                            if let Some(value) = selected {
+                                match crate::interactive::preference(&home, cmd, &value) {
+                                    Ok(message) => {
+                                        view.appearance(&settings(&home));
+                                        view.styled(&message, Tone::Info);
+                                    }
+                                    Err(error) => view.add(&error.to_string()),
+                                }
+                            }
                         } else if let Some(job) = active.as_mut() {
                             if matches!(search.kind, PickerKind::Model) {
                                 let model = selected.as_deref().unwrap_or(query.trim());
@@ -1822,13 +1946,13 @@ pub async fn run(
                         shell.take();
                         view.status("Shell stopped");
                     }
+                    KeyCode::Esc if vim && insert => { insert = false; view.vim_normal = true; view.status(""); }
                     KeyCode::Esc if active.is_some() => {
                         if let Some(cancel) = active.as_mut().and_then(|job| job.cancel.take()) {
                             let _ = cancel.send(());
                             view.status("Cancelling…");
                         }
                     }
-                    KeyCode::Esc if vim => { insert = false; view.vim_normal = true; view.status(""); }
                     KeyCode::Char('i') if vim && !insert && !ctrl => { insert = true; view.vim_normal = false; view.status(""); }
                     KeyCode::Char('h') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Left); }
                     KeyCode::Char('l') if vim && !insert && !ctrl => { view.dirty |= view.input.edit(KeyCode::Right); }
@@ -1879,12 +2003,27 @@ pub async fn run(
                             view.status("Cancelling…");
                         } else if active.is_none() { view.input.take(); view.dirty = true; }
                     }
-                    KeyCode::Char('d') if ctrl && active.is_none() && view.input.chars.is_empty() => break,
+                    KeyCode::Char('d') if ctrl => {
+                        if !view.input.chars.is_empty() {
+                            view.dirty |= view.input.edit(KeyCode::Delete);
+                        } else if let Some(job) = &mut active {
+                            let previous = last_eof.replace(Instant::now());
+                            if previous.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+                                quitting = true;
+                                if let Some(cancel) = job.cancel.take() { let _ = cancel.send(()); }
+                            } else {
+                                view.status("Esc stops the turn; Ctrl+D again stops it and quits");
+                            }
+                        } else { break; }
+                    }
                     KeyCode::PageUp => {
-                        view.scroll = (view.scroll + 10).min(scroll_limit(&view));
+                        view.scroll = view.scroll.saturating_add(view.pane.page());
                         view.dirty = true;
                     }
-                    KeyCode::PageDown => { view.scroll = view.scroll.saturating_sub(10); view.dirty = true; }
+                    KeyCode::PageDown => {
+                        view.scroll = view.scroll.saturating_sub(view.pane.page());
+                        view.dirty = true;
+                    }
                     KeyCode::Up if view.input.chars.is_empty() && cleared_draft.is_some() => {
                         view.input = cleared_draft.take().unwrap();
                         view.dirty = true;
@@ -1910,7 +2049,7 @@ pub async fn run(
                         }
                     }
                     KeyCode::Enter => {
-                        if alt || modifiers.contains(KeyModifiers::SHIFT) {
+                        if alt || ctrl || modifiers.contains(KeyModifiers::SHIFT) {
                             view.input.insert(['\n']); view.dirty = true; continue;
                         }
                         if view.input.cursor > 0 && view.input.chars[view.input.cursor - 1] == '\\' {
@@ -1942,8 +2081,84 @@ pub async fn run(
                             shell = Some(ShellJob { handle, command: command.to_owned(), share });
                             continue;
                         }
+                        let (name, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                        let arg = arg.trim();
+                        if !literal && name == "/copy" {
+                            let _ = history_append(&command_history(&home, &cwd), line);
+                            history_at = 0;
+                            view.input.take();
+                            let choices = if let Some(job) = &active {
+                                freehand_rs::session::read_items(&job.dir)
+                                    .and_then(|items| crate::interactive::copy_choices(&items, arg))
+                            } else {
+                                crate::interactive::copy_choices(&agent.as_ref().unwrap().session.items, arg)
+                            };
+                            match choices {
+                                Ok(options) if options.len() > 1 => {
+                                    let kind = PickerKind::Select("/copy", "Copy which code block?");
+                                    picker = Some(Picker::open(kind, options, &mut view));
+                                }
+                                Ok(options) => view.copy(&options[0]).await,
+                                Err(error) => view.add(&error.to_string()),
+                            }
+                            continue;
+                        }
+                        if !literal && matches!(name, "/mouse" | "/vim" | "/theme" | "/thinking") {
+                            let _ = history_append(&command_history(&home, &cwd), line);
+                            history_at = 0;
+                            view.input.take();
+                            if arg.is_empty() {
+                                if let Some((kind, choices)) = preference_picker(name) {
+                                    picker = Some(Picker::open(kind, choices, &mut view));
+                                    continue;
+                                }
+                            }
+                            match crate::interactive::preference(&home, name, arg) {
+                                Ok(message) => {
+                                    let prefs = settings(&home);
+                                    if name == "/mouse" {
+                                        mouse = prefs["mouse"].as_bool().unwrap_or(true);
+                                        screen.mouse(mouse)?;
+                                    } else if name == "/vim" {
+                                        vim = prefs["editor_mode"] == "vim";
+                                        insert = true;
+                                        view.vim_normal = false;
+                                    } else { view.appearance(&prefs); }
+                                    view.styled(&message, Tone::Info);
+                                }
+                                Err(error) => view.add(&error.to_string()),
+                            }
+                            continue;
+                        }
                         if let Some(job) = &mut active {
                             if line.is_empty() { continue; }
+                            if !literal && matches!(name, "/quit" | "/exit") {
+                                quitting = true;
+                                if let Some(cancel) = job.cancel.take() { let _ = cancel.send(()); }
+                                continue;
+                            }
+                            if !literal && matches!(name, "/help" | "/skills" | "/usage" | "/status") {
+                                let _ = history_append(&command_history(&home, &cwd), line);
+                                history_at = 0;
+                                view.input.take();
+                                match name {
+                                    "/help" => help(&mut view),
+                                    "/skills" => for skill in commands::skills(&home, &cwd, job.config.trusted) {
+                                        view.add(&format!("{}  {}", skill.name, skill.description));
+                                    },
+                                    _ => match std::fs::read(job.dir.join("session.json"))
+                                        .map_err(anyhow::Error::from)
+                                        .and_then(|data| {
+                                            Ok(serde_json::from_slice::<freehand_rs::session::Info>(&data)?)
+                                        })
+                                    {
+                                        Ok(info) => view.add(&format!("{} · {} calls · {}",
+                                            job.config.model, info.calls, serde_json::json!(info.usage))),
+                                        Err(error) => view.add(&error.to_string()),
+                                    }
+                                }
+                                continue;
+                            }
                             if !literal && slash_name(line) == Some("model") {
                                 let model = line["/model".len()..].trim();
                                 let _ = history_append(&command_history(&home, &cwd), line);
@@ -1990,24 +2205,6 @@ pub async fn run(
                             "" if text.is_empty() && images.is_empty() => (),
                             "/quit" | "/exit" => break,
                             "/help" => { view.styled(" › /help", Tone::Plain); help(&mut view); }
-                            "/mouse" => {
-                                mouse = !mouse;
-                                screen.mouse(mouse)?;
-                                freehand_rs::config::edit_document(&home, |data| {
-                                    data.insert("mouse".into(), serde_json::json!(mouse));
-                                    Ok(())
-                                })?;
-                                view.status(if mouse { "Mouse wheel scrolls the conversation" }
-                                    else { "Mouse capture off · the terminal selects" });
-                            }
-                            "/vim" => {
-                                vim = !vim; insert = !vim; view.vim_normal = vim;
-                                freehand_rs::config::edit_document(&home, |data| {
-                                    data.insert("editor_mode".into(), serde_json::json!(if vim { "vim" } else { "emacs" }));
-                                    Ok(())
-                                })?;
-                                view.status(if vim { "Vim normal" } else { "Emacs" });
-                            }
                             "/skills" => {
                                 let cwd = &current.session.info.cwd;
                                 let trusted = current.session.config.trusted;
@@ -2183,6 +2380,43 @@ mod tests {
             store: freehand_rs::auth::Store::new(home, http.clone()),
             http,
         }
+    }
+
+    #[test]
+    fn earlier_output_is_retained_beyond_five_hundred_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let mut view = View::new(&agent);
+        view.add("first line");
+        for _ in 0..600 { view.add("additional line"); }
+        assert!(view.scroll_rows(80, 1000).iter().any(|(text, _)| text == "first line"));
+    }
+
+    #[tokio::test]
+    async fn resume_picker_excludes_active_session_and_confirms_trash() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let agent = model_agent(home, "http://127.0.0.1:1/v1");
+        let other = model_agent(home, "http://127.0.0.1:1/v1");
+        let id = other.session.info.id.clone();
+        drop(other);
+        let mut view = View::new(&agent);
+        let choices = session_choices(&agent, false).unwrap();
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].starts_with(&id));
+        let mut picker = Picker::open(PickerKind::Select("/resume", "Resume"), choices, &mut view);
+        picker.resume_key(&mut view, &agent, KeyCode::Char('r'), true).unwrap();
+        view.input.set("renamed");
+        picker.resume_key(&mut view, &agent, KeyCode::Enter, false).unwrap();
+        assert!(picker.choices[0].ends_with("renamed"));
+        for answer in ["", "yes"] {
+            picker.resume_key(&mut view, &agent, KeyCode::Char('d'), true).unwrap();
+            view.input.set(answer);
+            picker.resume_key(&mut view, &agent, KeyCode::Enter, false).unwrap();
+            assert_eq!(picker.choices.is_empty(), answer == "yes");
+        }
+        freehand_rs::session::restore_trashed(home, &id).unwrap();
+        assert_eq!(session_choices(&agent, false).unwrap().len(), 1);
     }
 
     #[tokio::test]

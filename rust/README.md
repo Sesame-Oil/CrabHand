@@ -68,8 +68,28 @@ message if it hasn't been passed to the provider. Ctrl+G opens `$VISUAL` or `$ED
 Ctrl+F searches the conversation, Alt+P picks a model, and Alt+Up/Down jump between your messages. Ctrl+V attaches
 a clipboard image on macOS and on Linux with `wl-paste` or `xclip`. `!` runs a shell command and shares its output;
 `!!` runs locally. Escape stops a running command or turn, and Ctrl+O expands command output. `/login` shows the
-sign-in options; `/logout` removes saved credentials without changing environment variables. `/mouse` toggles
-mouse-wheel scrolling (off by default, so the terminal handles selection).
+sign-in options; `/logout` removes saved credentials without changing environment variables.
+
+Wheel scrolling is enabled by default. Drag to copy text, or double-click to copy a word or path. PgUp/PgDn
+move by a page; End returns to the newest line. New output does not pull you away from older lines. Use
+`/mouse off` for the terminal's own text selection, `/mouse on` to restore capture, or `/mouse` to toggle.
+`/vim on`, `/vim off`, `/thinking titles|full|off` and `/theme auto|dark|light` work during turns too.
+In `/resume`, Ctrl+A toggles all folders, Ctrl+R renames and Ctrl+D asks before moving a session to Trash.
+`/copy code 2` copies code from the second-to-last reply.
+
+These preferences share `config.json` with Python. `context_bar` accepts `wide` (default), `line` or `block`.
+`notify` accepts `bell` (default), `off` or `system`. Turns lasting 30 seconds or more ring the terminal bell
+unless disabled; `system` requests native notifications on macOS and in the web UI with browser permission.
+The web settings panel also exposes `show_thinking`, `web_theme`, `progress_updates` and `next_question`.
+
+Under Settings → Connections → Advanced, `model_options` maps model IDs to overrides for `context_window`,
+`max_output_tokens`, `reasoning_effort`, `request_extra` and `service_tier`. Switching to a model without an
+entry restores the connection defaults. For example, to override only the context limit for one model:
+
+```json
+{"model_options": {"example-model": {"context_window": 64000}}}
+```
+
 Use `/export notes.md` (or `.markdown`) for a Markdown transcript, or `/export` to save the current
 conversation as an HTML file named after the session. Use `--line` for the line prompt and `/help` to list commands.
 

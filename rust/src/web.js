@@ -20,6 +20,9 @@ const attachmentList = $('attachments');
 const queueList = $('queued');
 let selected = '';
 let busy = false;
+let notifyMode = 'bell';
+let thinkingMode = 'titles';
+let reasoningBlock = null;
 let activeSessions = {};
 let steerable = false;
 let after = 0;
@@ -241,19 +244,32 @@ function onEvent(e) {
     return;
   }
   after = e.sequence;
-  if (e.type === 'result' && e.at >= pageOpenedAt && !document.hasFocus() && window.freehandDesktop) {
+  if (e.type === 'result' && e.at >= pageOpenedAt && !document.hasFocus() && notifyMode === 'system') {
     const title = rows.find(row => row.id === e.session)?.title || 'Freehand';
     const done = e.status === 'done';
-    window.freehandDesktop.attention();
-    window.freehandDesktop.notify(title, done ? 'Session completed' : e.error || 'Session stopped', e.session, {
-      ok: done, dark: document.documentElement.dataset.theme === 'dark', lang: document.documentElement.lang,
-    });
+    const body = done ? 'Session completed' : e.error || 'Session stopped';
+    if (window.freehandDesktop?.notify) {
+      window.freehandDesktop.attention();
+      window.freehandDesktop.notify(title, body, e.session, {
+        ok: done, dark: document.documentElement.dataset.theme === 'dark', lang: document.documentElement.lang,
+      });
+    } else if (window.Notification?.permission === 'granted') {
+      new Notification(title, { body, tag: e.session });
+    }
   }
   if (!selected || e.session !== selected || changingSession) return;
   if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
     waitUntil = 0;
     live.textContent = '';
     live.hidden = true;
+  }
+  if (e.type !== 'reasoning_delta') reasoningBlock = null;
+  if (e.type === 'reasoning_delta' && thinkingMode === 'full') {
+    if (!reasoningBlock?.isConnected) {
+      reasoningBlock = pre('');
+      log.append(reasoningBlock);
+    }
+    if (reasoningBlock.textContent.length < 64000) reasoningBlock.append(e.text);
   }
   if (e.type === 'user') add('You: ' + e.text);
   if (e.type === 'text_delta') {
@@ -951,6 +967,21 @@ async function settings() {
   };
   const appearances = choose('Theme', 'web_theme', ['system', 'light', 'dark'], data.web_theme || 'system');
   appearances.addEventListener('change', () => theme(appearances.value));
+  const thinking = choose('Reasoning summaries', 'show_thinking', ['titles', 'full', 'off'],
+    data.show_thinking || 'titles');
+  thinking.addEventListener('change', () => { thinkingMode = thinking.value; });
+  const notify = choose('Notifications', 'notify', ['bell', 'system', 'off'], data.notify || 'bell');
+  notify.onchange = async () => {
+    try {
+      if (notify.value === 'system' && !window.freehandDesktop?.notify) {
+        if (!window.Notification || await Notification.requestPermission() !== 'granted') {
+          throw Error('Allow notifications in the browser first');
+        }
+      }
+      await set('notify', notify.value);
+      notifyMode = notify.value;
+    } catch (error) { notify.value = notifyMode; status.textContent = error.message; }
+  };
   const effort = choose('Effort', 'reasoning_effort', data.efforts, data.reasoning_effort);
   effort.disabled = data.efforts.length === 0;
   for (const [label, key, fallback] of [
@@ -1029,14 +1060,30 @@ async function connectionsPanel(pick) {
   models.placeholder = 'Saved model IDs, one per line';
   models.value = (stored?.models || []).join('\n');
   const change = (operation, fields = {}) => api('/api/connections', 'POST', { operation, id: picker.value || null, ...fields });
+  const advanced = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Advanced connection and model options (JSON)';
+  const options = document.createElement('textarea');
+  options.setAttribute('aria-label', 'Advanced connection and model options');
+  const { provider, auth: mode, api_base, model: slug, ...extra } = current;
+  options.value = JSON.stringify(extra, null, 2);
+  options.rows = 8;
+  advanced.append(summary, options, pre('model_options: model ID → context_window, max_output_tokens, '
+    + 'reasoning_effort, request_extra, service_tier'));
   const save = async () => {
-    const config = { ...current, provider: protocol.value, auth: auth.value, api_base: endpoint.input.value.trim() || null,
+    const advancedConfig = JSON.parse(options.value.trim() || '{}');
+    if (!advancedConfig || typeof advancedConfig !== 'object' || Array.isArray(advancedConfig)) {
+      throw Error('Enter a JSON object');
+    }
+    const config = { ...advancedConfig, provider: protocol.value, auth: auth.value,
+      api_base: endpoint.input.value.trim() || null,
       model: model.input.value.trim() || null };
     const reply = await change('save', { name: name.input.value, config, key: key.input.value || null });
     key.input.value = '';
     await connectionsPanel(reply.id);
   };
-  panel.replaceChildren(picker, name.wrap, protocol, auth, endpoint.wrap, model.wrap, key.wrap, button('Save', save));
+  panel.replaceChildren(picker, name.wrap, protocol, auth, endpoint.wrap, model.wrap, key.wrap, advanced,
+    button('Save', save));
   if (stored) panel.append(models,
     button('Save model list', () => change('models', { models: models.value.split(/\r?\n/) })),
     button('Load model list', async () => {
@@ -1654,6 +1701,8 @@ window.freehandDesktop?.onCommand((command, value) => {
 });
 api('/api/settings').then(data => {
   theme(data.web_theme || 'system');
+  notifyMode = data.notify || 'bell';
+  thinkingMode = data.show_thinking || 'titles';
   webShortcuts = { ...shortcutDefaults, ...(data.rust_web_shortcuts || {}) };
   modelPreferences = data.rust_model_preferences || {};
   if (data.rust_web_shortcuts) window.freehandDesktop?.setShortcuts(webShortcuts).catch(() => {});

@@ -556,7 +556,11 @@ fn validate_compaction(cfg: &context::Compaction) -> anyhow::Result<()> {
     Ok(())
 }
 
+const INTERFACE_SETTINGS: &[&str] = &["show_thinking", "web_theme", "notify", "progress_updates", "next_question"];
+
 const SETTINGS: &[&str] = &[
+    "show_thinking",
+    "notify",
     "progress_updates",
     "status_line",
     "auto_resume_usage_limit",
@@ -1124,13 +1128,20 @@ pub(super) fn selected_config(web: &Web) -> config::Config {
         .filter(|model| !model.is_empty() && *model != cfg.model)
     {
         cfg.set_model(model.into());
-        cfg.context_window = freehand_rs::models::context_window(&web.home, model);
+        if cfg.context_window.is_none() {
+            cfg.context_window = freehand_rs::models::context_window(&web.home, model);
+        }
     }
+    let options = cfg.model_options.get(&cfg.model);
     if let Some(value) = settings.get("reasoning_effort").and_then(Value::as_str) {
-        cfg.reasoning_effort = Some(value.into());
+        if options.and_then(|o| o.reasoning_effort.as_ref()).is_none() {
+            cfg.reasoning_effort = Some(value.into());
+        }
     }
     if let Some(value) = settings.get("service_tier").and_then(Value::as_str) {
-        cfg.request.service_tier = Some(value.into());
+        if options.and_then(|o| o.service_tier.as_ref()).is_none() {
+            cfg.request.service_tier = Some(value.into());
+        }
     }
     if let Some(value) = settings.get("reasoning_summary").and_then(Value::as_str) {
         cfg.request.reasoning_summary = Some(value.into());
@@ -1158,6 +1169,7 @@ pub(super) async fn settings(
             .iter()
             .filter_map(|key| Some(((*key).into(), values.get(*key)?.clone())))
             .collect();
+        settings.insert("values".into(), interface_values(&values));
         let default = selected_config(&web);
         settings.insert("trusted".into(), json!(default.trusted));
         let cfg = if let Some(id) = query.session.filter(|id| !id.is_empty()) {
@@ -1270,6 +1282,12 @@ fn valid_model_preferences(value: &Value) -> bool {
     })
 }
 
+fn interface_values(values: &serde_json::Map<String, Value>) -> Value {
+    Value::Object(INTERFACE_SETTINGS.iter().map(|&key| {
+        (key.to_owned(), values.get(key).cloned().unwrap_or(Value::Null))
+    }).collect())
+}
+
 pub(super) async fn set_setting(
     Workspace(web): Workspace,
     headers: HeaderMap,
@@ -1293,6 +1311,8 @@ pub(super) async fn set_setting(
                 )?)?;
                 true
             }
+            "show_thinking" => matches!(value.as_str(), Some("titles" | "full" | "off")),
+            "notify" => matches!(value.as_str(), Some("bell" | "system" | "off")),
             "web_theme" => matches!(value.as_str(), Some("dark" | "light" | "system")),
             "reasoning_effort" => matches!(
                 value.as_str(),
@@ -1312,15 +1332,17 @@ pub(super) async fn set_setting(
         if let Some(effort) = value.as_str().filter(|_| update.key == "reasoning_effort") {
             freehand_rs::models::check_effort(&web.home, &selected_config(&web), effort)?;
         }
+        let mut values = Value::Null;
         config::edit_document(&web.home, |data| {
             if update.value.is_null() {
                 data.remove(&update.key);
             } else {
                 data.insert(update.key, update.value);
             }
+            values = interface_values(data);
             Ok(())
         })?;
-        Ok(json!({"ok":true}))
+        Ok(json!({"ok":true,"values":values}))
     })())
 }
 

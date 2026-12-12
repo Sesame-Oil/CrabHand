@@ -18,6 +18,7 @@ const KEYS: &[&str] = &[
     "request_extra",
     "context_window",
     "max_output_tokens",
+    "model_options",
     "accounts",
     "service_tier",
     "request_max_retries",
@@ -25,6 +26,8 @@ const KEYS: &[&str] = &[
     "unbounded_connection_retries",
     "stream_idle_timeout_ms",
     "retry_budget_s",
+    "bash_timeout_s",
+    "compaction",
     "shell_environment_policy",
 ];
 

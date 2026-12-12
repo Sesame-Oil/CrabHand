@@ -511,3 +511,67 @@ async fn synced_efforts_survive_a_live_model_refresh() {
         ["low", "medium", "high", "xhigh", "max"]
     );
 }
+
+#[test]
+fn python_model_options_do_not_bleed_across_switches_or_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = json!({
+        "model":"blue", "api_base":"http://127.0.0.1:1/v1", "auth":"none",
+        "reasoning_effort":"medium", "context_window":64000, "max_output_tokens":8000,
+        "request_extra":{"base":true},"service_tier":"default",
+        "model_options":{
+            "blue":{"context_window":12000,"max_output_tokens":1024,"reasoning_effort":"low",
+                "request_extra":{"special":1},"service_tier":"priority"},
+            "red":{"context_window":null}
+        }
+    });
+    let build = |overrides| {
+        config::Config::new(serde_json::from_value(settings.clone()).unwrap(), overrides, false).unwrap()
+    };
+    let cfg = build(Default::default());
+    assert_eq!(cfg.context_window, Some(12000));
+    assert_eq!(cfg.max_output_tokens, Some(1024));
+    assert_eq!(cfg.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(cfg.request.service_tier.as_deref(), Some("priority"));
+    assert_eq!(json!(cfg.request.request_extra), json!({"special":1}));
+    let saved = serde_json::to_value(&cfg).unwrap();
+    let resumed = serde_json::from_value(saved).unwrap();
+    let next = freehand_rs::models::selection(home.path(), resumed, Some("red"), None).unwrap();
+    assert_eq!(next.context_window, Some(64000));
+    assert_eq!(next.max_output_tokens, Some(8000));
+    assert_eq!(next.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(next.request.service_tier.as_deref(), Some("default"));
+    assert_eq!(json!(next.request.request_extra), json!({"base":true}));
+    let forced = build(config::Settings { reasoning_effort:Some("high".into()), ..Default::default() });
+    assert_eq!(forced.reasoning_effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn web_interface_settings_and_advanced_profile_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    let web = Web::start(root.path());
+    let set = |key: &str, value: Value| web.http.post(format!("{}api/settings",web.url))
+        .json(&json!({"key":key,"value":value}));
+    for (key,value) in [("notify", json!("system")), ("show_thinking", json!("full")),
+        ("web_theme", json!("light")), ("progress_updates",json!(false)), ("next_question",json!(true))] {
+        assert_eq!(reply(set(key,value.clone()),200).await["values"][key], value);
+        let current = reply(web.get("api/settings"),200).await;
+        assert_eq!(current[key],value);
+        assert_eq!(current["values"][key],value);
+        reply(set(key,json!("invalid")),400).await;
+        assert_eq!(reply(set(key,Value::Null),200).await["values"][key],Value::Null);
+    }
+    let mut data = profile("http://127.0.0.1:1/v1",None,true);
+    data["config"]["model_options"] = json!({"local":{"context_window":70000,"reasoning_effort":"low"}});
+    data["config"]["bash_timeout_s"] = json!(60);
+    reply(web.change(data.clone()),200).await;
+    let cfg = config::Config::new(config::settings(&root.path().join("home")).unwrap(),
+        Default::default(), false).unwrap();
+    assert_eq!(cfg.context_window,Some(70000));
+    assert_eq!(cfg.bash_timeout_s,60);
+    assert_eq!(reply(web.get("api/settings"),200).await["reasoning_effort"],"low");
+    for invalid in [json!({"context_window":0}),json!({"api_base":"invalid"}),json!({"service_tier":"bad tier"})] {
+        data["config"]["model_options"]["local"] = invalid;
+        reply(web.change(data.clone()),400).await;
+    }
+}

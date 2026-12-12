@@ -87,6 +87,8 @@ pub struct Settings {
     pub max_turns: Option<usize>,
     pub max_output_tokens: Option<u64>,
     pub context_window: Option<usize>,
+    #[serde(deserialize_with = "null_default")]
+    pub model_options: std::collections::BTreeMap<String, ModelOptions>,
     #[serde(flatten)]
     pub request: RequestSettings,
     #[serde(flatten)]
@@ -170,6 +172,41 @@ pub struct RuntimeSettings {
     pub image_max_bytes: Option<usize>,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelOptions {
+    pub context_window: Option<usize>,
+    pub max_output_tokens: Option<u64>,
+    pub reasoning_effort: Option<String>,
+    pub request_extra: Option<serde_json::Map<String, serde_json::Value>>,
+    pub service_tier: Option<String>,
+}
+
+impl ModelOptions {
+    fn validate(&self) -> Result<()> {
+        if self
+            .context_window
+            .is_some_and(|n| !(1..=100_000_000).contains(&n))
+            || self
+                .max_output_tokens
+                .is_some_and(|n| !(1..=100_000_000).contains(&n))
+        {
+            bail!("invalid model token limit");
+        }
+        if let Some(effort) = self.reasoning_effort.as_deref() {
+            if !matches!(effort, "none" | "low" | "medium" | "high" | "xhigh" | "max") {
+                bail!("invalid model reasoning effort");
+            }
+        }
+        if self.service_tier.as_ref().is_some_and(|tier| {
+            tier.is_empty() || tier.chars().count() > 100 || tier.contains(char::is_whitespace)
+        }) {
+            bail!("invalid model service tier");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub provider: Provider,
@@ -194,6 +231,10 @@ pub struct Config {
     pub connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_gateway: Option<Gateway>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_options: std::collections::BTreeMap<String, ModelOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_defaults: Option<ModelOptions>,
     pub trusted: bool,
     #[serde(flatten)]
     pub request: RequestSettings,
@@ -222,6 +263,8 @@ impl Config {
             settings.auth = None;
             settings.request = RequestSettings::default();
             settings.context_window = None;
+            settings.max_output_tokens = None;
+            settings.model_options.clear();
         }
         let gateway = settings
             .gateway
@@ -250,7 +293,10 @@ impl Config {
         }
         let provider = overrides.provider.or(settings.provider).unwrap_or_default();
         let (base, model, key) = provider.defaults();
-        let config = Self {
+        let explicit_effort = overrides.reasoning_effort.clone();
+        let mut config = Self {
+            model_options: settings.model_options,
+            model_defaults: None,
             provider,
             model: overrides
                 .model
@@ -291,11 +337,33 @@ impl Config {
             retry: settings.retry,
             runtime: settings.runtime,
         };
+        if !config.model_options.is_empty() || config.context_window.is_some() {
+            config.model_defaults = Some(ModelOptions {
+                context_window: config.context_window,
+                max_output_tokens: config.max_output_tokens,
+                reasoning_effort: config.reasoning_effort.clone(),
+                request_extra: Some(config.request.request_extra.clone()),
+                service_tier: config.request.service_tier.clone(),
+            });
+            config.apply_model_options();
+            if explicit_effort.is_some() {
+                config.reasoning_effort = explicit_effort;
+            }
+        }
         config.validate()?;
         Ok(config)
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.model_options.len() > 200 {
+            bail!("model_options takes at most 200 models");
+        }
+        for (name, options) in &self.model_options {
+            if name.trim().is_empty() || name.chars().count() > 1000 {
+                bail!("invalid model ID in model_options");
+            }
+            options.validate()?;
+        }
         let url = reqwest::Url::parse(&self.api_base).context("invalid API base URL")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -345,7 +413,20 @@ impl Config {
             .is_some_and(|model| model != &self.model);
         let mut settings: Settings = serde_json::from_value(serde_json::to_value(self)?)?;
         settings.connection_id.clone_from(&self.connection_id);
-        if model_changed {
+        if let Some(defaults) = &self.model_defaults {
+            settings.context_window = defaults.context_window;
+            if !self.model_options.is_empty() {
+                settings.max_output_tokens = defaults.max_output_tokens;
+                settings
+                    .reasoning_effort
+                    .clone_from(&defaults.reasoning_effort);
+                settings
+                    .request
+                    .service_tier
+                    .clone_from(&defaults.service_tier);
+                settings.request.request_extra = defaults.request_extra.clone().unwrap_or_default();
+            }
+        } else if model_changed {
             settings.context_window = None;
         }
         Self::new(settings, overrides, self.trusted)
@@ -364,6 +445,34 @@ impl Config {
                 .to_owned();
         }
         self.model = model;
+        self.apply_model_options();
+    }
+
+    // Resolve against the connection, not against the previously selected model.
+    fn apply_model_options(&mut self) {
+        let defaults = self.model_defaults.as_ref();
+        self.context_window = defaults.and_then(|d| d.context_window);
+        if self.model_options.is_empty() {
+            return;
+        }
+        let options = self.model_options.get(&self.model);
+        self.context_window = options
+            .and_then(|o| o.context_window)
+            .or(self.context_window);
+        self.max_output_tokens = options
+            .and_then(|o| o.max_output_tokens)
+            .or_else(|| defaults.and_then(|d| d.max_output_tokens));
+        self.reasoning_effort = options
+            .and_then(|o| o.reasoning_effort.clone())
+            .or_else(|| defaults.and_then(|d| d.reasoning_effort.clone()));
+        self.request.service_tier = options
+            .and_then(|o| o.service_tier.clone())
+            .or_else(|| defaults.and_then(|d| d.service_tier.clone()));
+        self.request.request_extra = options
+            .and_then(|o| o.request_extra.as_ref())
+            .or_else(|| defaults.and_then(|d| d.request_extra.as_ref()))
+            .cloned()
+            .unwrap_or_default();
     }
 
     pub fn can_steer(&self) -> bool {

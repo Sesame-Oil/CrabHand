@@ -66,6 +66,99 @@ fn edit_settings(home: &Path, key: &str, value: Value) -> Result<()> {
     })
 }
 
+pub(crate) fn preference(home: &Path, cmd: &str, arg: &str) -> Result<String> {
+    let (key, values, fallback): (_, &[&str], _) = match cmd {
+        "/theme" => ("theme", &["auto", "light", "dark"], "auto"),
+        "/thinking" => ("show_thinking", &["titles", "full", "off"], "titles"),
+        "/mouse" | "/vim" => {
+            let mut on = false;
+            config::edit_document(home, |prefs| {
+                let current = if cmd == "/mouse" {
+                    prefs.get("mouse").and_then(Value::as_bool).unwrap_or(true)
+                } else {
+                    prefs.get("editor_mode").and_then(Value::as_str) == Some("vim")
+                };
+                on = match arg {
+                    "on" => true,
+                    "off" => false,
+                    _ => !current,
+                };
+                if cmd == "/mouse" {
+                    prefs.insert("mouse".into(), json!(on));
+                } else {
+                    prefs.insert(
+                        "editor_mode".into(),
+                        json!(if on { "vim" } else { "emacs" }),
+                    );
+                }
+                Ok(())
+            })?;
+            return Ok(match (cmd, on) {
+                ("/mouse", true) => "Mouse on: wheel scrolls, drag copies",
+                ("/mouse", false) => "Mouse off: terminal selection, PgUp/PgDn scroll",
+                (_, true) => "Vim keys on: Esc for normal mode, i to type",
+                (_, false) => "Vim keys off",
+            }
+            .into());
+        }
+        _ => anyhow::bail!("unknown preference"),
+    };
+    let value = if arg.is_empty() { fallback } else { arg };
+    ensure!(values.contains(&value), "use {cmd} {}", values.join("|"));
+    edit_settings(home, key, json!(value))?;
+    let label = if cmd == "/theme" { "Theme" } else { "Thinking" };
+    Ok(format!("{label}: {value}"))
+}
+
+pub(crate) fn copy_choices(items: &[Value], arg: &str) -> Result<Vec<String>> {
+    let (code, number) = match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => (false, "1"),
+        ["code"] => (true, "1"),
+        [number] => (false, *number),
+        ["code", number] => (true, *number),
+        _ => anyhow::bail!("use /copy [code] [N]"),
+    };
+    let index = number
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .context("use /copy [code] [N], counting from 1")?;
+    let answer = items
+        .iter()
+        .rev()
+        .filter(|item| item["role"] == "assistant")
+        .map(text)
+        .filter(|s| !s.is_empty())
+        .nth(index)
+        .context("no matching reply")?;
+    if !code {
+        return Ok(vec![answer]);
+    }
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut blocks = Vec::new();
+    let mut block = None;
+    for event in Parser::new(&answer) {
+        match event {
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_))) => {
+                block = Some(String::new())
+            }
+            Event::Text(s) => {
+                if let Some(block) = &mut block {
+                    block.push_str(&s);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(code) = block.take() {
+                    blocks.push(code.trim_end_matches('\n').to_owned());
+                }
+            }
+            _ => (),
+        }
+    }
+    ensure!(!blocks.is_empty(), "no code block in that reply");
+    Ok(blocks)
+}
+
 pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
     let (command, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let arg = arg.trim();
@@ -146,6 +239,13 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                     models::efforts(&home, &agent.session.config).join(", ")
                 )
             } else {
+                let arg = match arg {
+                    "off" => "none",
+                    "on" if models::efforts(&home, &agent.session.config) == ["none", "high"] => {
+                        "high"
+                    }
+                    _ => arg,
+                };
                 models::check_effort(&home, &agent.session.config, arg)?;
                 agent.session.config.reasoning_effort = Some(arg.into());
                 agent.session.save_config()?;
@@ -221,49 +321,9 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                     .join("\n")
             }
         }
-        "/thinking" => {
-            let value = if arg.is_empty() { "titles" } else { arg };
-            ensure!(
-                ["titles", "full", "off"].contains(&value),
-                "use /thinking titles|full|off"
-            );
-            edit_settings(&home, "show_thinking", json!(value))?;
-            format!("Thinking: {value}")
-        }
-        "/theme" => {
-            let value = if arg.is_empty() { "auto" } else { arg };
-            ensure!(
-                ["auto", "light", "dark"].contains(&value),
-                "use /theme auto|light|dark"
-            );
-            edit_settings(&home, "theme", json!(value))?;
-            format!("Theme: {value}")
-        }
+        "/thinking" | "/theme" | "/mouse" | "/vim" => preference(&home, command, arg)?,
         "/copy" => {
-            let index = arg
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .unwrap_or_default();
-            let item = agent
-                .session
-                .items
-                .iter()
-                .rev()
-                .filter(|item| item["role"] == "assistant" && !text(item).is_empty())
-                .nth(index)
-                .context("no matching reply")?;
-            let answer = text(item);
-            let copy = if arg == "code" {
-                answer
-                    .split("```")
-                    .nth(1)
-                    .and_then(|code| code.split_once('\n'))
-                    .map_or(answer.as_str(), |(_, code)| code)
-            } else {
-                &answer
-            };
-            clipboard(copy).await?;
+            clipboard(&copy_choices(&agent.session.items, arg)?[0]).await?;
             "Copied to the clipboard.".into()
         }
         "/export" => {
@@ -301,11 +361,19 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
     Ok(Some(message))
 }
 
-async fn clipboard(text: &str) -> Result<()> {
+pub(crate) async fn clipboard(text: &str) -> Result<()> {
     let choices: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("pbcopy", &[])]
     } else if cfg!(windows) {
-        &[("clip.exe", &[])]
+        &[(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            ],
+        )]
     } else {
         &[
             ("wl-copy", &[]),
@@ -332,4 +400,44 @@ async fn clipboard(text: &str) -> Result<()> {
         }
     }
     anyhow::bail!("clipboard command is unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_preferences_toggle_or_set_explicitly_without_losing_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        preference(home, "/mouse", "").unwrap();
+        assert_eq!(config::document(home).unwrap()["mouse"], false);
+        for _ in 0..2 {
+            preference(home, "/mouse", "on").unwrap();
+            preference(home, "/vim", "on").unwrap();
+        }
+        preference(home, "/theme", "light").unwrap();
+        preference(home, "/thinking", "full").unwrap();
+        assert!(preference(home, "/thinking", "invalid").is_err());
+        let prefs = config::document(home).unwrap();
+        assert_eq!(prefs["mouse"], true);
+        assert_eq!(prefs["editor_mode"], "vim");
+        assert_eq!(prefs["theme"], "light");
+        assert_eq!(prefs["show_thinking"], "full");
+        preference(home, "/vim", "off").unwrap();
+        assert_eq!(config::document(home).unwrap()["editor_mode"], "emacs");
+    }
+
+    #[test]
+    fn copy_code_accepts_a_reply_number_and_rejects_missing_blocks() {
+        let items = [
+            json!({"role":"assistant","content":"~~~rs\ncode\n~~~"}),
+            json!({"role":"user","content":"ignore"}),
+            json!({"role":"assistant","content":"last"}),
+        ];
+        assert_eq!(copy_choices(&items, "code 2").unwrap()[0].trim(), "code");
+        assert!(copy_choices(&items, "code").is_err());
+        assert!(copy_choices(&items, "0").is_err());
+        assert_eq!(copy_choices(&items, "").unwrap()[0], "last");
+    }
 }

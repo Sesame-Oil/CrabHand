@@ -181,7 +181,7 @@ pub fn selection(
         ensure!(!model.is_empty() && model.len() <= 256, "invalid model name");
         cfg.set_model(model.into());
     }
-    if model.is_some() || cfg.context_window.is_none() {
+    if cfg.context_window.is_none() {
         cfg.context_window = context_window(home, &cfg.model);
     }
     if let Some(effort) = effort {

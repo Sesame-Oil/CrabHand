@@ -474,10 +474,7 @@ fn find_config(
             s.switch_config(cfg)?;
         } else {
             if let Some(model) = overrides.model {
-                let mut cfg = s.config.clone();
-                cfg.context_window = freehand_rs::models::context_window(home, &model);
-                cfg.set_model(model);
-                freehand_rs::models::fit_effort(home, &mut cfg);
+                let cfg = freehand_rs::models::selection(home, s.config.clone(), Some(&model), None)?;
                 s.switch_config(cfg)?;
             }
             if let Some(effort) = overrides.reasoning_effort {
@@ -1297,11 +1294,10 @@ async fn run(args: Args) -> Result<ExitCode> {
                             continue;
                         }
                         "/help" => {
-                            println!(
-                                "/help  show commands\n/skills  list skills\n/retry  retry an unfinished turn\n\
-                                 /diff [all] [PATH]  compare files to a checkpoint\n\
-                                 /undo  undo file changes\n/exit  leave"
-                            );
+                            for &(_, name, about) in terminal::layout::COMMANDS {
+                                if name != "/rewind" { println!("{name}  {about}"); }
+                            }
+                            println!("/exit  leave");
                             for (name, command) in commands::available(
                                 &home,
                                 &agent.session.info.cwd,
