@@ -119,15 +119,11 @@ pub fn collect_trash(home: &Path, days: f64, dry: bool) -> Result<()> {
         let dir = root.join(row.id);
         let time = was_modified(&dir.join(".trashed-at")).or_else(|| was_modified(&dir));
         if time.is_some_and(|time| time < cutoff) {
-            let file = session::private_file(&dir.join("session.lock"), false)?;
-            if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-                continue;
-            }
+            let Ok(file) = session::lock(&dir) else { continue; };
             let bytes = size(&dir);
             if !dry {
                 let staged = root.join(format!(".gc-{}", uuid::Uuid::new_v4()));
-                fs::rename(&dir, &staged)?;
-                drop(file);
+                session::move_locked(&dir, &staged, file)?;
                 fs::remove_dir_all(staged)?;
             }
             println!(
@@ -145,10 +141,7 @@ pub fn collect_trash(home: &Path, days: f64, dry: bool) -> Result<()> {
         if row.updated >= cutoff || !outputs.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        let lock = session::private_file(&dir.join("session.lock"), false)?;
-        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-            continue;
-        }
+        let Ok(_lock) = session::lock(&dir) else { continue; };
         total += collect_path(&outputs, dry)?;
     }
     let owners = active

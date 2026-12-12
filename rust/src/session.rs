@@ -165,7 +165,30 @@ fn root(home: &Path) -> PathBuf {
     home.join("rust-sessions")
 }
 
-fn lock(dir: &Path) -> Result<File> {
+// Windows cannot rename a directory containing an open file. Serialize opening a session
+// with the short handoff from its lock file to the directory rename, not with the turn itself.
+#[cfg(windows)]
+fn move_guard(dir: &Path) -> Result<File> {
+    let home = dir.parent().and_then(Path::parent).context("missing session home")?;
+    let guard = private_file(&home.join(".session-move.lock"), false)?;
+    FileExt::lock_exclusive(&guard)?;
+    Ok(guard)
+}
+
+pub fn move_locked(dir: &Path, destination: &Path, lock: File) -> Result<()> {
+    #[cfg(windows)]
+    let _guard = move_guard(dir)?;
+    #[cfg(windows)]
+    drop(lock);
+    fs::rename(dir, destination)?;
+    #[cfg(not(windows))]
+    drop(lock);
+    Ok(())
+}
+
+pub fn lock(dir: &Path) -> Result<File> {
+    #[cfg(windows)]
+    let _guard = move_guard(dir)?;
     let file = private_file(&dir.join("session.lock"), false)?;
     FileExt::try_lock_exclusive(&file).context("another process is using this session")?;
     Ok(file)
@@ -547,8 +570,7 @@ impl Session {
         let trash = self.home().join("rust-trash");
         private_dir(&trash)?;
         write_atomic(&self.dir.join(".trashed-at"), b"")?;
-        fs::rename(&self.dir, trash.join(&self.info.id))?;
-        Ok(())
+        move_locked(&self.dir, &trash.join(&self.info.id), self._lock)
     }
 
     pub fn request_trace(&self, call: usize, body: &Value, purpose: &str) -> Result<()> {
@@ -594,15 +616,14 @@ pub fn restore_trashed(home: &Path, id: &str) -> Result<()> {
         .find(|row| row.id == id)
         .context("no matching trashed Rust session")?;
     let former = home.join("rust-trash").join(&info.id);
-    let _lock = lock(&former)?;
+    let lock = lock(&former)?;
     let target = root(home);
     private_dir(&target)?;
     anyhow::ensure!(
         !target.join(id).exists(),
         "there is already a Rust session with this ID"
     );
-    fs::rename(former, target.join(id))?;
-    Ok(())
+    move_locked(&former, &target.join(id), lock)
 }
 
 pub fn fingerprint(body: &Value) -> Result<String> {
@@ -619,8 +640,7 @@ pub fn purge_trashed(home: &Path, id: &str) -> Result<()> {
     let source = root.join(entry.id);
     let lock = lock(&source)?;
     let deleting = root.join(format!(".purge-{}", Uuid::new_v4().simple()));
-    fs::rename(source, &deleting)?;
-    drop(lock);
+    move_locked(&source, &deleting, lock)?;
     fs::remove_dir_all(deleting)?;
     Ok(())
 }
