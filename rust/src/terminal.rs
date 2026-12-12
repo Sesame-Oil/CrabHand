@@ -2,6 +2,7 @@
 //! keeping draft editing and terminal lifetimes independent of persisted conversation content.
 
 pub(crate) mod layout;
+mod model_cache;
 mod scroll;
 
 use anyhow::{Context, Result, ensure};
@@ -39,6 +40,7 @@ use tokio::{
 use unicode_width::UnicodeWidthChar;
 
 use layout::{Footer, Palette, fit};
+use model_cache::ModelCache;
 
 const SCROLLBACK_ROWS: usize = 5000;
 const INPUT_LIMIT: usize = 64_000;
@@ -331,7 +333,7 @@ enum ResumeEdit {
 struct Picker {
     everywhere: bool,
     edit_session: Option<ResumeEdit>,
-    loading: Option<futures_util::future::BoxFuture<'static, Result<Vec<String>>>>,
+    loading: Option<Value>,
     kind: PickerKind,
     draft: Composer,
     scroll: usize,
@@ -1367,46 +1369,6 @@ fn other_services() -> Vec<String> {
         .collect()
 }
 
-async fn load_models(
-    home: &Path,
-    http: &reqwest::Client,
-    store: &freehand_rs::auth::Store,
-    cfg: &Config,
-) -> Result<Vec<String>> {
-    let (rows, _) = models::offered(home, http, store, cfg).await?;
-    Ok(rows
-        .iter()
-        .filter_map(|row| row["slug"].as_str().map(str::to_owned))
-        .collect())
-}
-
-// Model discovery may be unavailable, so retain a picker path that allows manual entry.
-async fn model_choices(agent: &Agent, home: &Path, view: &mut View) -> Vec<String> {
-    match load_models(home, &agent.http, &agent.store, &agent.session.config).await {
-        Ok(choices) => choices,
-        Err(error) => {
-            view.styled(&error.to_string(), Tone::Info);
-            models::choices(home, &agent.session.config)
-        }
-    }
-}
-
-// The picker owns discovery so closing it cancels the request without interrupting the turn.
-fn busy_picker(
-    job: &Active,
-    home: &Path,
-    http: &reqwest::Client,
-    store: &freehand_rs::auth::Store,
-    view: &mut View,
-) -> Picker {
-    let cfg = job.config.clone();
-    let mut picker = Picker::open(PickerKind::Model, Vec::new(), view);
-    let (home, http, store) = (home.to_owned(), http.clone(), store.clone());
-    picker.loading = Some(Box::pin(async move { load_models(&home, &http, &store, &cfg).await }));
-    picker.update(view);
-    picker
-}
-
 fn preference_picker(name: &str) -> Option<(PickerKind, Vec<String>)> {
     Some(match name {
         "/theme" => (
@@ -1421,20 +1383,17 @@ fn preference_picker(name: &str) -> Option<(PickerKind, Vec<String>)> {
     })
 }
 
-async fn command_picker(
+fn command_picker(
     name: &str,
     agent: &Agent,
-    home: &Path,
+    cache: &mut ModelCache,
     view: &mut View,
-) -> Result<Option<(PickerKind, Vec<String>)>> {
-    let picker = match name {
-        "/model" => (
-            PickerKind::Model,
-            model_choices(agent, home, view).await,
-        ),
+) -> Result<Option<Picker>> {
+    let (kind, choices) = match name {
+        "/model" => return Ok(Some(cache.picker(&agent.session.config, view))),
         "/effort" => (
             PickerKind::Select("/effort", "Reasoning effort"),
-            freehand_rs::models::efforts(home, &agent.session.config)
+            models::efforts(agent.session.home(), &agent.session.config)
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -1453,7 +1412,7 @@ async fn command_picker(
         }
         _ => return Ok(None),
     };
-    Ok(Some(picker))
+    Ok(Some(Picker::open(kind, choices, view)))
 }
 
 fn session_choices(agent: &Agent, all: bool) -> Result<Vec<String>> {
@@ -1541,7 +1500,11 @@ pub async fn run(
     screen.mouse(mouse)?;
     let mut cwd = agent.session.info.cwd.clone();
     let mut view = View::new(&agent);
-    let (http, store) = (agent.http.clone(), agent.store.clone());
+    let mut cache = ModelCache::new(&agent);
+    let setup = initial.is_none() && !agent.store.has_api_credentials(&agent.session.config).unwrap_or(true);
+    if !setup {
+        cache.warm(&agent.session.config);
+    }
     let mut agent = Some(agent);
     let mut active: Option<Active> = None;
     let (tx, mut rx) = mpsc::channel(128);
@@ -1571,13 +1534,7 @@ pub async fn run(
     let mut escape = None::<std::time::Instant>;
     let mut cleared_draft = None;
     let mut history_at = 0;
-    let mut picker = if active.is_none()
-        && agent.as_ref().is_some_and(|agent| {
-            !agent
-                .store
-                .has_api_credentials(&agent.session.config)
-                .unwrap_or(true)
-        }) {
+    let mut picker = if setup {
         Some(Picker::open(
             PickerKind::Select("/login", "Set up Freehand"),
             login_choices(),
@@ -1602,21 +1559,12 @@ pub async fn run(
         view.draw(&mut screen, &queued)?;
         tokio::select! {
             event = rx.recv() => { if let Some(event) = event { view.on_event(event); } }
-            loaded = async {
-                match picker.as_mut().and_then(|p| p.loading.as_mut()) {
-                    Some(load) => load.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let search = picker.as_mut().unwrap();
-                search.loading = None;
-                search.choices = loaded.unwrap_or_else(|error| {
-                    view.styled(&error.to_string(), Tone::Info);
+            loaded = cache.next() => {
+                if let Some(search) = &mut picker {
                     let cfg = active.as_ref().map(|job| &job.config)
                         .unwrap_or_else(|| &agent.as_ref().unwrap().session.config);
-                    models::choices(&home, cfg)
-                });
-                search.update(&mut view);
+                    cache.finish(search, loaded, cfg, &mut view);
+                }
             }
             result = async {
                 match &mut shell {
@@ -1801,11 +1749,15 @@ pub async fn run(
                                 let old = current.session.info.id.clone();
                                 let response = if login {
                                     drop(screen);
+                                    cache.clear();
                                     let response = crate::interactive::command(current, &command).await;
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
                                     response
                                 } else { crate::interactive::command(current, &command).await };
+                                if response.is_ok() && (login || old != current.session.info.id) {
+                                    cache.warm(&current.session.config);
+                                }
                                 if old != current.session.info.id {
                                     cwd.clone_from(&current.session.info.cwd);
                                     view = View::new(current);
@@ -1895,14 +1847,11 @@ pub async fn run(
                         PickerKind::History => history_read(&command_history(&home, &cwd)),
                         PickerKind::Conversation | PickerKind::Select(..) => Vec::new(),
                         PickerKind::Model => {
-                            if let Some(job) = &active {
-                                picker = Some(busy_picker(job, &home, &http, &store, &mut view));
-                                continue;
-                            }
-                            let current = agent.as_ref().unwrap();
-                            view.status("Loading models…");
-                            view.draw(&mut screen, &queued)?;
-                            model_choices(current, &home, &mut view).await
+                            let cfg = active.as_ref().map(|job| &job.config)
+                                .unwrap_or_else(|| &agent.as_ref().unwrap().session.config);
+                            picker = Some(cache.picker(cfg, &mut view));
+                            view.status("");
+                            continue;
                         }
                     };
                     picker = Some(Picker::open(kind, choices, &mut view));
@@ -2165,7 +2114,7 @@ pub async fn run(
                                 history_at = 0;
                                 view.input.take();
                                 if model.is_empty() {
-                                    picker = Some(busy_picker(job, &home, &http, &store, &mut view));
+                                    picker = Some(cache.picker(&job.config, &mut view));
                                 } else {
                                     job.choose_model(&home, model, &mut view);
                                 }
@@ -2235,13 +2184,9 @@ pub async fn run(
                                 let old = current.session.info.id.clone();
                                 let command = builtin.split_whitespace().next().unwrap_or_default();
                                 if command == text {
-                                    if command == "/model" {
-                                        view.status("Loading models…");
-                                        view.draw(&mut screen, &queued)?;
-                                    }
-                                    match command_picker(command, current, &home, &mut view).await {
-                                        Ok(Some((kind, choices))) => {
-                                            picker = Some(Picker::open(kind, choices, &mut view));
+                                    match command_picker(command, current, &mut cache, &mut view) {
+                                        Ok(Some(search)) => {
+                                            picker = Some(search);
                                             view.status("");
                                             continue;
                                         }
@@ -2251,7 +2196,9 @@ pub async fn run(
                                 }
                                 if !literal && matches!(command, "/login" | "/logout" | "/context") {
                                     drop(screen);
+                                    if matches!(command, "/login" | "/logout") { cache.clear(); }
                                     let result = crate::interactive::command(current, text).await;
+                                    if command == "/login" && result.is_ok() { cache.warm(&current.session.config); }
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
                                     refresh_view(&mut view, current);
@@ -2262,6 +2209,9 @@ pub async fn run(
                                     else { crate::interactive::command(current, text).await };
                                 match response {
                                     Ok(Some(response)) => {
+                                        if old != current.session.info.id || command == "/connection" {
+                                            cache.warm(&current.session.config);
+                                        }
                                         if old != current.session.info.id {
                                             cwd.clone_from(&current.session.info.cwd);
                                             view = View::new(current);
@@ -2433,11 +2383,13 @@ mod tests {
         let agent = model_agent(temp.path(), &base);
         let mut view = View::new(&agent);
         view.input.set("draft");
-        let (http, store) = (agent.http.clone(), agent.store.clone());
+        let mut cache = ModelCache::new(&agent);
         let (tx, _rx) = mpsc::channel(8);
         let mut job = begin(agent, None, vec![], tx);
-        let mut picker = busy_picker(&job, temp.path(), &http, &store, &mut view);
-        picker.choices = picker.loading.take().unwrap().await.unwrap();
+        cache.warm(&job.config);
+        let mut picker = cache.picker(&job.config, &mut view);
+        let loaded = cache.next().await;
+        cache.finish(&mut picker, loaded, &job.config, &mut view);
         let selected = picker.update(&mut view).unwrap();
         assert_eq!(selected, "next-model");
         assert_eq!(picker.draft.text(), "draft");
@@ -2466,19 +2418,100 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let agent = model_agent(temp.path(), &base);
         let mut view = View::new(&agent);
-        let (kind, choices) = command_picker("/model", &agent, temp.path(), &mut view)
-            .await.unwrap().unwrap();
-        assert!(matches!(kind, PickerKind::Model));
-        assert_eq!(choices.len(), 60);
-        assert_eq!(choices[0], "remote-00");
-        assert_eq!(choices[59], "remote-59");
+        let mut cache = ModelCache::new(&agent);
+        cache.warm(&agent.session.config);
+        cache.next().await.1.unwrap();
+        let picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        assert!(matches!(picker.kind, PickerKind::Model));
+        assert!(picker.loading.is_none());
+        assert_eq!(picker.choices.len(), 60);
+        assert_eq!(picker.choices[0], "remote-00");
+        assert_eq!(picker.choices[59], "remote-59");
         // Alt+P uses the same loader as /model.
-        assert_eq!(model_choices(&agent, temp.path(), &mut view).await, choices);
         view.input.set("unsent draft");
-        let picker = Picker::open(kind, choices, &mut view);
+        let shortcut = cache.picker(&agent.session.config, &mut view);
+        assert_eq!(shortcut.choices, picker.choices);
         view.input.set("REMOTE-59");
-        assert_eq!(picker.update(&mut view).as_deref(), Some("remote-59"));
-        assert_eq!(picker.draft.text(), "unsent draft");
+        assert_eq!(shortcut.update(&mut view).as_deref(), Some("remote-59"));
+        assert_eq!(shortcut.draft.text(), "unsent draft");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn model_cache_shares_warmup_and_refreshes_expired_lists_in_place() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = Router::new().route("/v1/models", get(move || {
+            let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if number == 2 { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+                Ok(Json(serde_json::json!({"data":[{"id":format!("model-{number}")}]})))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), &base);
+        let mut view = View::new(&agent);
+        let mut cache = ModelCache::new(&agent);
+        let cfg = &agent.session.config;
+        cache.warm(cfg);
+        let mut picker = cache.picker(cfg, &mut view);
+        assert!(picker.loading.is_some());
+        let loaded = cache.next().await;
+        cache.finish(&mut picker, loaded, cfg, &mut view);
+        assert_eq!(picker.choices, ["model-1"]);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert_eq!(cache.picker(cfg, &mut view).choices, ["model-1"]);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let mut stale = cache.picker(cfg, &mut view);
+        assert!(stale.loading.is_none());
+        assert_eq!(stale.choices, ["model-1"]);
+        assert!(cache.next().await.1.is_err());
+        assert_eq!(cache.picker(cfg, &mut view).choices, ["model-1"]);
+        let loaded = cache.next().await;
+        cache.finish(&mut stale, loaded, cfg, &mut view);
+        assert_eq!(stale.choices, ["model-1"]);
+        assert_eq!(cache.picker(cfg, &mut view).choices, ["model-3"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn model_cache_isolates_connections_and_discards_prior_login_requests() {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/models", get(|| async { Json(serde_json::json!({"data":[{"id":"remote"}]})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), &base);
+        let mut view = View::new(&agent);
+        let mut cache = ModelCache::new(&agent);
+        let cfg = &agent.session.config;
+        cache.warm(cfg);
+        let first = cache.next().await;
+        let mut other = cfg.clone();
+        other.connection_id = Some("another".into());
+        let mut picker = cache.picker(&other, &mut view);
+        cache.finish(&mut picker, first, &other, &mut view);
+        assert!(picker.loading.is_some());
+        assert!(picker.choices.is_empty());
+        assert_eq!(cache.picker(cfg, &mut view).choices, ["remote"]);
+        cache.clear();
+        assert!(cache.picker(cfg, &mut view).loading.is_some());
+        let (key, choices) = cache.next().await;
+        assert_eq!(key, freehand_rs::connections::identity(cfg));
+        assert_eq!(choices.unwrap(), ["remote"]);
         server.abort();
     }
 
@@ -2497,9 +2530,11 @@ mod tests {
             freehand_rs::config::settings(temp.path()).unwrap(), Default::default(), false,
         ).unwrap();
         let mut view = View::new(&agent);
-        let (_, choices) = command_picker("/model", &agent, temp.path(), &mut view)
-            .await.unwrap().unwrap();
-        assert_eq!(choices, ["saved-b", "saved-a"]);
+        let mut cache = ModelCache::new(&agent);
+        cache.warm(&agent.session.config);
+        let picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        assert_eq!(picker.choices, ["saved-b", "saved-a"]);
+        assert!(picker.loading.is_none());
     }
 
     #[tokio::test]
@@ -2512,11 +2547,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let agent = model_agent(temp.path(), &base);
         let mut view = View::new(&agent);
-        let (kind, choices) = command_picker("/model", &agent, temp.path(), &mut view)
-            .await.unwrap().unwrap();
-        assert_eq!(choices, freehand_rs::models::choices(temp.path(), &agent.session.config));
+        let mut cache = ModelCache::new(&agent);
+        let mut picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        assert!(picker.loading.is_some());
+        let loaded = cache.next().await;
+        cache.finish(&mut picker, loaded, &agent.session.config, &mut view);
+        assert_eq!(picker.choices, models::choices(temp.path(), &agent.session.config));
         assert!(view.lines.iter().any(|line| line.display(false).contains("HTTP 404")));
-        let picker = Picker::open(kind, choices, &mut view);
         view.input.set("custom-model");
         assert_eq!(picker.update(&mut view), None);
         assert_eq!(view.input.text(), "custom-model");
