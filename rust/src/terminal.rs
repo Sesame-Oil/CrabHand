@@ -20,7 +20,7 @@ use crossterm::{
 };
 use freehand_rs::{
     agent::{Agent, Steering, UserShell},
-    commands,
+    commands, config::Config, models,
 };
 use serde_json::Value;
 use std::{
@@ -323,6 +323,7 @@ enum PickerKind {
 }
 
 struct Picker {
+    loading: Option<futures_util::future::BoxFuture<'static, Result<Vec<String>>>>,
     kind: PickerKind,
     draft: Composer,
     scroll: usize,
@@ -334,6 +335,7 @@ struct Picker {
 impl Picker {
     fn open(kind: PickerKind, choices: Vec<String>, view: &mut View) -> Self {
         let picker = Self {
+            loading: None,
             kind,
             choices,
             draft: std::mem::take(&mut view.input),
@@ -347,6 +349,7 @@ impl Picker {
 
     fn label(&self) -> &'static str {
         match self.kind {
+            PickerKind::Model if self.loading.is_some() => "Loading models…",
             PickerKind::Model => "Switch model",
             PickerKind::History => "Search input history",
             PickerKind::Conversation => "Find conversation",
@@ -1135,11 +1138,25 @@ fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
 }
 
 struct Active {
+    config: Config,
+    pending: Option<Config>,
     handle: JoinHandle<(Agent, Result<String>)>,
     cancel: Option<oneshot::Sender<()>>,
     steer: mpsc::Sender<String>,
     live_steering: bool,
     shell: UserShell,
+}
+
+impl Active {
+    fn choose_model(&mut self, home: &Path, model: &str, view: &mut View) {
+        match models::selection(home, self.config.clone(), Some(model), None) {
+            Ok(cfg) => {
+                view.styled(&format!("Next turn: {}", cfg.model), Tone::Info);
+                self.pending = Some(cfg);
+            }
+            Err(error) => view.add(&error.to_string()),
+        }
+    }
 }
 
 struct ShellJob {
@@ -1167,7 +1184,8 @@ fn begin(
     output: mpsc::Sender<Value>,
 ) -> Active {
     let (cancel, stop) = oneshot::channel();
-    let live_steering = agent.session.config.can_steer();
+    let config = agent.session.config.clone();
+    let live_steering = config.can_steer();
     let (steer, steering) = Steering::interactive(&agent.session.config);
     let shell = UserShell::new(&agent.session);
     let handle = tokio::spawn(async move {
@@ -1184,6 +1202,8 @@ fn begin(
         (agent, result)
     });
     Active {
+        config,
+        pending: None,
         handle,
         cancel: Some(cancel),
         steer,
@@ -1249,18 +1269,44 @@ fn other_services() -> Vec<String> {
         .collect()
 }
 
+async fn load_models(
+    home: &Path,
+    http: &reqwest::Client,
+    store: &freehand_rs::auth::Store,
+    cfg: &Config,
+) -> Result<Vec<String>> {
+    let (rows, _) = models::offered(home, http, store, cfg).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row["slug"].as_str().map(str::to_owned))
+        .collect())
+}
+
 // Model discovery may be unavailable, so retain a picker path that allows manual entry.
 async fn model_choices(agent: &Agent, home: &Path, view: &mut View) -> Vec<String> {
-    match freehand_rs::models::offered(home, &agent.http, &agent.store, &agent.session.config).await {
-        Ok((models, _)) => models
-            .iter()
-            .filter_map(|row| row["slug"].as_str().map(str::to_owned))
-            .collect(),
+    match load_models(home, &agent.http, &agent.store, &agent.session.config).await {
+        Ok(choices) => choices,
         Err(error) => {
             view.styled(&error.to_string(), Tone::Info);
-            freehand_rs::models::choices(home, &agent.session.config)
+            models::choices(home, &agent.session.config)
         }
     }
+}
+
+// The picker owns discovery so closing it cancels the request without interrupting the turn.
+fn busy_picker(
+    job: &Active,
+    home: &Path,
+    http: &reqwest::Client,
+    store: &freehand_rs::auth::Store,
+    view: &mut View,
+) -> Picker {
+    let cfg = job.config.clone();
+    let mut picker = Picker::open(PickerKind::Model, Vec::new(), view);
+    let (home, http, store) = (home.to_owned(), http.clone(), store.clone());
+    picker.loading = Some(Box::pin(async move { load_models(&home, &http, &store, &cfg).await }));
+    picker.update(view);
+    picker
 }
 
 async fn command_picker(
@@ -1401,6 +1447,7 @@ pub async fn run(
     screen.mouse(mouse)?;
     let mut cwd = agent.session.info.cwd.clone();
     let mut view = View::new(&agent);
+    let (http, store) = (agent.http.clone(), agent.store.clone());
     let mut agent = Some(agent);
     let mut active: Option<Active> = None;
     let (tx, mut rx) = mpsc::channel(128);
@@ -1459,6 +1506,22 @@ pub async fn run(
         view.draw(&mut screen, &queued)?;
         tokio::select! {
             event = rx.recv() => { if let Some(event) = event { view.on_event(event); } }
+            loaded = async {
+                match picker.as_mut().and_then(|p| p.loading.as_mut()) {
+                    Some(load) => load.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let search = picker.as_mut().unwrap();
+                search.loading = None;
+                search.choices = loaded.unwrap_or_else(|error| {
+                    view.styled(&error.to_string(), Tone::Info);
+                    let cfg = active.as_ref().map(|job| &job.config)
+                        .unwrap_or_else(|| &agent.as_ref().unwrap().session.config);
+                    models::choices(&home, cfg)
+                });
+                search.update(&mut view);
+            }
             result = async {
                 match &mut shell {
                     Some(job) => (&mut job.handle).await,
@@ -1489,23 +1552,30 @@ pub async fn run(
                     None => std::future::pending().await,
                 }
             } => {
-                active = None;
+                let pending = active.take().and_then(|mut job| job.pending.take());
                 running_clipboard_files.clear();
                 while let Ok(event) = rx.try_recv() { view.on_event(event); }
                 let (mut completed, result) = result?;
                 if let Some(note) = shell_note.take() {
                     if let Err(error) = completed.record_shell(&note) { view.add(&error.to_string()); }
                 }
-                view.footer = Footer::new(&completed);
                 view.finish_turn(&result);
+                let switched = pending.map(|cfg| completed.session.switch_config(cfg)).transpose();
+                if let Err(error) = &switched {
+                    view.add(&format!("Could not change model: {error:#}"));
+                }
+                view.footer = Footer::new(&completed);
                 agent = Some(completed);
-                if let Err(error) = result {
+                if let Err(error) = &result {
                     view.add(&format!("Error: {error:#}"));
+                }
+                if result.is_err() || switched.is_err() {
                     if !queued.is_empty() {
-                        let draft = view.input.take();
+                        let input = picker.as_mut().map_or(&mut view.input, |p| &mut p.draft);
+                        let draft = input.take();
                         let mut returned: Vec<_> = queued.drain(..).collect();
                         if !draft.is_empty() { returned.push(draft); }
-                        view.input.set(&returned.join("\n"));
+                        input.set(&returned.join("\n"));
                     }
                 } else if let Some(text) = queued.pop_front() {
                     view.user(&text);
@@ -1581,6 +1651,11 @@ pub async fn run(
                         view.status("");
                         if matches!(search.kind, PickerKind::History) {
                             if let Some(selected) = selected { view.input.set(&selected); }
+                        } else if let Some(job) = active.as_mut() {
+                            if matches!(search.kind, PickerKind::Model) {
+                                let model = selected.as_deref().unwrap_or(query.trim());
+                                if !model.is_empty() { job.choose_model(&home, model, &mut view); }
+                            }
                         } else if let Some(current) = agent.as_mut() {
                             if let Some("Another service or gateway") = selected.as_deref() {
                                 if matches!(search.kind, PickerKind::Select("/login", _)) {
@@ -1688,7 +1763,7 @@ pub async fn run(
                 let kind = match code {
                     KeyCode::Char('r') if ctrl => Some(PickerKind::History),
                     KeyCode::Char('f') if ctrl => Some(PickerKind::Conversation),
-                    KeyCode::Char('p') if alt && active.is_none() => Some(PickerKind::Model),
+                    KeyCode::Char('p') if alt => Some(PickerKind::Model),
                     _ => None,
                 };
                 if let Some(kind) = kind {
@@ -1696,6 +1771,10 @@ pub async fn run(
                         PickerKind::History => history_read(&command_history(&home, &cwd)),
                         PickerKind::Conversation | PickerKind::Select(..) => Vec::new(),
                         PickerKind::Model => {
+                            if let Some(job) = &active {
+                                picker = Some(busy_picker(job, &home, &http, &store, &mut view));
+                                continue;
+                            }
                             let current = agent.as_ref().unwrap();
                             view.status("Loading models…");
                             view.draw(&mut screen, &queued)?;
@@ -1863,13 +1942,27 @@ pub async fn run(
                             shell = Some(ShellJob { handle, command: command.to_owned(), share });
                             continue;
                         }
-                        if let Some(job) = &active {
+                        if let Some(job) = &mut active {
                             if line.is_empty() { continue; }
+                            if !literal && slash_name(line) == Some("model") {
+                                let model = line["/model".len()..].trim();
+                                let _ = history_append(&command_history(&home, &cwd), line);
+                                history_at = 0;
+                                view.input.take();
+                                if model.is_empty() {
+                                    picker = Some(busy_picker(job, &home, &http, &store, &mut view));
+                                } else {
+                                    job.choose_model(&home, model, &mut view);
+                                }
+                                continue;
+                            }
                             if !literal && slash_name(line).is_some() {
                                 view.styled("This command runs once the model is done; it is back in the input.", Tone::Info);
                                 continue;
                             }
-                            if job.live_steering && job.steer.try_send(original.clone()).is_ok() {
+                            if job.pending.is_none() && job.live_steering
+                                && job.steer.try_send(original.clone()).is_ok()
+                            {
                                 view.user(line);
                             } else {
                                 queued.push_back(original.clone());
@@ -2090,6 +2183,36 @@ mod tests {
             store: freehand_rs::auth::Store::new(home, http.clone()),
             http,
         }
+    }
+
+    #[tokio::test]
+    async fn busy_model_picker_keeps_the_draft_and_stages_only_the_last_valid_choice() {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data":[{"id":"next-model"}]})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), &base);
+        let mut view = View::new(&agent);
+        view.input.set("draft");
+        let (http, store) = (agent.http.clone(), agent.store.clone());
+        let (tx, _rx) = mpsc::channel(8);
+        let mut job = begin(agent, None, vec![], tx);
+        let mut picker = busy_picker(&job, temp.path(), &http, &store, &mut view);
+        picker.choices = picker.loading.take().unwrap().await.unwrap();
+        let selected = picker.update(&mut view).unwrap();
+        assert_eq!(selected, "next-model");
+        assert_eq!(picker.draft.text(), "draft");
+        job.choose_model(temp.path(), "intermediate", &mut view);
+        job.choose_model(temp.path(), &selected, &mut view);
+        job.choose_model(temp.path(), " ", &mut view);
+        assert_eq!(job.config.model, "current-model");
+        assert_eq!(job.pending.as_ref().unwrap().model, "next-model");
+        server.abort();
     }
 
     #[tokio::test]

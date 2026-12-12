@@ -94,9 +94,10 @@ function controls() {
   busy = Object.hasOwn(activeSessions, selected);
   steerable = activeSessions[selected]?.steerable === true;
   const enabled = !(snapshotBusy || pendingFiles || changingSession || sending || switchingProject || returningDraft);
-  $('send').disabled = !enabled || (busy && (!steerable || pictures.length > 0));
-  $('send').textContent = busy ? 'Send steering message' : 'Run';
-  $('queue').hidden = !busy;
+  const pending = activeSessions[selected]?.pending_model;
+  $('send').disabled = !enabled || (busy && !pending && (!steerable || pictures.length > 0));
+  $('send').textContent = pending ? 'Queue for next turn' : busy ? 'Send steering message' : 'Run';
+  $('queue').hidden = !busy || !!pending;
   $('queue').disabled = !enabled;
   $('stop').disabled = !busy;
   $('retry').disabled = !enabled || busy || !sessions.selectedOptions[0]?.dataset.pending;
@@ -277,6 +278,7 @@ function onEvent(e) {
   if (e.type === 'retry') { waitUntil = e.retry_at; add(e.reason + ' · Retrying in ' + Math.ceil(e.wait_s) + 's'); }
   if (e.type === 'snapshot_error') add(e.message);
   if (e.type === 'result' && e.error) add(e.error);
+  if (e.type === 'result' && e.model_error) add(e.model_error);
   if (e.type === 'result' && e.status === 'done') auxiliary(e.session).catch(() => {});
 }
 async function returnQueuedDraft() {
@@ -345,6 +347,8 @@ async function poll() {
     }
     status.textContent = waitUntil ? 'Retry in ' + Math.max(0, Math.ceil(waitUntil - Date.now() / 1000)) + 's'
       : busy ? 'Running…' : 'Ready';
+    const pendingModel = activeSessions[selected]?.pending_model;
+    if (pendingModel) status.textContent += ' · Next turn: ' + pendingModel;
   } catch (e) { status.textContent = e.message; }
   finally { setTimeout(poll, 1000); }
 }
@@ -378,6 +382,7 @@ async function submit(pending, queued = false) {
   try {
     const previous = selected;
     clearTimeout(draftTimer);
+    if (busy && !pending && activeSessions[selected]?.pending_model) queued = true;
     if (busy && steerable && !pending && !queued) {
       await api('/api/steer', 'POST', { session: selected, text: task.value });
     } else {
@@ -386,7 +391,7 @@ async function submit(pending, queued = false) {
       });
       selected = result.session;
       saveView();
-      activeSessions[selected] = { steerable: result.steerable ?? steerable };
+      if (!result.queue_id) activeSessions[selected] = { steerable: result.steerable ?? steerable };
     }
     if (!pending) {
       task.value = '';
@@ -854,9 +859,20 @@ async function saveModelPreference(connection, model, favorite) {
   modelPreferences[connection] = state;
 }
 
+async function setSessionModel(data) {
+  const id = selected, place = workspace;
+  const result = await sessionAction('model', data);
+  if (id !== selected || place !== workspace) return;
+  if (result.pending) {
+    activeSessions[id] = { ...activeSessions[id], pending_model: result.model };
+    controls();
+  }
+  status.textContent = (result.pending ? 'Next turn: ' : 'Using ') + result.model;
+}
 async function modelPanel() {
   const place = workspace, id = selected;
-  const [{ connections, active }, settings] = await Promise.all([api('/api/connections'), api('/api/settings')]);
+  const [{ connections, active }, settings] = await Promise.all([api('/api/connections'),
+    api('/api/settings?session=' + pathQuery(id))]);
   if (id !== selected || place !== workspace) return;
   const profiles = document.createElement('select');
   profiles.setAttribute('aria-label', 'Model connection');
@@ -868,13 +884,13 @@ async function modelPanel() {
   let extra = [];
   const choose = async (model, connection = profiles.value) => {
     if (!model.trim() || place !== workspace || id !== selected) return;
-    if (id) await sessionAction('model', { model, connection: connection || undefined });
+    if (id) await setSessionModel({ model, connection: connection || undefined });
     else {
       if (connection) await api('/api/connections', 'POST', { operation: 'activate', id: connection });
       await api('/api/settings', 'POST', { key: 'model', value: model });
     }
     await saveModelPreference(connection, model, false);
-    status.textContent = 'Using ' + model;
+    if (!id) status.textContent = 'Using ' + model;
     draw();
   };
   const draw = () => {
@@ -920,7 +936,7 @@ async function settings() {
   panel.replaceChildren();
   const set = (key, value) => {
     if (id !== selected || place !== workspace) return Promise.resolve();
-    if (id && key === 'reasoning_effort') return sessionAction('model', { effort: value });
+    if (id && key === 'reasoning_effort') return setSessionModel({ effort: value });
     return api('/api/settings', 'POST', { key, value });
   };
   const choose = (label, key, options, current) => {
@@ -964,7 +980,7 @@ async function settings() {
     const data = await api('/api/models?session=' + pathQuery(selected));
     matches.replaceChildren(...data.models.map(row => new Option(row.display_name || row.slug, row.slug)));
   }), button('Set model', async () => {
-    if (selected) await sessionAction('model', { model: model.value });
+    if (selected) await setSessionModel({ model: model.value });
     else await set('model', model.value);
     await settings();
   }));
@@ -1029,8 +1045,7 @@ async function connectionsPanel(pick) {
     }),
     button('Make default', async () => { await change('activate'); await connectionsPanel(picker.value); }),
     ...(selected ? [button('Use in this session', async () => {
-      const result = await sessionAction('model', { connection: picker.value });
-      status.textContent = 'Using ' + result.model;
+      await setSessionModel({ connection: picker.value });
     })] : []),
     button('Delete connection', async () => {
       if (window.confirm('Delete this saved connection?')) { await change('delete', { confirm: true }); await connectionsPanel(); }

@@ -70,6 +70,33 @@ pub(super) struct Action {
     force_paths: Vec<String>,
 }
 
+fn change_model(web: &Web, selected: session::Info, action: Action) -> anyhow::Result<Value> {
+    let select = |base: config::Config| {
+        let cfg = match &action.connection {
+            Some(id) => freehand_rs::connections::pick(&web.home, id, base.trusted)?,
+            None => base,
+        };
+        freehand_rs::models::selection(&web.home, cfg, action.model.as_deref(), action.effort.as_deref())
+    };
+    let reply = |cfg: &config::Config, pending: bool| {
+        json!({"id":action.session,"model":cfg.model,"reasoning_effort":cfg.reasoning_effort,"pending":pending})
+    };
+    // Serialize with the handoff between turns. Only the worker may edit a running session.
+    let mut job = web.job.lock().unwrap();
+    if let Some(running) = job.active.get_mut(&selected.id) {
+        let base = match &running.pending {
+            Some(cfg) => cfg.clone(),
+            None => session::read_config(&web.home, &selected)?,
+        };
+        let next = running.pending.insert(select(base)?);
+        return Ok(reply(next, true));
+    }
+    drop(job);
+    let mut target = Session::open(&web.home, selected)?;
+    target.switch_config(select(target.config.clone())?)?;
+    Ok(reply(&target.config, false))
+}
+
 async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
     if action.action == "restore" {
         anyhow::ensure!(
@@ -96,6 +123,9 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
         return Ok(json!({"ok":true}));
     }
     let selected = find(web, &action.session)?;
+    if action.action == "model" {
+        return change_model(web, selected, action);
+    }
     let mut target = Session::open(&web.home, selected)?;
     match action.action.as_str() {
         "export" => {
@@ -166,33 +196,6 @@ async fn change(web: &Web, action: Action) -> anyhow::Result<Value> {
         }
         "pin" => target.info.pinned = action.on.unwrap_or(true),
         "archive" => target.info.archived = action.on.unwrap_or(true),
-        "model" => {
-            let mut cfg = if let Some(id) = action.connection {
-                freehand_rs::connections::pick(&web.home, &id, target.config.trusted)?
-            } else {
-                target.config.clone()
-            };
-            if let Some(model) = action
-                .model
-                .filter(|value| !value.trim().is_empty() && value.len() <= 256)
-            {
-                cfg.context_window = freehand_rs::models::context_window(&web.home, &model);
-                cfg.set_model(model);
-            }
-            if let Some(effort) = action.effort {
-                freehand_rs::models::check_effort(&web.home, &cfg, &effort)?;
-                cfg.reasoning_effort = Some(effort);
-            } else {
-                freehand_rs::models::fit_effort(&web.home, &mut cfg);
-            }
-            if cfg.context_window.is_none() {
-                cfg.context_window = freehand_rs::models::context_window(&web.home, &cfg.model);
-            }
-            target.switch_config(cfg)?;
-            return Ok(json!({
-                "id":target.info.id,"model":target.config.model,"reasoning_effort":target.config.reasoning_effort
-            }));
-        }
         "rewind" => {
             let _workspace = web
                 .workspace
@@ -1158,7 +1161,7 @@ pub(super) async fn settings(
         let default = selected_config(&web);
         settings.insert("trusted".into(), json!(default.trusted));
         let cfg = if let Some(id) = query.session.filter(|id| !id.is_empty()) {
-            session::read_config(&web.home, &find(&web, &id)?)?
+            session_selection(&web, &id)?
         } else {
             default
         };
@@ -1580,6 +1583,15 @@ pub(super) struct ModelQuery {
     live: bool,
 }
 
+fn session_selection(web: &Web, id: &str) -> anyhow::Result<config::Config> {
+    let info = find(web, id)?;
+    let job = web.job.lock().unwrap();
+    if let Some(next) = job.active.get(id).and_then(|running| running.pending.as_ref()) {
+        return Ok(next.clone());
+    }
+    session::read_config(&web.home, &info)
+}
+
 pub(super) async fn models(
     Workspace(web): Workspace,
     headers: HeaderMap,
@@ -1591,7 +1603,7 @@ pub(super) async fn models(
     let config = if let Some(id) = query.connection.filter(|id| !id.is_empty()) {
         freehand_rs::connections::pick(&web.home, &id, web.cfg.trusted)
     } else if let Some(id) = query.session.filter(|id| !id.is_empty()) {
-        find(&web, &id).and_then(|entry| session::read_config(&web.home, &entry))
+        session_selection(&web, &id)
     } else {
         Ok(selected_config(&web))
     };

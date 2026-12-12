@@ -17,6 +17,8 @@ struct Server {
 }
 
 fn request(connection: &mut TcpStream) -> (String, Value) {
+    // Windows inherits the listener's nonblocking mode; the reader relies on the timeout below.
+    connection.set_nonblocking(false).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -1426,18 +1428,16 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     let temp = tempfile::tempdir().unwrap();
     let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let requests = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
+    let (models, mut calls) = tokio::sync::mpsc::unbounded_channel();
     let mock = {
-        let requests = requests.clone();
         let release = release.clone();
         Router::new().route(
             "/v1/responses",
             post(move |Json(body): Json<Value>| {
-                let requests = requests.clone();
                 let release = release.clone();
+                models.send(body["model"].clone()).unwrap();
                 async move {
-                    requests.add_permits(1);
                     release.acquire().await.unwrap().forget();
                     if body.to_string().contains("Fail this turn") {
                         return (
@@ -1505,11 +1505,8 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         let value: Value = accepted.json().await.unwrap();
         sessions.push(value["session"].as_str().unwrap().to_owned());
     }
-    timeout(Duration::from_secs(5), requests.acquire_many(2))
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    let original = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+    assert_eq!(timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap(), original);
     let view = || async {
         send("status", None)
             .send()
@@ -1534,6 +1531,20 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     let [first, second] = sessions.as_slice() else {
         unreachable!()
     };
+    // Both calls are in flight. Only the second session should change, before its queued turn.
+    assert_ne!(original, "next-model");
+    let queued = json!({"session":second,"queue":true,"text":"Follow up on second"});
+    assert_eq!(send("run", Some(queued)).send().await.unwrap().status(), 202);
+    for model in ["intermediate", "next-model"] {
+        let action = json!({"session":second,"action":"model","model":model});
+        let selected: Value = send("sessions", Some(action)).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(selected["pending"], true);
+        assert_eq!(selected["model"], model);
+    }
+    let active = view().await;
+    assert_eq!(active["active_sessions"][second]["pending_model"], "next-model");
+    assert!(active["active_sessions"][first]["pending_model"].is_null());
     let pending = json!({"session":first,"queue":true,"text":"Unstarted follow-up",
         "images":[{"name":"queued.png","data":"iVBORw0KGgo="}]});
     assert_eq!(
@@ -1554,7 +1565,8 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
             if current["active_sessions"][first].is_null() {
                 assert_eq!(current["active_sessions"][second]["steerable"], true);
                 assert_eq!(current["returned"], json!([first]));
-                assert_eq!(current["queued"], json!([]));
+                assert_eq!(current["queued"].as_array().unwrap().len(), 1);
+                assert_eq!(current["queued"][0]["session"], *second);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1593,7 +1605,7 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         .await
         .unwrap();
     assert_eq!(claimed["claimed"], 0);
-    release.add_permits(2);
+    release.add_permits(3);
     timeout(Duration::from_secs(5), async {
         loop {
             let current = view().await;
@@ -1615,6 +1627,10 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     })
     .await
     .unwrap();
+    assert_eq!(calls.try_recv().unwrap(), "next-model");
+    let settings: Value = send(&format!("settings?session={second}"), None)
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(settings["model"], "next-model");
     let activity = || async {
         send("activity", None)
             .send()
@@ -1657,11 +1673,7 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         .await
         .unwrap();
     let failed = failed["session"].as_str().unwrap();
-    timeout(Duration::from_secs(5), requests.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    assert_eq!(timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap(), original);
     assert_eq!(
         send(
             "run",

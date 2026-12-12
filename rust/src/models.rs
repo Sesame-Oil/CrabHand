@@ -169,6 +169,31 @@ pub fn context_window(home: &Path, model: &str) -> Option<usize> {
     .or_else(|| (base.starts_with("gpt-6.") || base.starts_with("gpt-5.6")).then_some(1_050_000))
 }
 
+/// Prepare a selection without changing the session that owns the current turn.
+pub fn selection(
+    home: &Path,
+    mut cfg: Config,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<Config> {
+    if let Some(model) = model {
+        let model = model.trim();
+        ensure!(!model.is_empty() && model.len() <= 256, "invalid model name");
+        cfg.set_model(model.into());
+    }
+    if model.is_some() || cfg.context_window.is_none() {
+        cfg.context_window = context_window(home, &cfg.model);
+    }
+    if let Some(effort) = effort {
+        check_effort(home, &cfg, effort)?;
+        cfg.reasoning_effort = Some(effort.into());
+    } else {
+        fit_effort(home, &mut cfg);
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 pub fn choices(home: &Path, cfg: &Config) -> Vec<String> {
     if let Some(saved) = connections::saved_models(home, cfg) {
         return saved;

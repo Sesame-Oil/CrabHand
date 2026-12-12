@@ -99,10 +99,7 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                     agent.session.config.model
                 )
             } else {
-                let mut cfg = agent.session.config.clone();
-                cfg.set_model(arg.into());
-                cfg.context_window = models::context_window(&home, arg);
-                models::fit_effort(&home, &mut cfg);
+                let cfg = models::selection(&home, agent.session.config.clone(), Some(arg), None)?;
                 agent.session.switch_config(cfg)?;
                 format!("Model: {arg}")
             }

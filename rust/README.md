@@ -95,6 +95,9 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   credentials. Federated credential files use the same optional Google SDK as Python: install the `vertex` extra
   and point `FREEHAND_GOOGLE_PYTHON` at that environment's Python. No `gcloud` process is needed to refresh
   configured credentials. Access tokens stay in memory.
+- Switch models during a turn with `Alt+P`, `/model`, `/model NAME` or the web model picker. The current turn
+  finishes on its original model. The last valid selection applies before the next turn, including queued messages.
+  While a switch is pending, Enter queues a follow-up instead of steering the current response.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.
   The client falls back to HTTP if WebSocket transport is unavailable.
