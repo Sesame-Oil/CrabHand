@@ -1461,8 +1461,15 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         )
     };
     let backend = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let home = temp.path().join("home");
+    freehand_rs::config::edit_document(&home, |settings| {
+        settings.insert("api_base".into(), json!(url));
+        settings.insert("auth".into(), json!("none"));
+        Ok(())
+    })
+    .unwrap();
     let mut child = cmd(temp.path())
-        .args(["--api-base", &url, "--auth", "none", "web", "--no-browser"])
+        .args(["web", "--no-browser"])
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -1544,6 +1551,7 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     }
     let active = view().await;
     assert_eq!(active["active_sessions"][second]["pending_model"], "next-model");
+    assert!(freehand_rs::config::settings(&home).unwrap().model.is_none());
     assert!(active["active_sessions"][first]["pending_model"].is_null());
     let pending = json!({"session":first,"queue":true,"text":"Unstarted follow-up",
         "images":[{"name":"queued.png","data":"iVBORw0KGgo="}]});
@@ -1628,9 +1636,13 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     .await
     .unwrap();
     assert_eq!(calls.try_recv().unwrap(), "next-model");
+    assert_eq!(freehand_rs::config::settings(&home).unwrap().model.as_deref(), Some("next-model"));
     let settings: Value = send(&format!("settings?session={second}"), None)
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(settings["model"], "next-model");
+    let unchanged: Value = send(&format!("settings?session={first}"), None)
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(unchanged["model"], original);
     let activity = || async {
         send("activity", None)
             .send()
@@ -1673,7 +1685,7 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         .await
         .unwrap();
     let failed = failed["session"].as_str().unwrap();
-    assert_eq!(timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap(), original);
+    assert_eq!(timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap(), "next-model");
     assert_eq!(
         send(
             "run",

@@ -205,6 +205,27 @@ pub fn saved_models(home: &Path, cfg: &Config) -> Option<Vec<String>> {
     (identity(cfg) == identity(&current)).then(|| models.into_iter().map(str::to_owned).collect())
 }
 
+// Check under the settings lock: a resumed session may predate a profile or endpoint change.
+pub(crate) fn remember_model(home: &Path, cfg: &Config) -> Result<()> {
+    config::edit_document_if(home, |document| {
+        let (active, profiles) = profiles(document);
+        let current = profile_config(&profiles[&active], &active, cfg.trusted)?;
+        if identity(cfg) != identity(&current) {
+            return Ok(false);
+        }
+        document.insert("model".into(), json!(cfg.model));
+        if let Some(settings) = document
+            .get_mut("connections")
+            .and_then(|rows| rows.get_mut(&active))
+            .and_then(|profile| profile.get_mut("config"))
+            .and_then(Value::as_object_mut)
+        {
+            settings.insert("model".into(), json!(cfg.model));
+        }
+        Ok(true)
+    })
+}
+
 pub fn change(home: &Path, input: Change) -> Result<String> {
     if input.operation == "models" {
         ensure!(input.id.is_some(), "Choose a connection.");

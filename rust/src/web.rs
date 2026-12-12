@@ -127,8 +127,23 @@ struct Job {
     seq: u64,
 }
 
+struct ModelSelection {
+    config: Config,
+    remember_model: bool,
+}
+
+impl ModelSelection {
+    fn apply(self, session: &mut Session) -> Result<()> {
+        if self.remember_model {
+            session.switch_model(self.config)
+        } else {
+            session.switch_config(self.config)
+        }
+    }
+}
+
 struct Running {
-    pending: Option<Config>,
+    pending: Option<ModelSelection>,
     started: u64,
     stop: Option<oneshot::Sender<()>>,
     steer: Option<tokio::sync::mpsc::Sender<String>>,
@@ -489,7 +504,7 @@ async fn status(
         .active
         .iter()
         .map(|(session, running)| {
-            let pending = running.pending.as_ref().map(|cfg| &cfg.model);
+            let pending = running.pending.as_ref().map(|next| &next.config.model);
             (session, json!({"steerable":running.steer.is_some(),"pending_model":pending}))
         })
         .collect();
@@ -698,7 +713,7 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             let failure = result.err().map(|e| e.to_string());
             // Apply before constructing the next message or its steering channel.
             let pending = job.active.get_mut(&running).and_then(|active| active.pending.take());
-            let model_error = pending.and_then(|cfg| agent.session.switch_config(cfg).err())
+            let model_error = pending.and_then(|next| next.apply(&mut agent.session).err())
                 .map(|e| format!("Could not change model: {e}"));
             job.push(
                 &running,

@@ -368,6 +368,13 @@ impl Session {
         write_json(&self.dir.join("config.json"), &self.config)
     }
 
+    /// Only explicit picker or /model choices become defaults, never startup overrides.
+    pub fn switch_model(&mut self, config: Config) -> Result<()> {
+        self.switch_config(config)?;
+        crate::connections::remember_model(self.home(), &self.config)
+            .context("model changed for this session, but could not save the default")
+    }
+
     pub fn switch_config(&mut self, config: Config) -> Result<()> {
         config.validate()?;
         if config.provider.transcript() == self.config.provider.transcript() {

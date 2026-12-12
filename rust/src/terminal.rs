@@ -1619,7 +1619,7 @@ pub async fn run(
                     }
                 }
                 view.finish_turn(&result);
-                let switched = pending.map(|cfg| completed.session.switch_config(cfg)).transpose();
+                let switched = pending.map(|cfg| completed.session.switch_model(cfg)).transpose();
                 if let Err(error) = &switched {
                     view.add(&format!("Could not change model: {error:#}"));
                 }

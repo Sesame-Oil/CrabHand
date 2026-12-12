@@ -71,12 +71,17 @@ pub(super) struct Action {
 }
 
 fn change_model(web: &Web, selected: session::Info, action: Action) -> anyhow::Result<Value> {
-    let select = |base: config::Config| {
+    let select = |base: config::Config, remember_model: bool| -> anyhow::Result<super::ModelSelection> {
         let cfg = match &action.connection {
             Some(id) => freehand_rs::connections::pick(&web.home, id, base.trusted)?,
             None => base,
         };
-        freehand_rs::models::selection(&web.home, cfg, action.model.as_deref(), action.effort.as_deref())
+        let config = freehand_rs::models::selection(&web.home, cfg, action.model.as_deref(), action.effort.as_deref())?;
+        Ok(super::ModelSelection {
+            config,
+            // An effort-only edit keeps the queued choice; switching connections replaces it.
+            remember_model: action.model.is_some() || (remember_model && action.connection.is_none()),
+        })
     };
     let reply = |cfg: &config::Config, pending: bool| {
         json!({"id":action.session,"model":cfg.model,"reasoning_effort":cfg.reasoning_effort,"pending":pending})
@@ -84,16 +89,15 @@ fn change_model(web: &Web, selected: session::Info, action: Action) -> anyhow::R
     // Serialize with the handoff between turns. Only the worker may edit a running session.
     let mut job = web.job.lock().unwrap();
     if let Some(running) = job.active.get_mut(&selected.id) {
-        let base = match &running.pending {
-            Some(cfg) => cfg.clone(),
-            None => session::read_config(&web.home, &selected)?,
+        let next = match &running.pending {
+            Some(prev) => select(prev.config.clone(), prev.remember_model)?,
+            None => select(session::read_config(&web.home, &selected)?, false)?,
         };
-        let next = running.pending.insert(select(base)?);
-        return Ok(reply(next, true));
+        return Ok(reply(&running.pending.insert(next).config, true));
     }
     drop(job);
     let mut target = Session::open(&web.home, selected)?;
-    target.switch_config(select(target.config.clone())?)?;
+    select(target.config.clone(), false)?.apply(&mut target)?;
     Ok(reply(&target.config, false))
 }
 
@@ -1609,7 +1613,7 @@ fn session_selection(web: &Web, id: &str) -> anyhow::Result<config::Config> {
     let info = find(web, id)?;
     let job = web.job.lock().unwrap();
     if let Some(next) = job.active.get(id).and_then(|running| running.pending.as_ref()) {
-        return Ok(next.clone());
+        return Ok(next.config.clone());
     }
     session::read_config(&web.home, &info)
 }

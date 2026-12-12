@@ -193,7 +193,7 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                 )
             } else {
                 let cfg = models::selection(&home, agent.session.config.clone(), Some(arg), None)?;
-                agent.session.switch_config(cfg)?;
+                agent.session.switch_model(cfg)?;
                 format!("Model: {arg}")
             }
         }

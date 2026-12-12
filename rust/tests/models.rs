@@ -102,6 +102,58 @@ fn profile(base: &str, id: Option<&str>, default: bool) -> Value {
         "config":{"provider":"openai-chat","auth":"none","api_base":base,"model":"local"}})
 }
 
+#[test]
+fn explicit_model_survives_restart_but_startup_overrides_do_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("home");
+    config::edit_document(&home, |settings| {
+        settings.insert("model".into(), json!("original"));
+        settings.insert("api_base".into(), json!("http://127.0.0.1:1/v1"));
+        settings.insert("auth".into(), json!("none"));
+        settings.insert("custom".into(), json!(42));
+        Ok(())
+    })
+    .unwrap();
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = command(root)
+            .arg("--line")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        stderr.into_owned()
+    };
+    run(&[], b"/model chosen\n");
+    assert!(run(&["--model", "temporary"], b"").contains("temporary"));
+    run(&["--api-base", "http://127.0.0.1:2/v1"], b"/model other-endpoint\n");
+    assert!(run(&[], b"").contains("chosen"));
+    assert_eq!(config::document(&home).unwrap()["custom"], 42);
+}
+
+#[test]
+fn inactive_connection_cannot_replace_the_default_even_at_the_same_endpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    for id in ["old", "new"] {
+        let change = profile("http://127.0.0.1:1/v1", Some(id), true);
+        freehand_rs::connections::change(home, serde_json::from_value(change).unwrap()).unwrap();
+    }
+    let old = freehand_rs::connections::pick(home, "old", false).unwrap();
+    let mut session = Session::create(home, home.to_owned(), old.clone()).unwrap();
+    let next = freehand_rs::models::selection(home, old, Some("session-only"), None).unwrap();
+    let before = config::document(home).unwrap();
+    session.switch_model(next).unwrap();
+    assert_eq!(session.config.model, "session-only");
+    assert_eq!(config::document(home).unwrap(), before);
+}
+
 #[tokio::test]
 async fn saved_models_follow_connection_identity_and_live_refresh_bypasses_the_list() {
     let temp = tempfile::tempdir().unwrap();
@@ -362,7 +414,11 @@ async fn a_gateway_profile_keeps_its_saved_list_across_provider_routes() {
     let current = reply(web.get(&format!("api/models?session={}", info.id)), 200).await;
     assert_eq!(current["models_scope"], picker["models_scope"]);
     assert_eq!(current["current"], "gpt-test");
-    assert_eq!(config.provider, config::Provider::Anthropic);
+    assert_eq!(config.model, "gpt-test");
+    assert_eq!(config.provider, config::Provider::OpenaiResponses);
+    let saved = config::document(&home).unwrap();
+    assert_eq!(saved["connections"][cid]["config"]["model"], "gpt-test");
+    assert_eq!(saved["connections"][cid]["models"], json!(["claude-test", "gpt-test"]));
 }
 
 #[tokio::test]

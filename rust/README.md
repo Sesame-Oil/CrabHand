@@ -117,6 +117,8 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   configured credentials. Access tokens stay in memory.
 - Switch models during a turn with `Alt+P`, `/model`, `/model NAME` or the web model picker. The current turn
   finishes on its original model. The last valid selection applies before the next turn, including queued messages.
+  Once applied, an explicit model choice on the active connection also becomes the default for new sessions.
+  A startup `--model` override or a choice on a different connection does not change this default.
   While a switch is pending, Enter queues a follow-up instead of steering the current response.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.

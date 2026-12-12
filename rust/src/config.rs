@@ -585,11 +585,20 @@ pub fn edit_document(
     home: &std::path::Path,
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
 ) -> Result<()> {
+    edit_document_if(home, |data| edit(data).map(|()| true))
+}
+
+pub(crate) fn edit_document_if(
+    home: &std::path::Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<bool>,
+) -> Result<()> {
     use crate::session::{private_dir, private_file, write_json};
     private_dir(home)?;
     let lock = private_file(&home.join("config.lock"), false)?;
     fs2::FileExt::lock_exclusive(&lock)?;
     let mut data = document(home)?;
-    edit(&mut data)?;
-    write_json(&home.join("config.json"), &data)
+    if edit(&mut data)? {
+        write_json(&home.join("config.json"), &data)?;
+    }
+    Ok(())
 }
