@@ -33,6 +33,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("Model", "/model", "switch the model"),
     ("", "/effort", "change the model's reasoning effort"),
     ("", "/usage", "this session's tokens and cost"),
+    ("", "/next", "[on|off|status] next prompt · Tab accepts"),
+    (
+        "",
+        "/auto-reset",
+        "[on|off] use Codex reset credits 5 min before expiry",
+    ),
     ("", "/connection", "switch the saved connection"),
     ("Setup", "/login", "sign in with ChatGPT or save an API key"),
     ("", "/logout", "remove a sign-in or saved API key"),
@@ -80,6 +86,9 @@ pub fn fit(text: &str, columns: usize) -> String {
 }
 
 fn tail(text: &str, columns: usize) -> String {
+    if columns == 0 {
+        return String::new();
+    }
     if cells(text) <= columns {
         return text.into();
     }
@@ -287,7 +296,14 @@ impl Footer {
     }
 
     pub fn banner(&self, columns: usize) -> Vec<String> {
-        let mark = ["   ⢰⠋⢳", "   ⢸ ⡼", "   ⣼⠞⠁", "⣠⠴⠚⣇⣠⠤⠖⠒⠂", " ⡴⢋⡇", " ⢧⡼"];
+        let mark = [
+            "  ▄▀   ▀▄",
+            " ██▄   ▐█",
+            "▐███▄ ▄██",
+            " ▀██████▀",
+            "   ▀██▀",
+            "    ▝██▄",
+        ];
         let draw = columns >= 33;
         let room = columns.saturating_sub(if draw { 14 } else { 2 });
         let mut model = self.model.clone();
@@ -297,8 +313,8 @@ impl Footer {
         }
         let lines = [
             String::new(),
-            format!("CrabHand  v{}", env!("CARGO_PKG_VERSION")),
-            "Give the model a freehand!".into(),
+            fit(&format!("CrabHand  v{}", env!("CARGO_PKG_VERSION")), room),
+            fit("Terminal coding agent", room),
             String::new(),
             fit(&model, room),
             tail(&self.folder, room),
@@ -310,7 +326,11 @@ impl Footer {
                 .map(|(line, mark)| format!("  {mark:9}   {line}"))
                 .collect()
         } else {
-            lines[1..].iter().map(|line| format!("  {line}")).collect()
+            let indent = " ".repeat(columns.min(2));
+            lines[1..]
+                .iter()
+                .map(|line| format!("{indent}{line}"))
+                .collect()
         }
     }
 
@@ -505,6 +525,33 @@ mod tests {
         assert_eq!(Bar::Wide.width(100), 40);
         assert_eq!(Bar::Line.width(100), 24);
         assert_eq!(Bar::Block.display(3, 50), "█▌ ");
+    }
+
+    #[test]
+    fn crab_claw_aligns_with_brand_and_folds_on_narrow_screens() {
+        let footer = Footer {
+            bar: Bar::Wide,
+            model: "local · high".into(),
+            provider: "test".into(),
+            folder: "프로젝트/작업".into(),
+            context: None,
+            cost: None,
+        };
+        for cols in 0..=100 {
+            let lines = footer.banner(cols);
+            assert!(
+                lines.iter().all(|line| cells(line) <= cols),
+                "columns: {cols}"
+            );
+            assert_eq!(
+                lines.iter().any(|line| line.contains("▀██████▀")),
+                cols >= 33
+            );
+            if cols >= 33 {
+                let (start, _) = lines[1].split_once("CrabHand").unwrap();
+                assert_eq!(cells(start), 14);
+            }
+        }
     }
 
     #[test]

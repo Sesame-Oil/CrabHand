@@ -84,7 +84,15 @@ fn skill_and_command_precedence_obey_project_trust() {
 fn commands_do_not_shadow_session_controls_or_drop_the_end_of_a_file() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
-    for name in ["model", "fork", "status", "login", "mcp", "resume"] {
+    for name in [
+        "model",
+        "fork",
+        "status",
+        "login",
+        "mcp",
+        "auto-reset",
+        "resume",
+    ] {
         write(home, &format!("commands/{name}.md"), "unrelated");
         assert!(freehand_rs::commands::expand(home, home, false, &format!("/{name}")).is_none());
     }

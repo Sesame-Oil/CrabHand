@@ -93,10 +93,17 @@ function add(text, formatted = false) {
   log.append(formatted ? render(text) : pre(text));
   if (log.childElementCount > 256) log.firstElementChild.remove();
 }
+function draftLocked() {
+  return changingSession || sending || switchingProject || returningDraft;
+}
 function controls() {
   busy = Object.hasOwn(activeSessions, selected);
   steerable = activeSessions[selected]?.steerable === true;
-  const enabled = !(snapshotBusy || pendingFiles || changingSession || sending || switchingProject || returningDraft);
+  const locked = draftLocked();
+  const enabled = !(snapshotBusy || pendingFiles || locked);
+  task.readOnly = locked;
+  $('attachment').disabled = locked;
+  sessions.disabled = $('projects').disabled = locked || !!pendingFiles;
   const pending = activeSessions[selected]?.pending_model;
   $('send').disabled = !enabled || (busy && !pending && (!steerable || pictures.length > 0));
   $('send').textContent = pending ? 'Queue for next turn' : busy ? 'Send steering message' : 'Run';
@@ -162,7 +169,7 @@ async function auxiliary(id) {
   }
 }
 function fillSuggestion() {
-  if ($('suggestion').hidden || task.value) return false;
+  if (draftLocked() || $('suggestion').hidden || task.value) return false;
   task.value = $('suggestion').textContent;
   editedDraft();
   task.focus();
@@ -178,6 +185,7 @@ function mergeDraft(text, images = []) {
 }
 function renderAttachments() {
   attachmentList.replaceChildren(...pictures.map((file, i) => button((file.name || 'Image') + ' · Remove', () => {
+    if (draftLocked()) return;
     pictures.splice(i, 1); renderAttachments(); editedDraft(); controls();
   })));
 }
@@ -198,30 +206,36 @@ function renderHistory(messages, target) {
     return item;
   }));
 }
-async function switchSession(id, save = true) {
-  if (id === selected && save && !changingSession) return;
+async function switchSession(id, save = true, place = workspace) {
+  if (sending || returningDraft || changingSession || pendingFiles || (switchingProject && place === workspace)) return;
+  if (id === selected && place === workspace && save) return;
   clearTimeout(draftTimer);
-  const revision = ++draftRevision;
-  const previous = draftData();
-  const savePrevious = save && !changingSession;
+  draftRevision += 1;
   changingSession = true;
   $('suggestion').hidden = true;
   $('completion').hidden = true;
   completionVersion += 1;
-  selected = id;
-  saveView();
-  waitUntil = 0;
-  sessions.value = id;
   task.disabled = true;
   controls();
   try {
-    if (savePrevious) await remember(previous);
-    const data = await api('/api/draft?session=' + pathQuery(id));
-    if (revision !== draftRevision) return;
-    const backup = sessionStorage.getItem(draftBackupKey(id, workspace));
+    // Keep the old draft and its destination together until both sides of the handoff succeed.
+    if (save) await remember(draftData());
+    const data = await api('/api/draft?session=' + pathQuery(id), 'GET', undefined, place);
+    const backup = sessionStorage.getItem(draftBackupKey(id, place));
     if (backup) Object.assign(data, JSON.parse(backup));
+    if (workspace !== place) {
+      workspace = place;
+      activeSessions = {};
+      after = 0;
+      panel.hidden = true;
+      sessions.replaceChildren(new Option('New session', ''));
+    }
+    selected = id;
+    waitUntil = 0;
+    queueList.replaceChildren();
     task.value = data.text || '';
     pictures = Array.isArray(data.images) ? data.images : [];
+    saveView();
     if (backup) remember(draftData()).catch(e => { status.textContent = e.message; });
     renderAttachments();
     log.replaceChildren();
@@ -230,10 +244,13 @@ async function switchSession(id, save = true) {
     toolOutput = null;
     if (id) {
       const history = await api('/api/history?session=' + pathQuery(id));
-      if (revision === draftRevision) renderHistory(history.messages, log);
+      renderHistory(history.messages, log);
     }
   } finally {
-    if (revision === draftRevision) { changingSession = false; task.disabled = false; controls(); }
+    sessions.value = selected;
+    changingSession = false;
+    task.disabled = false;
+    controls();
   }
 }
 sessions.onchange = () => switchSession(sessions.value).catch(e => { status.textContent = e.message; });
@@ -305,7 +322,6 @@ async function returnQueuedDraft() {
   if (key === returnTried) return;
   returningDraft = true;
   controls();
-  task.readOnly = true;
   try {
     await window.freehandSaveDrafts();
     if (id !== selected || place !== workspace) return;
@@ -319,7 +335,6 @@ async function returnQueuedDraft() {
     returnTried = key;
     add(error.message);
   } finally {
-    task.readOnly = false;
     returningDraft = false;
     controls();
   }
@@ -346,10 +361,15 @@ async function poll() {
     for (const e of next.events) onEvent(e);
     const queued = (next.queued || []).filter(row => row.session === selected);
     queueList.replaceChildren(...queued.map(row => button('Remove queued: ' + (row.text.slice(0, 48) || 'Image'), async () => {
-      const draft = await api('/api/queue/remove', 'POST', { id: row.id });
-      task.value += (task.value ? '\n' : '') + draft.text;
-      pictures.push(...draft.images);
-      renderAttachments(); editedDraft(); controls();
+      if (draftLocked() || pendingFiles || selected !== row.session || workspace !== place) return;
+      returningDraft = true;
+      controls();
+      try {
+        const draft = await api('/api/queue/remove', 'POST', { id: row.id });
+        task.value += (task.value ? '\n' : '') + draft.text;
+        pictures.push(...draft.images);
+        renderAttachments(); editedDraft();
+      } finally { returningDraft = false; controls(); }
     })));
     controls();
     if (next.returned?.includes(selected)) await returnQueuedDraft();
@@ -392,8 +412,13 @@ async function stream() {
   } finally { setTimeout(stream, 1000); }
 }
 async function submit(pending, queued = false) {
-  if (sending || pendingFiles || changingSession || switchingProject || returningDraft) return;
+  if (draftLocked() || pendingFiles || snapshotBusy) return;
+  // Enter bypasses form button disabling. Steering cannot carry images; explicit queueing can.
+  if (!pending && !queued && $('send').disabled) return;
   sending = true;
+  completionVersion += 1;
+  $('completion').hidden = true;
+  $('suggestion').hidden = true;
   controls();
   try {
     const previous = selected;
@@ -469,6 +494,7 @@ task.onkeydown = e => {
   submit(false, e.ctrlKey || e.metaKey);
 };
 async function addFiles(files) {
+  if (draftLocked()) return;
   const revision = draftRevision;
   pendingFiles += 1;
   controls();
@@ -705,25 +731,19 @@ async function projects() {
   return data;
 }
 async function openWorkspace(path, save = true) {
-  if (switchingProject || sending || path === workspace) return;
-  const old = workspace;
+  if (draftLocked() || pendingFiles || path === workspace) return;
   switchingProject = true;
   controls();
   try {
-    clearTimeout(draftTimer);
-    if (save) await remember(draftData(), old);
-    workspace = path;
-    selected = '';
-    activeSessions = {};
-    after = 0;
-    busy = false;
-    panel.hidden = true;
-    sessions.replaceChildren(new Option('New session', ''));
-    await switchSession('', false);
+    await switchSession('', save, path);
     const available = await projects();
     const current = available.projects.find(row => row.path === (workspace || available.cwd));
     if (current) window.freehandDesktop?.rememberFolder(current.standalone ? null : current.path);
-  } finally { switchingProject = false; controls(); }
+  } finally {
+    $('projects').value = workspace;
+    switchingProject = false;
+    controls();
+  }
 }
 function editProject(action, path) {
   return api('/api/projects', 'POST', { action, path }, '');
@@ -1171,7 +1191,7 @@ function reviewFeedback(path, source, place) {
     const quote = source?.contains(selection?.anchorNode) && source.contains(selection?.focusNode)
       ? selection.toString().slice(0, 4000) : '';
     const note = window.prompt('Review feedback (adds to your draft without sending)');
-    if (!note?.trim() || place !== workspace) return;
+    if (!note?.trim() || place !== workspace || draftLocked()) return;
     const quoted = quote ? quote.split('\n').map(line => '> ' + line).join('\n') + '\n' : '';
     const reference = 'Review: ' + path + '\n' + quoted;
     task.setRangeText((task.value ? '\n\n' : '') + reference + note, task.value.length, task.value.length, 'end');

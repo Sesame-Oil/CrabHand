@@ -2094,6 +2094,56 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
     .unwrap()
     .error_for_status()
     .unwrap();
+    // The default workspace uses the server's original Web instance, even after a trust edit.
+    std::fs::create_dir_all(root.join(".freehand/skills/project-notes")).unwrap();
+    std::fs::write(
+        root.join(".freehand/skills/project-notes/SKILL.md"),
+        "Notes",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".freehand/commands")).unwrap();
+    std::fs::write(root.join(".freehand/commands/project-demo.md"), "Demo").unwrap();
+    for trusted in [true, false] {
+        send("trust", Some(json!({"trusted":trusted})), false)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let commands: Value = send("completions?q=%2Fproject-demo", None, false)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            commands["results"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("/project-demo")),
+            trusted
+        );
+        let tools: Value = send("tools", None, false)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            tools["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|skill| skill["name"] == "project-notes"),
+            trusted
+        );
+    }
     send("draft", Some(json!({"text":"worktree draft"})), true)
         .send()
         .await
@@ -2565,6 +2615,14 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
             "text/event-stream",
             &responses(message("follow-up reply")),
         );
+        let (mut conn, proposed) = next_turn();
+        assert_eq!(proposed["tools"], json!([]));
+        reply(
+            &mut conn,
+            "200 OK",
+            "text/event-stream",
+            &responses(message("Verify the change")),
+        );
         [first, next]
     });
     let mut master = -1;
@@ -2641,7 +2699,9 @@ cat 'sample image.png'
         false
     }
     let mut rendered = Vec::new();
-    let started = screen(&mut master, &mut rendered, b"Ask anything");
+    let started = screen(&mut master, &mut rendered, b"Ask anything")
+        && screen(&mut master, &mut rendered, "▀██████▀".as_bytes())
+        && screen(&mut master, &mut rendered, b"CrabHand  v");
     let shortcuts = started
         && master.write_all(b"?").is_ok()
         && screen(&mut master, &mut rendered, b"search history")
@@ -2693,6 +2753,11 @@ cat 'sample image.png'
         && screen(&mut master, &mut rendered, b"Worked for");
     rendered.clear();
     let found = answered
+        && master.write_all(b"/next\r").is_ok()
+        && screen(&mut master, &mut rendered, b"Verify the change")
+        && master.write_all(b"\t!").is_ok()
+        && screen(&mut master, &mut rendered, b"Verify the change!")
+        && master.write_all(b"\x03").is_ok()
         && master.write_all(b"\x06viewport").is_ok()
         && screen(&mut master, &mut rendered, b"Find conversation")
         && master.write_all(b"\x1b").is_ok();
@@ -2797,6 +2862,54 @@ fn interactive_export_uses_markdown_for_markdown_extensions_and_html_by_default(
     assert!(html.contains("Reply &lt;&amp;&gt;"));
 }
 
+#[cfg(unix)]
+#[test]
+fn terminal_auto_reset_shares_account_consent_with_cli_and_can_disable_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, r#"#!/bin/sh
+while read -r request; do
+    case "$request" in
+        *'"initialize"'*) echo '{"id":0,"result":{}}';;
+        *'"account/read"'*) echo '{"id":1,"result":{"account":{"type":"chatgpt"},"userId":"test-user"}}';;
+        *'"account/rateLimits/read"'*)
+            echo '{"id":2,"result":{"accountId":"test-workspace","rateLimitResetCredits":{"availableCount":0}}}';;
+    esac
+done
+"#).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = cmd(root)
+        .arg("--line")
+        .env("PATH", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/auto-reset on\n/auto-reset\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("0 available"));
+    let status = cmd(root)
+        .arg("auto-reset")
+        .env("PATH", root)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("auto-reset: on"));
+    let settings = std::fs::read_to_string(root.join("home/config.json")).unwrap();
+    assert!(!settings.contains("test-user") && !settings.contains("test-workspace"));
+    std::fs::remove_file(codex).unwrap();
+    let off = cmd(root).args(["auto-reset", "off"]).output().unwrap();
+    assert!(off.status.success());
+    assert!(String::from_utf8_lossy(&off.stdout).contains("auto-reset: off"));
+}
+
 #[test]
 fn a_custom_service_does_not_receive_the_providers_implicit_api_key() {
     let temp = tempfile::tempdir().unwrap();
@@ -2817,4 +2930,104 @@ fn a_custom_service_does_not_receive_the_providers_implicit_api_key() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--api-key-env"));
     task.join().unwrap();
+}
+
+#[test]
+fn next_prompt_is_optional_and_never_submits_itself_or_adds_a_user_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        [
+            "main reply",
+            "Try another test",
+            "!not a prompt",
+            "last reply",
+        ]
+        .map(|text| ("200 OK", "text/event-stream", responses(message(text))))
+        .into(),
+    );
+    let mut child = cmd(temp.path())
+        .args(["--line", "--api-base", &mock.url, "--auth", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/next status\n/next on\nfirst\n/next\n/next off\nsecond\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(stdout.contains("Next: Try another test"));
+    assert!(!stdout.contains("!not a prompt"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No next prompt available"));
+    let requests = mock.task.join().unwrap();
+    assert_eq!(requests[1]["tools"], json!([]));
+    assert!(requests[1]["input"].to_string().contains("main reply"));
+    assert!(
+        !requests[3]["input"]
+            .to_string()
+            .contains("Try another test")
+    );
+    assert_eq!(
+        requests[3]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["role"] == "user")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn line_mode_does_not_forward_unsent_images_into_another_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![("200 OK", "text/event-stream", responses(message("ok")))],
+    );
+    let mut child = cmd(root.path())
+        .args([
+            "--line",
+            "--api-base",
+            &mock.url,
+            "--auth",
+            "none",
+            "--image",
+            "absent.png",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/new\nnew message\n/exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("images detached"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
+    let calls = mock.task.join().unwrap();
+    let user = calls[0]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "user")
+        .unwrap();
+    let parts = user["content"].as_array().unwrap();
+    assert!(parts.iter().any(|part| {
+        part["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("new message"))
+    }));
+    assert!(!parts.iter().any(|part| part["type"] == "input_image"));
 }

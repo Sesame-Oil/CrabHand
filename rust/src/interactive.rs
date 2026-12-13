@@ -159,6 +159,79 @@ pub(crate) fn copy_choices(items: &[Value], arg: &str) -> Result<Vec<String>> {
     Ok(blocks)
 }
 
+/// Take only visible text; an auxiliary request must not replay tools, hidden instructions or images.
+pub fn follow_up(agent: &Agent) -> impl std::future::Future<Output = Result<String>> + 'static {
+    let session = &agent.session;
+    let home = session.home().to_owned();
+    let cfg = session.config.clone();
+    let http = agent.http.clone();
+    let store = agent.store.clone();
+    let id = session.info.id.clone();
+    let done = session.info.status == "done";
+    let mut recent: Vec<_> = session
+        .items
+        .iter()
+        .rev()
+        .filter_map(|item| {
+            let role = item["role"].as_str()?;
+            if !matches!(role, "user" | "assistant") {
+                return None;
+            }
+            let content = text(item);
+            let body = if role == "user" {
+                freehand_rs::instructions::user_text(&content)
+            } else {
+                &content
+            };
+            let body = body.trim();
+            if body.is_empty() || body.starts_with("[harness]") {
+                return None;
+            }
+            Some(json!({"role":role,"text":body.chars().take(2000).collect::<String>()}))
+        })
+        .take(6)
+        .collect();
+    recent.reverse();
+    async move {
+        ensure!(
+            done && !recent.is_empty(),
+            "Finish a turn before requesting the next prompt."
+        );
+        let history = freehand_rs::suggestion::prompt(&recent, "suggestion");
+        let suggestion = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            freehand_rs::suggestion::complete(
+                &home,
+                cfg,
+                &store,
+                &http,
+                "suggestion",
+                &history,
+                &id,
+            ),
+        )
+        .await??;
+        let suggestion: String = suggestion.chars().filter(|c| !c.is_control()).collect();
+        let suggestion = suggestion.trim();
+        ensure!(
+            !suggestion.is_empty() && !suggestion.starts_with(['!', '/']),
+            "No next prompt available."
+        );
+        Ok(suggestion.to_owned())
+    }
+}
+
+pub async fn show_next(agent: &Agent) {
+    let enabled = config::document(agent.session.home())
+        .is_ok_and(|cfg| cfg.get("next_question") == Some(&json!(true)));
+    if !enabled {
+        return;
+    }
+    if let Ok(suggestion) = follow_up(agent).await {
+        println!("Next: {suggestion}");
+    }
+}
+
 pub async fn command(
     agent: &mut Agent,
     input: &str,
@@ -169,6 +242,25 @@ pub async fn command(
     let cwd = agent.session.info.cwd.clone();
     let home = agent.session.home().to_owned();
     let message = match command {
+        "/next" => match arg {
+            "" => format!("Next: {}", follow_up(agent).await?),
+            "on" | "off" => {
+                config::edit_document(&home, |settings| {
+                    settings.insert("next_question".into(), json!(arg == "on"));
+                    Ok(())
+                })?;
+                format!("Next prompt: {arg}")
+            }
+            "status" => {
+                if config::document(&home)?.get("next_question") == Some(&json!(true)) {
+                    "Next prompt: on".into()
+                } else {
+                    "Next prompt: off".into()
+                }
+            }
+            _ => anyhow::bail!("Use /next [on|off|status]"),
+        },
+        "/auto-reset" => crate::codex_reset::command(&home, arg).await?,
         "/login" | "/logout" => crate::terminal_auth::command(agent, command, arg).await?,
         "/diff" => {
             let (all, path) = if arg == "all" {

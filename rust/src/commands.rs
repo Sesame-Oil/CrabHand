@@ -291,6 +291,8 @@ pub fn available(home: &Path, cwd: &Path, project: bool) -> BTreeMap<String, Sla
         "skills",
         "diff",
         "undo",
+        "auto-reset",
+        "next",
         "copy",
         "fork",
         "context",

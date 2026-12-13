@@ -133,6 +133,47 @@ pub(crate) async fn set_enabled(home: &Path, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn command(home: &Path, action: &str) -> Result<String> {
+    match action.trim() {
+        "on" => set_enabled(home, true).await?,
+        "off" => set_enabled(home, false).await?,
+        "" | "status" => (),
+        _ => anyhow::bail!("Use /auto-reset on, off or status."),
+    }
+    let Some(enrolled) = binding(home)? else {
+        return Ok(
+            "Codex auto-reset: off. Use /auto-reset on to spend earned reset credits \
+            in the last 5 minutes before they expire for the current Codex account and workspace."
+                .into(),
+        );
+    };
+    let mut message = String::from("Codex auto-reset: on · last 5 minutes before credit expiry");
+    if matches!(action.trim(), "" | "status") {
+        match inspect().await {
+            Ok((_, account, _)) if account != enrolled => {
+                message.push_str(" · paused: different Codex account or workspace");
+            }
+            Ok((_, _, limits)) => {
+                let now = session::now() as i64;
+                if let Some(info) = summary(&limits, now) {
+                    message.push_str(&format!(" · {} available", info["available"]));
+                    if let Some(expiry) = info["next_expiry"].as_i64() {
+                        message.push_str(&format!(" · next expires in {}s", expiry - now));
+                    }
+                } else {
+                    message.push_str(" · no reset credit details reported by Codex");
+                }
+            }
+            Err(error) => message.push_str(&format!(" · unable to verify account: {error}")),
+        }
+    }
+    if let Some(outcome) = state(home)["last"]["outcome"].as_str() {
+        message.push_str(&format!(" · last result: {outcome}"));
+    }
+    message.push_str(". Keep a terminal or web backend running. Use /auto-reset off to disable.");
+    Ok(message)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Outcome {
@@ -192,28 +233,123 @@ fn attempt_id(account: &str, credit: &str) -> String {
     session::fingerprint(&json!([account, credit])).expect("string pair is serializable")
 }
 
+fn five_hours(limits: &Value, now: i64) -> Option<(i64, f64)> {
+    let snapshot = limits["rateLimitsByLimitId"]
+        .get("codex")
+        .filter(|v| v.is_object())
+        .unwrap_or(&limits["rateLimits"]);
+    ["primary", "secondary"].into_iter().find_map(|name| {
+        let window = &snapshot[name];
+        let end = window["resetsAt"].as_i64()?;
+        let used = window["usedPercent"].as_f64()?;
+        (window["windowDurationMins"] == 300
+            && (0.0..=100.0).contains(&used)
+            && end > now
+            && end <= now + 300 * 60)
+            .then_some((end, 100.0 - used))
+    })
+}
+
+pub(crate) async fn watch_once(home: &Path) -> Result<String> {
+    let guard = session::private_file(&home.join("codex-reset-once.lock"), false)?;
+    guard
+        .try_lock_exclusive()
+        .context("A one-shot reset watcher is already running.")?;
+    let enrolled = binding(home)?.context("Enable auto-reset for your Codex account first.")?;
+    let mut current = inspect().await?;
+    let now = session::now() as i64;
+    ensure!(
+        current.1 == enrolled,
+        "The enrolled account or workspace changed."
+    );
+    let (end, left) = five_hours(&current.2, now).context("No active five-hour limit.")?;
+    let (_, credit) =
+        select(available(&current.2), now, |_| false).context("No available reset credit.")?;
+    let id = attempt_id(&enrolled, &credit);
+    let prior = Ledger::open(home)?;
+    ensure!(
+        !prior.attempts.contains_key(&id),
+        "The next credit was already submitted."
+    );
+    println!("Watching this five-hour window only · {left}% left · one reset at 5% or below.");
+    loop {
+        let now = session::now() as i64;
+        if now >= end || current.1 != enrolled || binding(home)?.as_deref() != Some(&enrolled) {
+            return Ok("Stopped: window ended or account setting changed.".into());
+        }
+        let ledger = Ledger::open(home)?;
+        if ledger.last != prior.last || ledger.attempts.contains_key(&id) {
+            return Ok("Stopped: reset already attempted.".into());
+        }
+        if let Some((window, remaining)) = five_hours(&current.2, now) {
+            if window != end {
+                return Ok("Stopped: five-hour window changed.".into());
+            }
+            if remaining <= 5.0 {
+                let Some((_, selected)) = select(available(&current.2), now, |c| c != credit)
+                else {
+                    return Ok("Stopped: selected credit no longer available.".into());
+                };
+                check_for(home, &enrolled, current, Some(&selected)).await?;
+                let ledger = Ledger::open(home)?;
+                let result = ledger.attempts.get(&id).and_then(|attempt| attempt.outcome);
+                return Ok(format!("One-shot reset finished: {result:?}"));
+            }
+        }
+        drop(current);
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if session::now() as i64 >= end || binding(home)?.as_deref() != Some(&enrolled) {
+                return Ok("Stopped: window ended or auto-reset disabled.".into());
+            }
+            if let Ok(inspection) = inspect().await {
+                current = inspection;
+                break;
+            }
+        }
+    }
+}
+
 async fn check(
     home: &Path,
     enrolled: &str,
     inspection: (Codex, String, Value),
 ) -> Result<Duration> {
+    check_for(home, enrolled, inspection, None).await
+}
+
+async fn check_for(
+    home: &Path,
+    enrolled: &str,
+    inspection: (Codex, String, Value),
+    once: Option<&str>,
+) -> Result<Duration> {
     let (mut codex, account, limits) = inspection;
     if account != enrolled || binding(home)?.as_deref() != Some(enrolled) {
         return Ok(POLL);
     }
+    let lock = session::private_file(&home.join("codex-reset-submission.lock"), false)?;
+    lock.try_lock_exclusive()
+        .context("Codex reset already in progress")?;
     let mut ledger = Ledger::open(home)?;
     let now = session::now() as i64;
     let Some((expires, credit)) = select(available(&limits), now, |id| {
-        ledger
-            .attempts
-            .get(&attempt_id(&account, id))
-            .is_some_and(|row| row.outcome.is_some())
+        once.is_some_and(|wanted| wanted != id)
+            || ledger
+                .attempts
+                .get(&attempt_id(&account, id))
+                .is_some_and(|row| row.outcome.is_some())
     }) else {
         return Ok(POLL);
     };
     let wait = expires - now - LEAD_S;
     // Poll for account or credit changes, but wake sooner if the redemption window is about to open.
-    if wait > 0 {
+    if once.is_some() {
+        ensure!(
+            five_hours(&limits, now).is_some_and(|(_, left)| left <= 5.0),
+            "Not at 5% remaining"
+        );
+    } else if wait > 0 {
         return Ok(POLL.min(Duration::from_secs(wait as u64)));
     }
     ledger.attempts.retain(|_, row| row.expires > now);
@@ -351,6 +487,34 @@ mod tests {
         assert_eq!(
             summary(&value, 100),
             Some(json!({"available":1,"next_expiry":null}))
+        );
+    }
+
+    #[tokio::test]
+    async fn one_shot_uses_only_the_specified_credit_and_the_five_hour_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let now = session::now() as i64;
+        let enrolled = identity(&account("user-a"), &limits(now + 600)).unwrap();
+        config::edit_document(home, |data| {
+            data.insert(SETTING.into(), json!(enrolled));
+            Ok(())
+        })
+        .unwrap();
+        for used in [94, 95, 100] {
+            let mut test = fake(home, now + 800, "user-a", "reset").await;
+            test.2["rateLimits"] = json!({
+                "primary":{"windowDurationMins":10080,"usedPercent":100,"resetsAt":now+300},
+                "secondary":{"windowDurationMins":300,"usedPercent":used,"resetsAt":now+300}});
+            let result = check_for(home, &enrolled, test, Some("credit-a")).await;
+            assert_eq!(result.is_err(), used < 95);
+        }
+        assert_eq!(
+            rpc_log(home)
+                .iter()
+                .filter(|row| row["method"] == REDEEM)
+                .count(),
+            1
         );
     }
 

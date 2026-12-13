@@ -69,7 +69,7 @@ pub async fn command(agent: &mut Agent, name: &str, arg: &str) -> Result<String>
             if current {
                 "Sign in"
             } else {
-                "Set up Freehand"
+                "Set up CrabHand"
             },
             &labels,
         )?

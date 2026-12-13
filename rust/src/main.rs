@@ -113,6 +113,11 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Use earned Codex reset credits automatically in the last five minutes before expiry.
+    AutoReset {
+        #[arg(default_value = "status", value_parser = ["status", "on", "off", "watch-once"])]
+        action: String,
+    },
     /// Sign in with ChatGPT, save an API key, or configure Google Vertex AI.
     Login {
         #[arg(value_name = "SERVICE", default_value = "chatgpt")]
@@ -798,6 +803,12 @@ async fn run(args: Args) -> Result<ExitCode> {
     let http = auth::client()?;
     let store = Store::new(&home, http.clone());
     match args.command {
+        Some(Action::AutoReset { action }) if action == "watch-once" => {
+            println!("{}", codex_reset::watch_once(&home).await?);
+        }
+        Some(Action::AutoReset { action }) => {
+            println!("{}", codex_reset::command(&home, &action).await?)
+        }
         Some(Action::Login {
             service,
             key_env,
@@ -1309,13 +1320,13 @@ async fn run(args: Args) -> Result<ExitCode> {
                 terminal::run(home, agent, args.image, args.initial, &overrides).await?;
             } else {
                 eprintln!(
-                    "Freehand Rust · {} · {} · /exit to leave",
+                    "CrabHand · {} · {} · /exit to leave",
                     agent.session.info.cwd.display(),
                     agent.session.config.model
                 );
                 if !args.trust_project
                     && !agent.session.config.trusted
-                    && cwd.join("AGENTS.md").is_file()
+                    && agent.session.info.cwd.join("AGENTS.md").is_file()
                 {
                     eprintln!(
                         "Project instructions are disabled. Use --trust-project to include them in a new session."
@@ -1329,6 +1340,7 @@ async fn run(args: Args) -> Result<ExitCode> {
                     interactive::include_images(&agent.session.info.cwd, &initial, &mut images);
                     let initial = expand(&home, &agent, &initial);
                     send_turn(&mut agent, Some((&initial, &images)), false, true).await?;
+                    interactive::show_next(&agent).await;
                     images.clear();
                 }
                 while let Some(input) = line("› ")? {
@@ -1370,8 +1382,15 @@ async fn run(args: Args) -> Result<ExitCode> {
                         }
                         _ => {}
                     }
+                    let previous = agent.session.info.id.clone();
                     match interactive::command(&mut agent, &input, &overrides).await {
                         Ok(Some(response)) => {
+                            if previous != agent.session.info.id && !images.is_empty() {
+                                images.clear();
+                                eprintln!(
+                                    "Session changed. Previous images detached; attach them again to send here."
+                                );
+                            }
                             println!("{response}");
                             continue;
                         }
@@ -1387,8 +1406,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                     }
                     let input = expand(&home, &agent, &input);
                     let message = (!retry).then_some((input.as_str(), images.as_slice()));
-                    if let Err(error) = send_turn(&mut agent, message, false, true).await {
-                        eprintln!("Error: {error:#}");
+                    match send_turn(&mut agent, message, false, true).await {
+                        Ok(_) => interactive::show_next(&agent).await,
+                        Err(error) => eprintln!("Error: {error:#}"),
                     }
                     images.clear();
                 }

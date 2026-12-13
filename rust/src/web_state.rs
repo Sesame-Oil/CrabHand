@@ -464,6 +464,13 @@ pub(super) async fn mark_read(
     })())
 }
 
+// The default workspace outlives trust edits. Use the startup flag only when there is no saved decision.
+fn project_commands_allowed(web: &Web) -> bool {
+    config::project_trust(&web.home, &web.cwd)
+        .map(|decision| decision.unwrap_or(web.cfg.trusted))
+        .unwrap_or(false)
+}
+
 pub(super) async fn completions(
     Workspace(web): Workspace,
     headers: HeaderMap,
@@ -473,7 +480,7 @@ pub(super) async fn completions(
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
     let list: Vec<_> = if let Some(prefix) = query.q.strip_prefix('/') {
-        freehand_rs::commands::available(&web.home, &web.cwd, web.cfg.trusted)
+        freehand_rs::commands::available(&web.home, &web.cwd, project_commands_allowed(&web))
             .into_keys()
             .filter(|command| command.starts_with(prefix))
             .take(12)
@@ -1911,7 +1918,8 @@ pub(super) async fn tools(
         }
         let servers = freehand_rs::mcp::servers(&web.home)?;
         let names: Vec<_> = servers.into_iter().map(|(name, spec)| json!({"name":name,"kind":if spec.url.is_some(){"http"}else{"stdio"}})).collect();
-        let skills: Vec<_> = freehand_rs::commands::skills(&web.home, &web.cwd, web.cfg.trusted).iter()
+        let trusted = project_commands_allowed(&web);
+        let skills: Vec<_> = freehand_rs::commands::skills(&web.home, &web.cwd, trusted).iter()
             .map(|skill| json!({"name":skill.name,"description":skill.description,"path":skill.path,
                 "personal":skill.path.starts_with(web.home.join("skills"))})).collect();
         Ok(json!({"servers":names,"skills":skills}))

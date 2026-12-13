@@ -16,6 +16,7 @@ type Discovery = (Value, Result<Vec<String>>);
 struct Entry {
     cached: Option<(Instant, Vec<String>)>,
     loading: bool,
+    manual: Vec<String>,
 }
 
 pub(super) struct ModelCache {
@@ -68,6 +69,24 @@ impl ModelCache {
         entry
     }
 
+    pub(super) fn remember(&mut self, cfg: &Config) {
+        let entry = self.entries.entry(connections::identity(cfg)).or_default();
+        if !entry.manual.contains(&cfg.model) {
+            entry.manual.push(cfg.model.clone());
+        }
+    }
+
+    fn with_manual(&self, key: &Value, mut choices: Vec<String>) -> Vec<String> {
+        if let Some(entry) = self.entries.get(key) {
+            for name in &entry.manual {
+                if !choices.contains(name) {
+                    choices.push(name.clone());
+                }
+            }
+        }
+        choices
+    }
+
     pub(super) fn warm(&mut self, cfg: &Config) {
         if connections::saved_models(&self.home, cfg).is_none() {
             self.request(cfg, &connections::identity(cfg));
@@ -76,7 +95,7 @@ impl ModelCache {
 
     pub(super) fn refresh(&mut self, picker: &mut Picker, cfg: &Config, view: &mut View) {
         if let Some(saved) = connections::saved_models(&self.home, cfg) {
-            picker.choices = saved;
+            picker.choices = self.with_manual(&connections::identity(cfg), saved);
             picker.loading = None;
             picker.index = 0;
             picker.update(view);
@@ -92,13 +111,18 @@ impl ModelCache {
     pub(super) fn picker(&mut self, cfg: &Config, view: &mut View) -> Picker {
         // Settings edits take effect even if discovery completed just before the edit.
         if let Some(saved) = connections::saved_models(&self.home, cfg) {
-            return Picker::open(PickerKind::Model, saved, view);
+            return Picker::open(
+                PickerKind::Model,
+                self.with_manual(&connections::identity(cfg), saved),
+                view,
+            );
         }
         let key = connections::identity(cfg);
         if let Some((_, choices)) = &self.request(cfg, &key).cached {
-            return Picker::open(PickerKind::Model, choices.clone(), view);
+            let choices = choices.clone();
+            return Picker::open(PickerKind::Model, self.with_manual(&key, choices), view);
         }
-        let mut picker = Picker::open(PickerKind::Model, Vec::new(), view);
+        let mut picker = Picker::open(PickerKind::Model, self.with_manual(&key, Vec::new()), view);
         picker.loading = Some(key);
         picker.update(view);
         picker
@@ -128,10 +152,11 @@ impl ModelCache {
             return;
         }
         picker.loading = None;
-        picker.choices = result.unwrap_or_else(|error| {
+        let choices = result.unwrap_or_else(|error| {
             view.styled(&error.to_string(), Tone::Info);
             models::choices(&self.home, cfg)
         });
+        picker.choices = self.with_manual(&key, choices);
         picker.update(view);
     }
 }

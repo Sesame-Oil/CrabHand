@@ -178,7 +178,25 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not
   polled. Disable with `--no-auto-resume` or `"auto_resume_usage_limit": false` in the settings.
 
+### Next prompt
+
+`/next` asks the current model for an optional follow-up after a completed turn. `/next on` enables automatic
+suggestions (off by default, shared with web); `/next off` disables them and `/next status` shows the setting.
+The full-screen terminal displays a suggestion only in an empty composer. Press Tab or → to edit it, Esc to
+dismiss it, or just type a different prompt. Only Enter sends your draft. Line mode prints `Next:` instead.
+A suggestion uses a separate, potentially billable model call without tools and is not added to the transcript.
+
 ### Earned Codex reset credits
+
+In the terminal, `/auto-reset on` opts in for the current Codex account and workspace. `/auto-reset` shows
+status and `/auto-reset off` revokes consent without needing a working Codex login. From a shell, use
+`crabhand auto-reset on`, `crabhand auto-reset status` or `crabhand auto-reset off`. These use the same
+account setting as the web workbench and do not start a separate background service.
+
+With auto-reset on, `crabhand auto-reset watch-once` runs in the foreground. Every 10 seconds it checks
+this account’s current five-hour window. At 5% remaining or below it submits at most one reset using the
+earliest-expiring credit selected at startup. It stops on a window or account change, a prior reset or
+withdrawal of consent. Stop this watcher with Ctrl+C; the separate expiry setting remains unchanged.
 
 In the browser workbench, go to **Usage → ChatGPT plan limits** to see the earned reset credits reported by
 Codex. Automatic redemption is off by default. Turn it on and confirm to let CrabHand use an eligible credit
@@ -212,6 +230,7 @@ locally, but not API credentials. Protect the Freehand home and do not share tra
 
 ```sh
 cargo test --locked --manifest-path rust/Cargo.toml
+node --test rust/tests/web_drafts.mjs  # optional browser state checks; no npm install needed
 cargo clippy --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
 ```
 
