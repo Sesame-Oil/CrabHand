@@ -12,7 +12,7 @@ fn sdk_adapter_preserves_editable_history_and_leaves_tools_to_rust() {
     fs::write(&adapter, r#"#!/bin/bash
 set -eu
 [[ $* == '-I -u -m freehand.copilot_bridge' ]]
-[[ ! -v COPILOT_PROVIDER_TYPE && ! -v COPILOT_API_URL ]]
+[[ -z ${COPILOT_PROVIDER_TYPE+x} && -z ${COPILOT_API_URL+x} ]]
 read -r input
 if [[ $input == *'"operation":"models"'* ]]; then
   echo '{"result":{"models":[{"slug":"offline-model"}]}}'

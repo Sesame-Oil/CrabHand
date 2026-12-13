@@ -155,18 +155,21 @@ pub fn fit_effort(home: &Path, cfg: &mut Config) {
     }
 }
 
+static WINDOWS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("context-windows.json"))
+        .expect("bundled context windows are valid")
+});
+
 pub fn context_window(home: &Path, model: &str) -> Option<usize> {
     let cache = cached(home);
     let base = usage::base_model(model);
-    [
-        &cache["models"][model],
-        &cache["models"][&base],
-        &BUNDLED["models"][model],
-        &BUNDLED["models"][&base],
-    ]
-    .into_iter()
-    .find_map(|row| window(&row["context_window"]))
-    .or_else(|| (base.starts_with("gpt-6.") || base.starts_with("gpt-5.6")).then_some(1_050_000))
+    // A provider's live limit belongs to the exact ID, never to another provider's alias.
+    window(&cache["models"][model]["context_window"])
+        .or_else(|| window(&WINDOWS[model]))
+        .or_else(|| window(&WINDOWS[&base]))
+        .or_else(|| window(&WINDOWS[base.to_lowercase()]))
+        .or_else(|| window(&BUNDLED["models"][model]["context_window"]))
+        .or_else(|| window(&BUNDLED["models"][&base]["context_window"]))
 }
 
 /// Prepare a selection without changing the session that owns the current turn.
@@ -178,7 +181,10 @@ pub fn selection(
 ) -> Result<Config> {
     if let Some(model) = model {
         let model = model.trim();
-        ensure!(!model.is_empty() && model.len() <= 256, "invalid model name");
+        ensure!(
+            !model.is_empty() && model.len() <= 256,
+            "invalid model name"
+        );
         cfg.set_model(model.into());
     }
     if cfg.context_window.is_none() {

@@ -329,7 +329,9 @@ fn turn_update(event: &Value, tool: &mut Option<String>, streamed: &mut String) 
 }
 
 fn tool_result(tid: &str, result: &str) -> Value {
-    let status = if result.lines().last() == Some("[exit 0]") {
+    let status = if result.lines().last().is_some_and(|line| {
+        line == "[exit 0]" || (line.starts_with("[exit 0 · ") && line.ends_with("s]"))
+    }) {
         "completed"
     } else {
         "failed"

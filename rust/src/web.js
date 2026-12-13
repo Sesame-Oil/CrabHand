@@ -288,7 +288,7 @@ function onEvent(e) {
   if (e.type === 'tool_output' && toolOutput && toolOutput.textContent.length < 64000) toolOutput.append(e.text);
   if (e.type === 'tool_end' && toolOutput) {
     toolOutput.textContent = e.result;
-    if (!e.result.endsWith('[exit 0]')) toolOutput.parentElement.open = true;
+    if (!/\[exit 0(?: · \d+\.\d+s)?\]$/.test(e.result)) toolOutput.parentElement.open = true;
     toolOutput = null;
   }
   if (e.type === 'retry') { waitUntil = e.retry_at; add(e.reason + ' · Retrying in ' + Math.ceil(e.wait_s) + 's'); }
@@ -555,8 +555,9 @@ async function search(trash) {
       const item = document.createElement('li');
       item.append(button(row.title || row.id, async () => {
         if (trash) await sessionAction('restore', { session: row.id });
-        await switchSession(row.id);
-      }));
+        else if (row.workspace !== workspace) await openWorkspace(row.workspace);
+        if (workspace === row.workspace) await switchSession(row.id);
+      }), ' · ' + row.project);
       if (trash) item.append(button('Permanently delete…', async () => {
         const title = window.prompt('Type the session ID to permanently delete: ' + row.id);
         if (title === null) return;

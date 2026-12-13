@@ -206,24 +206,33 @@ pub fn saved_models(home: &Path, cfg: &Config) -> Option<Vec<String>> {
 }
 
 // Check under the settings lock: a resumed session may predate a profile or endpoint change.
-pub(crate) fn remember_model(home: &Path, cfg: &Config) -> Result<()> {
+pub(crate) fn remember_choice(home: &Path, cfg: &Config, model: bool, effort: bool) -> Result<()> {
     config::edit_document_if(home, |document| {
         let (active, profiles) = profiles(document);
         let current = profile_config(&profiles[&active], &active, cfg.trusted)?;
         if identity(cfg) != identity(&current) {
             return Ok(false);
         }
-        document.insert("model".into(), json!(cfg.model));
-        if let Some(settings) = document
-            .get_mut("connections")
-            .and_then(|rows| rows.get_mut(&active))
-            .and_then(|profile| profile.get_mut("config"))
-            .and_then(Value::as_object_mut)
-        {
-            settings.insert("model".into(), json!(cfg.model));
+        if model {
+            document.insert("model".into(), json!(cfg.model));
+        }
+        if effort {
+            document.insert("reasoning_effort".into(), json!(cfg.reasoning_effort));
         }
         Ok(true)
     })
+}
+
+pub(crate) fn sync_active(data: &mut Map<String, Value>) {
+    let id = active_id(data).to_owned();
+    let config = flat(data);
+    if let Some(profile) = data
+        .get_mut("connections")
+        .and_then(|rows| rows.get_mut(&id))
+        .and_then(Value::as_object_mut)
+    {
+        profile.insert("config".into(), Value::Object(config));
+    }
 }
 
 pub fn change(home: &Path, input: Change) -> Result<String> {
@@ -260,6 +269,15 @@ pub fn change(home: &Path, input: Change) -> Result<String> {
                     .context("enter a connection name")?;
                 let mut cfg = input.config.context("enter connection settings")?;
                 ensure!(
+                    serde_json::to_vec(&cfg)?.len() <= 100_000,
+                    "connection settings are too large"
+                );
+                ensure!(
+                    cfg.get("provider").and_then(Value::as_str) != Some("anthropic")
+                        || cfg.get("auth").and_then(Value::as_str) != Some("none"),
+                    "Anthropic Messages requires an API key"
+                );
+                ensure!(
                     cfg.keys().all(|key| KEYS.contains(&key.as_str())),
                     "unknown connection setting"
                 );
@@ -271,7 +289,7 @@ pub fn change(home: &Path, input: Change) -> Result<String> {
                         Some("google" | "chatgpt" | "none")
                     )
                     && cfg.get("provider").and_then(Value::as_str) != Some("copilot")
-                    && id != "current"
+                    && (id != "current" || cfg.contains_key("api_base"))
                 {
                     cfg.insert(
                         "api_key_env".into(),

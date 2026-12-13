@@ -257,6 +257,7 @@ pub fn available(home: &Path, cwd: &Path, project: bool) -> BTreeMap<String, Sla
             let Some(text) = prefix(&path, 80_000) else {
                 continue;
             };
+            let text: String = text.chars().take(20_000).collect();
             let meta = front_matter(&text);
             let about = meta
                 .get("description")
@@ -282,7 +283,35 @@ pub fn available(home: &Path, cwd: &Path, project: bool) -> BTreeMap<String, Sla
             );
         }
     }
-    for name in ["help", "exit", "quit", "retry", "skills", "diff", "undo"] {
+    for name in [
+        "help",
+        "exit",
+        "quit",
+        "retry",
+        "skills",
+        "diff",
+        "undo",
+        "copy",
+        "fork",
+        "context",
+        "thinking",
+        "export",
+        "rewind",
+        "new",
+        "resume",
+        "rename",
+        "status",
+        "model",
+        "effort",
+        "usage",
+        "connection",
+        "login",
+        "logout",
+        "mcp",
+        "theme",
+        "vim",
+        "mouse",
+    ] {
         found.remove(name);
     }
     found
@@ -302,7 +331,12 @@ pub fn expand(home: &Path, cwd: &Path, project: bool, text: &str) -> Option<Stri
             "Use the `{name}` skill: read {} first and follow it.\n\n$ARGUMENTS",
             path.display()
         ),
-        Body::File(path) => split_front_matter(&prefix(&path, 262_144)?).1.to_owned(),
+        Body::File(path) if path.is_file() => {
+            split_front_matter(&String::from_utf8_lossy(&fs::read(path).ok()?))
+                .1
+                .to_owned()
+        }
+        Body::File(_) => return None,
     };
     let expanded = if body.contains("$ARGUMENTS") {
         body.replace("$ARGUMENTS", args)

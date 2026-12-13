@@ -21,6 +21,34 @@ pub struct Agent {
     pub http: Client,
 }
 
+fn first_title(text: &str) -> String {
+    let line = text.trim().lines().next().unwrap_or_default();
+    if line.chars().nth(80).is_none() {
+        return line.to_owned();
+    }
+    let mut short: String = line.chars().take(79).collect();
+    if let Some(index) = short
+        .rfind(' ')
+        .filter(|i| short[..*i].chars().count() > 40)
+    {
+        short.truncate(index);
+    }
+    format!("{}…", short.trim_end_matches([' ', ',', ';', ':', '-']))
+}
+
+#[test]
+fn fallback_title_is_a_single_line_with_a_word_or_unicode_boundary() {
+    assert_eq!(first_title(" 안녕\nworld"), "안녕");
+    assert_eq!(
+        first_title(&"가".repeat(81)),
+        format!("{}…", "가".repeat(79))
+    );
+    assert_eq!(
+        first_title(&format!("{}: {}", "a".repeat(55), "b".repeat(60))),
+        format!("{}…", "a".repeat(55))
+    );
+}
+
 fn delta_event(delta: Delta<'_>) -> Value {
     match delta {
         Delta::Text(text) => json!({"type":"text_delta","text":text}),
@@ -144,6 +172,46 @@ impl Drop for TurnSnapshot {
     }
 }
 
+fn content_schema_error(message: &str) -> bool {
+    if ![
+        "missing field",
+        "invalid type",
+        "unknown variant",
+        "unknown field",
+    ]
+    .iter()
+    .any(|diagnostic| message.contains(diagnostic))
+    {
+        return false;
+    }
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"._[]".contains(c))
+        .any(|field| {
+            let Some(path) = field
+                .strip_prefix("messages")
+                .or_else(|| field.strip_prefix("input"))
+            else {
+                return false;
+            };
+            let path = path.strip_suffix(".content").unwrap_or(path);
+            path.strip_prefix('.')
+                .or_else(|| path.strip_prefix('[')?.strip_suffix(']'))
+                .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+#[test]
+fn schema_rejection_is_specific_to_message_content() {
+    assert!(content_schema_error(
+        "messages[4]: unknown variant `unsupported_attachment`"
+    ));
+    assert!(content_schema_error("input.0.content: missing field `url`"));
+    assert!(!content_schema_error(
+        "messages[0].tools: unknown field `name`"
+    ));
+    assert!(!content_schema_error("input[0]: too long"));
+}
+
 impl Agent {
     pub fn shell_note(command: &str, result: &str) -> String {
         format!("[harness] The user ran this shell command:\n{command}\n\n{result}")
@@ -258,7 +326,7 @@ impl Agent {
             }
             self.session.items.push(user);
             if self.session.info.title.is_none() {
-                self.session.info.title = Some(text.chars().take(100).collect());
+                self.session.info.title = Some(first_title(text));
             }
         } else if !self.session.info.unfinished {
             bail!("this session has no unfinished turn");
@@ -304,13 +372,42 @@ impl Agent {
                 Err(error) => event(json!({"type":"snapshot_error","message":error.to_string()})),
             }
         }
+        let mut partial = String::new();
+        let mut stopped = false;
+        let mut relay = |item: Value| {
+            match item["type"].as_str() {
+                Some("text_delta") => partial.push_str(item["text"].as_str().unwrap_or_default()),
+                Some("model_call" | "retry" | "text" | "tool_start") => partial.clear(),
+                _ => (),
+            }
+            event(item);
+        };
         let result = tokio::select! {
-            result = self.turn(&mut event, &mut snapshot, &mut steering) => result,
+            result = self.turn(&mut relay, &mut snapshot, &mut steering) => result,
             interrupted = cancelled => match interrupted {
-                Ok(()) => Err(anyhow::anyhow!("interrupted by user")),
+                Ok(()) => {
+                    stopped = true;
+                    Err(anyhow::anyhow!("interrupted by user"))
+                }
                 Err(error) => Err(error),
             },
         };
+        if stopped && !partial.trim().is_empty() {
+            let text = partial.trim();
+            let reply = match cfg.provider {
+                crate::config::Provider::OpenaiResponses => {
+                    json!({"type":"message", "role":"assistant",
+                    "content":[{"type":"output_text","text":text}]})
+                }
+                crate::config::Provider::Anthropic => json!({"role":"assistant",
+                    "content":[{"type":"text","text":text}]}),
+                _ => json!({"role":"assistant", "content":text}),
+            };
+            if let Some(previous) = &mut self.session.transcript_backup {
+                previous.push(reply.clone());
+            }
+            self.session.items.push(reply);
+        }
         steering.close();
         snapshot.wait(&mut event).await;
         if let Some(snapshot) = snapshot.pending.take() {
@@ -340,6 +437,8 @@ impl Agent {
         let cost_limit = result.as_ref().is_err_and(|e| e.is::<CostLimit>());
         self.session.info.status = if result.is_ok() {
             "done"
+        } else if stopped {
+            "interrupted"
         } else if usage_limit {
             "stopped_usage_limit"
         } else if context_full {
@@ -390,7 +489,8 @@ impl Agent {
             .progress_updates
             .unwrap_or(false)
             .then(progress::Reminder::new);
-        for _ in 0..cfg.max_turns {
+        let max_turns = cfg.max_turns.unwrap_or(usize::MAX);
+        for _ in 0..max_turns {
             self.observe_edit("before the call", event)?;
             self.check_cost()?;
             if !compacted_for_overflow {
@@ -523,7 +623,7 @@ impl Agent {
                 }
             }
         }
-        bail!("max_turns={} reached", cfg.max_turns)
+        bail!("max_turns={max_turns} reached")
     }
 
     fn check_cost(&self) -> Result<()> {
@@ -554,15 +654,26 @@ impl Agent {
         }
         let message = error.body.to_string().to_ascii_lowercase();
         let before = self.session.items.len();
-        let (kind, reason) = if [
-            "transcript",
-            "tool_call",
-            "tool use",
-            "tool_result",
-            "invalid message",
-        ]
-        .iter()
-        .any(|key| message.contains(key))
+        let content_error = error.status == 422 && content_schema_error(&message);
+        let image_rejected = message.contains("invalid_image")
+            || message.contains("invalid image")
+            || message.contains("input_image image_url normalization error")
+            || (message.contains("image data")
+                && (message.contains("decode") || message.contains("invalid")))
+            || (error.status != 200
+                && message
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| matches!(word, "image" | "vision" | "multimodal")));
+        let (kind, reason) = if (content_error
+            || [
+                "transcript",
+                "tool_call",
+                "tool use",
+                "tool_result",
+                "invalid message",
+            ]
+            .iter()
+            .any(|key| message.contains(key)))
             && self.session.transcript_backup.is_some()
         {
             self.session.items = self
@@ -575,11 +686,7 @@ impl Agent {
                 "transcript_revert",
                 "the provider rejected an edited transcript; restored the last accepted history",
             )
-        } else if ["image", "vision", "multimodal"]
-            .iter()
-            .any(|key| message.contains(key))
-            && provider::strip_images(&mut self.session.items)
-        {
+        } else if image_rejected && provider::strip_images(&mut self.session.items) {
             (
                 "image_strip",
                 "the provider rejected an attachment; removed image parts",
@@ -778,7 +885,11 @@ impl Agent {
             };
             let transport = if !steering.http_only && steering.rx.is_some() {
                 match provider::ws::send(&cfg, &credential, &body, steering, &mut relay).await {
-                    Err(error) if !error.is::<ApiError>() && !error.is::<Refusal>() => {
+                    Err(error)
+                        if !error.is::<ApiError>()
+                            && !error.is::<Refusal>()
+                            && !error.is::<StreamInterrupted>() =>
+                    {
                         steering.http_only = true;
                         event(
                             json!({"type":"transport_fallback","reason":"WebSocket unavailable; continuing over HTTP"}),
@@ -831,6 +942,14 @@ impl Agent {
             {
                 without_stream_options = true;
                 continue;
+            }
+            if api.is_some_and(|e| e.status == 401)
+                && credential.kind == Kind::None
+                && cfg.api_key_env.is_empty()
+            {
+                bail!(
+                    "HTTP 401: the server asked for an API key and none was sent. Name one with --api-key-env."
+                );
             }
             if api.is_some_and(|e| e.status == 401)
                 && matches!(credential.kind, Kind::Chatgpt | Kind::Google)
@@ -1078,6 +1197,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_keeps_only_visible_reply_text_and_holds_the_lock_until_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = Router::new().route("/v1/responses", post(|| async {
+            use futures_util::{StreamExt, stream};
+            let data = concat!(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"summary\"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n"
+            );
+            let stream = stream::iter([Ok::<_, std::io::Error>(data)]).chain(stream::pending());
+            ([("content-type", "text/event-stream")], axum::body::Body::from_stream(stream))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = Config::new(
+            Settings {
+                api_base: Some(base),
+                snapshots: Some(false),
+                ..Settings::default()
+            },
+            Settings::default(),
+            false,
+        )
+        .unwrap();
+        let http = Client::builder().no_proxy().build().unwrap();
+        let session = Session::create(home.path(), home.path().into(), config).unwrap();
+        let id = session.info.id.clone();
+        let dir = session.dir.clone();
+        let mut agent = Agent {
+            session,
+            store: Store::new(home.path(), http.clone()),
+            http,
+        };
+        let stop = tokio::sync::Notify::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            agent.run_with_cancel(
+                Some(("test", &[])),
+                |event| {
+                    if event["type"] == "text_delta" {
+                        assert!(crate::session::lock(&dir).is_err());
+                        stop.notify_one();
+                    }
+                },
+                async {
+                    stop.notified().await;
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted by user");
+        assert!(crate::session::lock(&dir).is_err());
+        drop(agent);
+        let stored = crate::session::find(home.path(), home.path(), Some(&id)).unwrap();
+        let reopened = Session::open(home.path(), stored).unwrap();
+        assert_eq!(reopened.items.len(), 2);
+        assert_eq!(reopened.items[1]["content"][0]["text"], "visible");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn plan_limit_can_be_cancelled_and_does_not_wait_if_disabled_or_over_budget() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
@@ -1099,7 +1282,7 @@ mod tests {
             .with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         for (auto_resume, budget, expected_status) in [
-            (true, None, "error"),
+            (true, None, "interrupted"),
             (false, None, "stopped_usage_limit"),
             (true, Some(59.0), "stopped_usage_limit"),
         ] {
@@ -1147,8 +1330,8 @@ mod tests {
             .expect("usage limit test timed out")
             .unwrap_err();
             assert_eq!(requests.load(Ordering::Relaxed), 1);
-            assert_eq!(waits, usize::from(expected_status == "error"));
-            if expected_status == "error" {
+            assert_eq!(waits, usize::from(expected_status == "interrupted"));
+            if expected_status == "interrupted" {
                 assert_eq!(result.to_string(), "interrupted by user");
             } else {
                 assert!(

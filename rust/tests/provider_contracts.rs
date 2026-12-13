@@ -247,3 +247,77 @@ fn mistral_uses_matching_tool_ids_and_bridges_tool_to_user_turns() {
     assert_eq!(messages[4], json!({"role":"assistant","content":"Done."}));
     assert_eq!(messages[5]["role"], "user");
 }
+
+#[test]
+fn implicit_keys_are_scoped_to_provider_origins_including_address_overrides() {
+    for (provider, own, key) in [
+        (
+            Provider::Anthropic,
+            "https://api.anthropic.com/",
+            "ANTHROPIC_API_KEY",
+        ),
+        (
+            Provider::OpenaiResponses,
+            "https://api.openai.com/v1/",
+            "OPENAI_API_KEY",
+        ),
+        (Provider::OpenaiChat, "https://api.openai.com/v1/", ""),
+    ] {
+        let cfg = config(provider, own, "local", None);
+        assert_eq!(cfg.api_key_env, key);
+        let gateway = "https://gateway.example/v1";
+        let target = Settings {
+            api_base: Some(gateway.into()),
+            ..Settings::default()
+        };
+        assert!(
+            cfg.with_overrides(target.clone())
+                .unwrap()
+                .api_key_env
+                .is_empty()
+        );
+        assert!(
+            config(provider, gateway, "local", None)
+                .api_key_env
+                .is_empty()
+        );
+        let explicit = Settings {
+            api_key_env: Some("OTHER_KEY".into()),
+            ..target
+        };
+        assert_eq!(
+            cfg.with_overrides(explicit).unwrap().api_key_env,
+            "OTHER_KEY"
+        );
+    }
+}
+
+#[test]
+fn chat_normalizes_edited_content_without_mutating_the_transcript() {
+    let cfg = config(
+        Provider::OpenaiChat,
+        "https://example.org/v1",
+        "local",
+        None,
+    );
+    let user = json!({"role":"user","content":[
+        {"type":"input_text","text":"hello","cache_control":{"type":"ephemeral"}},
+        {"type":"input_image","image_url":{"image_url":"https://example.org/i","detail":"low"}},
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+        {"type":"image_url"}, {"type":"output_text","text":"done"}
+    ]});
+    let sent = body(&cfg, std::slice::from_ref(&user));
+    let parts = &sent["messages"][1]["content"];
+    assert_eq!(
+        parts[0],
+        json!({"type":"text","text":"hello","cache_control":{"type":"ephemeral"}})
+    );
+    assert_eq!(
+        parts[1]["image_url"],
+        json!({"url":"https://example.org/i","detail":"low"})
+    );
+    assert_eq!(parts[2]["image_url"]["url"], "data:image/png;base64,AA==");
+    assert_eq!(parts[3]["type"], "text");
+    assert_eq!(parts[4]["type"], "text");
+    assert_eq!(user["content"][0]["type"], "input_text");
+}

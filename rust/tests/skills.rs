@@ -79,3 +79,21 @@ fn skill_and_command_precedence_obey_project_trust() {
     assert!(!run(&[]).contains("Project docs"));
     assert!(run(&["--trust-project"]).contains("Project docs"));
 }
+
+#[test]
+fn commands_do_not_shadow_session_controls_or_drop_the_end_of_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    for name in ["model", "fork", "status", "login", "mcp", "resume"] {
+        write(home, &format!("commands/{name}.md"), "unrelated");
+        assert!(freehand_rs::commands::expand(home, home, false, &format!("/{name}")).is_none());
+    }
+    write(
+        home,
+        "commands/long.md",
+        &format!("{} $ARGUMENTS", "가".repeat(95000)),
+    );
+    let text = freehand_rs::commands::expand(home, home, false, "/long end").unwrap();
+    assert_eq!(text.chars().count(), 95004);
+    assert!(text.ends_with(" end"));
+}

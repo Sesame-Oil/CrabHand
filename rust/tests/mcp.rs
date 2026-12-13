@@ -205,11 +205,13 @@ fn persistent_stdio_keeps_state_after_tool_errors_and_restarts_after_idle_exit()
         id=1
         while IFS= read -r request; do
             id=$((id + 1))
-            if [[ $request == *'"name":"missing"'* ]]; then
+            if [[ $request == *'"tools/list"'* ]]; then
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"count_stateful"}]}}\n' "$id"
+            elif [[ $request == *'"name":"missing"'* ]]; then
                 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unknown tool"}}\n' "$id"
             else
                 printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s %s"}]}}\n' \
-                    "$id" "$BASHPID" "$id"
+                    "$id" "$$" "$id"
             fi
         done
     "#;
@@ -253,6 +255,22 @@ fn persistent_stdio_keeps_state_after_tool_errors_and_restarts_after_idle_exit()
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("-32602"));
     assert_eq!(count(), (pid, 4));
+    let mut line = Command::new(env!("CARGO_BIN_EXE_crabhand"))
+        .current_dir(root)
+        .env("FREEHAND_HOME", root)
+        .args(["--line", "--auth", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    line.stdin
+        .take()
+        .unwrap()
+        .write_all(b"/mcp stateful\n/exit\n")
+        .unwrap();
+    let result = line.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&result.stdout).contains("count_stateful"));
+    assert_eq!(count(), (pid, 6));
 
     let socket = fs::read_dir(root.join("rust-mcp"))
         .unwrap()

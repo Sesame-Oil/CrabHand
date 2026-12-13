@@ -352,9 +352,17 @@ pub async fn send(
         .context("send WebSocket request")?;
     let mut chain = Chain::default();
     let mut size = 0_usize;
-    let idle = cfg.stream_idle_timeout();
-    let mut deadline = Instant::now() + idle;
-    while Instant::now() < deadline {
+    let mut clock = super::StreamClock::new(cfg.stream_idle_timeout());
+    let mut final_wait = None;
+    loop {
+        let deadline = final_wait.unwrap_or_else(|| clock.deadline());
+        if Instant::now() >= deadline {
+            if final_wait.is_none() {
+                return Err(anyhow::Error::new(super::StreamInterrupted)
+                    .context("WebSocket stalled without reply data"));
+            }
+            break;
+        }
         if chain.active {
             if let Some(id) = &chain.id {
                 while chain.sent < inbox.queued.len() {
@@ -370,12 +378,13 @@ pub async fn send(
         let frame = tokio::select! {
             frame = ws.next() => frame,
             _ = inbox.receive(), if inbox.queued.len() < 32 => continue,
-            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep_until(deadline) => continue,
         };
         let Some(frame) = frame else {
             break;
         };
         let frame = frame.context("WebSocket model connection was interrupted")?;
+        clock.received(false);
         match frame {
             Message::Text(data) => {
                 size += data.len();
@@ -385,20 +394,23 @@ pub async fn send(
                 );
                 let data: Value =
                     serde_json::from_str(&data).context("invalid WebSocket model event")?;
+                if matches!(
+                    data["type"].as_str(),
+                    Some("ping" | "keepalive" | "heartbeat")
+                ) {
+                    continue;
+                }
+                clock.received(true);
                 if let Some(delta) = responses_delta(&data) {
                     on_delta(delta);
                 }
                 if chain.event(data, inbox)? {
                     break;
                 }
-                deadline = Instant::now()
-                    + if chain.last.is_some() && !chain.active {
-                        Duration::from_secs(3)
-                    } else {
-                        idle
-                    };
+                final_wait = (chain.last.is_some() && !chain.active)
+                    .then(|| Instant::now() + Duration::from_secs(3));
             }
-            Message::Ping(_) => ws.flush().await?,
+            Message::Ping(_) => timeout_at(deadline, ws.flush()).await??,
             Message::Close(_) => break,
             _ => (),
         }

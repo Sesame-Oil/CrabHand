@@ -3,11 +3,12 @@
 
 use crate::{
     provider::ToolCall,
-    session::{ACP_MCP_ENV, Session, write_atomic},
+    session::{ACP_MCP_ENV, Session},
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::{Read, Seek, SeekFrom};
 use std::{collections::BTreeMap, env, ffi::OsString, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -49,14 +50,22 @@ fn find_bash() -> Option<std::path::PathBuf> {
     ]
     .into_iter()
     .filter_map(|(var, relative)| env::var_os(var).map(|dir| Path::new(&dir).join(relative)));
-    native.chain(git_on_path).chain(installed).find(|candidate| candidate.is_file())
+    native
+        .chain(git_on_path)
+        .chain(installed)
+        .find(|candidate| candidate.is_file())
 }
 
 fn bash(command: &str, cwd: &Path) -> Result<Command> {
     #[cfg(windows)]
-    let program = find_bash().context("Bash not found. Install Git for Windows or add Bash to PATH")?;
+    let program =
+        find_bash().context("Bash not found. Install Git for Windows or add Bash to PATH")?;
     #[cfg(not(windows))]
-    let program = "bash";
+    let program = if UserShell::bash_available() {
+        "bash"
+    } else {
+        "sh"
+    };
     let mut child = Command::new(program);
     child.args(["-lc", command]).current_dir(cwd);
     Ok(child)
@@ -171,10 +180,12 @@ impl Environment {
         });
         for (key, value) in &self.set {
             if !key.is_empty() && !key.contains(['=', '\0']) && !value.is_null() {
-                let value = value
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string());
+                let value = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Bool(true) => "True".into(),
+                    Value::Bool(false) => "False".into(),
+                    other => other.to_string(),
+                };
                 if !value.contains('\0') {
                     values.insert(key.into(), value.into());
                 }
@@ -240,52 +251,32 @@ pub async fn run(
     };
     let requested = call.args.get("timeout_s");
     let seconds = match requested {
-        None | Some(Value::Null) => session.config.bash_timeout_s as f64,
-        Some(value) => match value
+        None | Some(Value::Null) => Some(session.config.bash_timeout_s),
+        Some(value) => value
             .as_f64()
-            .or_else(|| value.as_str()?.trim().parse().ok())
-        {
-            Some(value) if value.is_finite() => value,
-            _ => return "timeout_s must be a number of seconds".into(),
-        },
-    }
-    .clamp(1.0, 86400.0);
-    let seconds = Duration::from_secs_f64(seconds);
+            .map(|n| n as u64)
+            .or_else(|| value.as_str()?.trim().parse().ok()),
+    };
+    let Some(seconds @ 1..=86400) = seconds else {
+        return "timeout_s must be between 1 and 86400 seconds".into();
+    };
+    let seconds = Duration::from_secs(seconds);
     if let Some(reason) =
         crate::hooks::run(session, "pre_bash", serde_json::json!({"command":command})).await
     {
         return format!("bash: blocked by pre_bash hook: {reason}");
     }
     let started = tokio::time::Instant::now();
-    match exec(command, session, seconds, on_output).await {
+    match exec(command, session, seconds, output_file, on_output).await {
         Ok(Some((out, status))) => {
             crate::hooks::run(session, "post_bash", serde_json::json!({
                 "command":command, "exit_code":status, "duration_s":started.elapsed().as_secs_f64(),
             })).await;
-            let tag = format!(
-                "[exit {}]",
-                status.map_or_else(|| "signal".into(), |code| code.to_string())
-            );
-            if let Err(e) = write_atomic(output_file, out.as_bytes()) {
-                return format!("{out}\n{tag}\nlog write failed: {e}");
-            }
-            let limit = session
-                .config
-                .runtime
-                .tool_output_max_chars
-                .unwrap_or(MODEL_LIMIT);
-            let chars = out.chars().count();
-            let text = if chars > limit {
-                let first: String = out.chars().take(limit / 2).collect();
-                let last: String = out.chars().skip(chars - limit.div_ceil(2)).collect();
-                format!(
-                    "{first}\n[output shortened; see {}]\n{last}",
-                    output_file.display()
-                )
-            } else {
-                out
-            };
-            format!("{text}\n{tag}")
+            let code = status.map_or_else(|| "signal".into(), |code| code.to_string());
+            format!(
+                "{out}\n[exit {code} · {:.1}s]",
+                started.elapsed().as_secs_f64()
+            )
         }
         Ok(None) => format!(
             "[timed out after {}s; command process group stopped]",
@@ -308,7 +299,8 @@ impl UserShell {
         #[cfg(windows)]
         return find_bash().is_some();
         #[cfg(not(windows))]
-        return env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|p| p.join("bash").is_file()));
+        return env::var_os("PATH")
+            .is_some_and(|path| env::split_paths(&path).any(|p| p.join("bash").is_file()));
     }
 
     pub fn new(session: &Session) -> Self {
@@ -363,7 +355,8 @@ async fn exec(
     command: &str,
     session: &Session,
     timeout_s: Duration,
-    on_output: impl FnMut(&str),
+    output_file: &Path,
+    mut on_output: impl FnMut(&str),
 ) -> Result<Option<(String, Option<i32>)>> {
     let mut cmd = bash(command, &session.info.cwd)?;
     let mut environment: BTreeMap<_, _> = env::vars_os().collect();
@@ -372,14 +365,112 @@ async fn exec(
     if let Some(policy) = &session.config.runtime.shell_environment_policy {
         environment = policy.apply(environment);
     }
-    cmd.env_clear()
-        .envs(environment)
-        .env_remove(ACP_MCP_ENV);
+    cmd.env_clear().envs(environment).env_remove(ACP_MCP_ENV);
     if let Some(path) = &session.acp_mcp {
         cmd.env(ACP_MCP_ENV, path);
     }
     strip_keys(&mut cmd, &session.config.api_key_env);
-    capture(cmd, Some(timeout_s), on_output).await
+    // One shared file description preserves stdout/stderr order, including non-UTF-8 bytes.
+    let dir = output_file.parent().context("output directory missing")?;
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut reader = file.reopen()?;
+    cmd.stdin(Stdio::null())
+        .stdout(file.as_file().try_clone()?)
+        .stderr(file.as_file().try_clone()?)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+    let mut child = cmd.spawn().context("start bash")?;
+    drop(cmd);
+    #[cfg(unix)]
+    let group = ProcessGroup(child.id().context("missing child process ID")?);
+    let mut remaining = MODEL_LIMIT;
+    let mut relay = || -> Result<()> {
+        let mut buffer = [0u8; 8192];
+        while remaining > 0 {
+            let size = remaining.min(buffer.len());
+            let count = reader.read(&mut buffer[..size])?;
+            if count == 0 {
+                break;
+            }
+            remaining -= count;
+            on_output(&String::from_utf8_lossy(&buffer[..count]));
+        }
+        Ok(())
+    };
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    let timer = tokio::time::sleep(timeout_s);
+    tokio::pin!(timer);
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => {
+                #[cfg(unix)]
+                std::mem::forget(group);
+                break Some(status?);
+            }
+            _ = &mut timer => {
+                #[cfg(unix)]
+                drop(group);
+                let _ = child.kill().await;
+                break None;
+            }
+            _ = interval.tick() => relay()?,
+        }
+    };
+    relay()?;
+    file.persist(output_file)?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let limit = session
+        .config
+        .runtime
+        .tool_output_max_chars
+        .unwrap_or(MODEL_LIMIT);
+    Ok(Some((
+        preview(&mut reader, output_file, limit)?,
+        status.code(),
+    )))
+}
+
+fn preview(file: &mut std::fs::File, path: &Path, limit: usize) -> Result<String> {
+    let len = file.metadata()?.len();
+    let side = (limit.div_ceil(2) as u64).saturating_mul(4).max(1);
+    file.rewind()?;
+    let mut first = Vec::new();
+    file.take(side.min(len)).read_to_end(&mut first)?;
+    let mut last = Vec::new();
+    if side < len {
+        file.seek(SeekFrom::Start(side.max(len - side)))?;
+        file.take(side).read_to_end(&mut last)?;
+    }
+    if first.len() as u64 + last.len() as u64 == len {
+        first.append(&mut last);
+        let out = String::from_utf8_lossy(&first);
+        if out.chars().count() <= limit {
+            return Ok(out.into_owned());
+        }
+    }
+    let head: String = String::from_utf8_lossy(&first)
+        .chars()
+        .take(limit / 2)
+        .collect();
+    let end = if last.is_empty() { &first } else { &last };
+    let tail: String = String::from_utf8_lossy(end)
+        .chars()
+        .rev()
+        .take(limit.div_ceil(2))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    Ok(format!(
+        "{head}\n[output shortened; see {}]\n{tail}",
+        path.display()
+    ))
 }
 
 async fn capture(
@@ -431,4 +522,65 @@ async fn capture(
         text.push_str("\n[output capture limit reached]");
     }
     Ok(Some((text, status.code())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use serde_json::json;
+
+    #[test]
+    fn shell_boolean_values_use_python_spelling() {
+        let env = Environment {
+            set: BTreeMap::from([("TEST".to_owned(), json!(false))]),
+            ..Default::default()
+        };
+        assert_eq!(
+            env.apply(BTreeMap::new())[std::ffi::OsStr::new("TEST")],
+            "False"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_timeout_does_not_start_bash_and_complete_binary_output_is_recoverable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let cfg = Config::new(Default::default(), Default::default(), false).unwrap();
+        let session = Session::create(path, path.to_owned(), cfg).unwrap();
+        let output = path.join("test.txt");
+        for limit in [
+            json!(-1),
+            json!(0),
+            json!(86401),
+            json!("2.5"),
+            json!(false),
+        ] {
+            let call = ToolCall {
+                id: "test".into(),
+                name: "bash".into(),
+                args: json!({"command":"touch ran", "timeout_s":limit}),
+            };
+            assert!(
+                run(&call, &session, &output, |_| {})
+                    .await
+                    .contains("timeout_s")
+            );
+            assert!(!path.join("ran").exists());
+        }
+        let call = ToolCall {
+            id: "test".into(),
+            name: "bash".into(),
+            args: json!({"command":"printf first; printf second >&2; printf third; head -c 4050000 /dev/zero; printf end",
+            "timeout_s":"30"}),
+        };
+        let result = run(&call, &session, &output, |_| {}).await;
+        assert!(result.starts_with("firstsecondthird"));
+        assert!(result.len() < 41000);
+        assert!(result.contains("end\n[exit 0 · "));
+        assert!(result.contains("output shortened"));
+        let saved = std::fs::read(&output).unwrap();
+        assert_eq!(saved.len(), 4050019);
+        assert!(saved.ends_with(b"end"));
+    }
 }

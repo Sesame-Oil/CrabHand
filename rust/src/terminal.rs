@@ -22,7 +22,9 @@ use crossterm::{
 };
 use freehand_rs::{
     agent::{Agent, Steering, UserShell},
-    commands, config::Config, models,
+    commands,
+    config::Config,
+    models,
 };
 use serde_json::Value;
 use std::{
@@ -43,7 +45,7 @@ use layout::{Footer, Palette, fit};
 use model_cache::ModelCache;
 
 const SCROLLBACK_ROWS: usize = 5000;
-const INPUT_LIMIT: usize = 64_000;
+const EDITOR_BYTES: usize = 16 * 1024 * 1024;
 
 struct Screen(io::Stdout, bool);
 impl Screen {
@@ -147,10 +149,7 @@ struct Composer {
 
 impl Composer {
     fn insert(&mut self, text: impl IntoIterator<Item = char>) {
-        let chars: Vec<_> = text
-            .into_iter()
-            .take(INPUT_LIMIT.saturating_sub(self.chars.len()))
-            .collect();
+        let chars: Vec<_> = text.into_iter().collect();
         let count = chars.len();
         self.chars.splice(self.cursor..self.cursor, chars);
         self.cursor += count;
@@ -303,17 +302,13 @@ fn edit_draft(draft: &str, cwd: &Path) -> Result<String> {
     ensure!(status.success(), "editor exited with {status}; draft kept");
     let mut text = String::new();
     std::fs::File::open(file.path())?
-        .take((4 * INPUT_LIMIT + 1) as u64)
+        .take((EDITOR_BYTES + 1) as u64)
         .read_to_string(&mut text)?;
     ensure!(
-        text.len() <= 4 * INPUT_LIMIT,
+        text.len() <= EDITOR_BYTES,
         "edited draft is too long; draft kept"
     );
     let text = clean(&text.replace("\r\n", "\n"));
-    ensure!(
-        text.chars().count() <= INPUT_LIMIT,
-        "edited draft is too long; draft kept"
-    );
     Ok(text)
 }
 
@@ -362,12 +357,14 @@ impl Picker {
     fn label(&self) -> &'static str {
         match &self.edit_session {
             Some(ResumeEdit::Rename(_)) => return "Rename session · Enter saves · Esc cancels",
-            Some(ResumeEdit::Trash(_)) => return "Move to Trash? Type yes and press Enter · Esc cancels",
+            Some(ResumeEdit::Trash(_)) => {
+                return "Move to Trash? Type yes and press Enter · Esc cancels";
+            }
             None => (),
         }
         match self.kind {
             PickerKind::Model if self.loading.is_some() => "Loading models…",
-            PickerKind::Model => "Switch model",
+            PickerKind::Model => "Switch model · Ctrl+R refresh",
             PickerKind::History => "Search input history",
             PickerKind::Conversation => "Find conversation",
             PickerKind::Select("/resume", _) if self.everywhere => {
@@ -377,17 +374,28 @@ impl Picker {
         }
     }
 
-    fn resume_key(&mut self, view: &mut View, agent: &Agent, code: KeyCode, ctrl: bool) -> Result<bool> {
+    fn resume_key(
+        &mut self,
+        view: &mut View,
+        agent: &Agent,
+        code: KeyCode,
+        ctrl: bool,
+    ) -> Result<bool> {
         let home = agent.session.home();
         if self.edit_session.is_some() {
             if code == KeyCode::Enter {
                 let input = view.input.text();
                 let input = input.trim();
                 let edit = self.edit_session.as_ref().unwrap();
-                let id = match edit { ResumeEdit::Rename(id) | ResumeEdit::Trash(id) => id };
+                let id = match edit {
+                    ResumeEdit::Rename(id) | ResumeEdit::Trash(id) => id,
+                };
                 if !input.is_empty() && (matches!(edit, ResumeEdit::Rename(_)) || input == "yes") {
                     let info = freehand_rs::session::find(home, &agent.session.info.cwd, Some(id))?;
-                    ensure!(info.id == *id && info.id != agent.session.info.id, "Choose another session");
+                    ensure!(
+                        info.id == *id && info.id != agent.session.info.id,
+                        "Choose another session"
+                    );
                     let mut target = freehand_rs::session::Session::open(home, info)?;
                     match edit {
                         ResumeEdit::Rename(_) => target.rename(input)?,
@@ -395,7 +403,10 @@ impl Picker {
                     }
                 }
             } else if code != KeyCode::Esc && !(ctrl && code == KeyCode::Char('c')) {
-                if !ctrl { view.input.edit(code); self.update(view); }
+                if !ctrl {
+                    view.input.edit(code);
+                    self.update(view);
+                }
                 return Ok(true);
             }
             self.edit_session = None;
@@ -403,8 +414,12 @@ impl Picker {
         } else if ctrl && code == KeyCode::Char('a') {
             self.everywhere = !self.everywhere;
         } else if ctrl && matches!(code, KeyCode::Char('r' | 'd')) {
-            let Some(row) = self.update(view) else { return Ok(true); };
-            let Some((id, title)) = row.split_once("  ") else { return Ok(true); };
+            let Some(row) = self.update(view) else {
+                return Ok(true);
+            };
+            let Some((id, title)) = row.split_once("  ") else {
+                return Ok(true);
+            };
             view.input.take();
             self.edit_session = Some(if code == KeyCode::Char('r') {
                 view.input.set(title);
@@ -415,7 +430,9 @@ impl Picker {
             self.choices = vec![row];
             self.update(view);
             return Ok(true);
-        } else { return Ok(false); }
+        } else {
+            return Ok(false);
+        }
         self.index = 0;
         self.choices = session_choices(agent, self.everywhere)?;
         self.update(view);
@@ -427,7 +444,17 @@ impl Picker {
             .choices
             .iter()
             .map(String::as_str)
-            .filter(|line| self.edit_session.is_some() || clean(line).to_lowercase().contains(query))
+            .filter(|line| {
+                if self.edit_session.is_some() || query.is_empty() {
+                    return true;
+                }
+                let text = clean(line).to_lowercase();
+                if matches!(self.kind, PickerKind::Model) {
+                    query.split_whitespace().all(|word| text.contains(word))
+                } else {
+                    text.contains(query)
+                }
+            })
             .collect();
         if matches!(self.kind, PickerKind::History) {
             choices.reverse();
@@ -798,7 +825,9 @@ impl View {
                 output.trim_end().lines().last().unwrap_or("")
             });
         }
-        if !self.summary.is_empty() { return Some(&self.summary); }
+        if !self.summary.is_empty() {
+            return Some(&self.summary);
+        }
         (!self.live.is_empty()).then_some(self.live.as_str())
     }
     fn toggle_output(&mut self) {
@@ -823,8 +852,13 @@ impl View {
     }
     fn appearance(&mut self, prefs: &Value) {
         self.thinking = prefs["show_thinking"] == "full";
-        if !self.thinking { self.summary.clear(); }
-        self.palette = Palette::new(prefs["theme"].as_str(), std::env::var("COLORFGBG").ok().as_deref());
+        if !self.thinking {
+            self.summary.clear();
+        }
+        self.palette = Palette::new(
+            prefs["theme"].as_str(),
+            std::env::var("COLORFGBG").ok().as_deref(),
+        );
         self.dirty = true;
     }
     fn flush_summary(&mut self) {
@@ -834,7 +868,9 @@ impl View {
         }
     }
     fn on_event(&mut self, event: Value) {
-        if event["type"] != "reasoning_delta" { self.flush_summary(); }
+        if event["type"] != "reasoning_delta" {
+            self.flush_summary();
+        }
         match event["type"].as_str() {
             Some("text") => {
                 self.live.clear();
@@ -866,12 +902,10 @@ impl View {
                     self.dirty = true;
                 }
             }
-            Some("reasoning_delta") if self.thinking => {
-                if self.summary.len() < 64_000 {
-                    self.summary
-                        .push_str(&clean(event["text"].as_str().unwrap_or_default()));
-                    self.dirty = true;
-                }
+            Some("reasoning_delta") if self.thinking && self.summary.len() < 64_000 => {
+                self.summary
+                    .push_str(&clean(event["text"].as_str().unwrap_or_default()));
+                self.dirty = true;
             }
             Some("tool_end") => {
                 self.tool_live = None;
@@ -1100,9 +1134,15 @@ impl View {
             0
         };
         let visible = top.saturating_sub(activity.is_some() as usize + queued_count + 1);
-        let limit = if self.scroll > 0 || self.pane.tracking() { usize::MAX } else { visible.max(1) };
+        let limit = if self.scroll > 0 || self.pane.tracking() {
+            usize::MAX
+        } else {
+            visible.max(1)
+        };
         let log = self.scroll_rows(cols, limit);
-        let page = self.pane.viewport(log.len(), &mut self.scroll, visible, cols);
+        let page = self
+            .pane
+            .viewport(log.len(), &mut self.scroll, visible, cols);
         for (y, row) in page.enumerate() {
             let (text, tone) = &log[row];
             queue!(out, MoveTo(0, y as u16))?;
@@ -1112,8 +1152,14 @@ impl View {
                 continue;
             }
             if let Some(range) = self.pane.highlight(row, text) {
-                queue!(out, Print(&text[..range.start]), SetAttribute(Attribute::Reverse),
-                    Print(&text[range.clone()]), SetAttribute(Attribute::Reset), Print(&text[range.end..]))?;
+                queue!(
+                    out,
+                    Print(&text[..range.start]),
+                    SetAttribute(Attribute::Reverse),
+                    Print(&text[range.clone()]),
+                    SetAttribute(Attribute::Reset),
+                    Print(&text[range.end..])
+                )?;
                 continue;
             }
             match tone {
@@ -1238,6 +1284,8 @@ struct Active {
     dir: PathBuf,
     config: Config,
     pending: Option<Config>,
+    chose_model: bool,
+    chose_effort: bool,
     handle: JoinHandle<(Agent, Result<String>)>,
     cancel: Option<oneshot::Sender<()>>,
     steer: mpsc::Sender<String>,
@@ -1247,9 +1295,23 @@ struct Active {
 
 impl Active {
     fn choose_model(&mut self, home: &Path, model: &str, view: &mut View) {
-        match models::selection(home, self.config.clone(), Some(model), None) {
+        self.choose(home, Some(model), None, view);
+    }
+
+    fn choose(&mut self, home: &Path, model: Option<&str>, effort: Option<&str>, view: &mut View) {
+        let base = self.pending.as_ref().unwrap_or(&self.config);
+        match models::selection(home, base.clone(), model, effort) {
             Ok(cfg) => {
-                view.styled(&format!("Next turn: {}", cfg.model), Tone::Info);
+                self.chose_model |= model.is_some();
+                self.chose_effort |= effort.is_some();
+                view.styled(
+                    &format!(
+                        "Next turn: {} · {}",
+                        cfg.model,
+                        cfg.reasoning_effort.as_deref().unwrap_or("default")
+                    ),
+                    Tone::Info,
+                );
                 self.pending = Some(cfg);
             }
             Err(error) => view.add(&error.to_string()),
@@ -1304,6 +1366,8 @@ fn begin(
         dir,
         config,
         pending: None,
+        chose_model: false,
+        chose_effort: false,
         handle,
         cancel: Some(cancel),
         steer,
@@ -1399,7 +1463,10 @@ fn command_picker(
                 .collect(),
         ),
         "/resume" => (
-            PickerKind::Select("/resume", "Resume · Ctrl+A all folders · Ctrl+R rename · Ctrl+D delete"),
+            PickerKind::Select(
+                "/resume",
+                "Resume · Ctrl+A all folders · Ctrl+R rename · Ctrl+D delete",
+            ),
             session_choices(agent, false)?,
         ),
         "/login" => {
@@ -1494,6 +1561,7 @@ pub async fn run(
     agent: Agent,
     mut images: Vec<PathBuf>,
     initial: Option<String>,
+    overrides: &freehand_rs::config::Settings,
 ) -> Result<()> {
     let mut screen = Screen::enter()?;
     let mut mouse = settings(&home)["mouse"].as_bool().unwrap_or(true);
@@ -1501,7 +1569,11 @@ pub async fn run(
     let mut cwd = agent.session.info.cwd.clone();
     let mut view = View::new(&agent);
     let mut cache = ModelCache::new(&agent);
-    let setup = initial.is_none() && !agent.store.has_api_credentials(&agent.session.config).unwrap_or(true);
+    let setup = initial.is_none()
+        && !agent
+            .store
+            .has_api_credentials(&agent.session.config)
+            .unwrap_or(true);
     if !setup {
         cache.warm(&agent.session.config);
     }
@@ -1596,7 +1668,9 @@ pub async fn run(
                     None => std::future::pending().await,
                 }
             } => {
-                let pending = active.take().and_then(|mut job| job.pending.take());
+                let pending = active.take().and_then(|mut job| {
+                    job.pending.take().map(|cfg| (cfg, job.chose_model, job.chose_effort))
+                });
                 running_clipboard_files.clear();
                 while let Ok(event) = rx.try_recv() { view.on_event(event); }
                 let (mut completed, result) = result?;
@@ -1619,7 +1693,9 @@ pub async fn run(
                     }
                 }
                 view.finish_turn(&result);
-                let switched = pending.map(|cfg| completed.session.switch_model(cfg)).transpose();
+                let switched = pending.map(|(cfg, model, effort)| {
+                    completed.session.switch_choice(cfg, model, effort)
+                }).transpose();
                 if let Err(error) = &switched {
                     view.add(&format!("Could not change model: {error:#}"));
                 }
@@ -1687,6 +1763,12 @@ pub async fn run(
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                 let alt = modifiers.contains(KeyModifiers::ALT);
                 if let Some(search) = &mut picker {
+                    if matches!(search.kind, PickerKind::Model) && ctrl && code == KeyCode::Char('r') {
+                        let cfg = active.as_ref().map(|job| &job.config)
+                            .unwrap_or_else(|| &agent.as_ref().unwrap().session.config);
+                        cache.refresh(search, cfg, &mut view);
+                        continue;
+                    }
                     if matches!(search.kind, PickerKind::Select("/resume", _)) {
                         if let Some(current) = &agent {
                             match search.resume_key(&mut view, current, code, ctrl) {
@@ -1750,11 +1832,11 @@ pub async fn run(
                                 let response = if login {
                                     drop(screen);
                                     cache.clear();
-                                    let response = crate::interactive::command(current, &command).await;
+                                    let response = crate::interactive::command(current, &command, overrides).await;
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
                                     response
-                                } else { crate::interactive::command(current, &command).await };
+                                } else { crate::interactive::command(current, &command, overrides).await };
                                 if response.is_ok() && (login || old != current.session.info.id) {
                                     cache.warm(&current.session.config);
                                 }
@@ -2108,6 +2190,19 @@ pub async fn run(
                                 }
                                 continue;
                             }
+                            if !literal && name == "/effort" {
+                                view.input.take();
+                                history_at = 0;
+                                if arg.is_empty() {
+                                    let cfg = job.pending.as_ref().unwrap_or(&job.config);
+                                    let levels = models::efforts(&home, cfg).join(" · ");
+                                    view.styled(&format!("Effort: {} · {levels}",
+                                        cfg.reasoning_effort.as_deref().unwrap_or("default")), Tone::Info);
+                                } else {
+                                    job.choose(&home, None, Some(arg), &mut view);
+                                }
+                                continue;
+                            }
                             if !literal && slash_name(line) == Some("model") {
                                 let model = line["/model".len()..].trim();
                                 let _ = history_append(&command_history(&home, &cwd), line);
@@ -2197,7 +2292,7 @@ pub async fn run(
                                 if !literal && matches!(command, "/login" | "/logout" | "/context") {
                                     drop(screen);
                                     if matches!(command, "/login" | "/logout") { cache.clear(); }
-                                    let result = crate::interactive::command(current, text).await;
+                                    let result = crate::interactive::command(current, text, overrides).await;
                                     if command == "/login" && result.is_ok() { cache.warm(&current.session.config); }
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
@@ -2206,7 +2301,7 @@ pub async fn run(
                                     continue;
                                 }
                                 let response = if literal { Ok(None) }
-                                    else { crate::interactive::command(current, text).await };
+                                    else { crate::interactive::command(current, text, overrides).await };
                                 match response {
                                     Ok(Some(response)) => {
                                         if old != current.session.info.id || command == "/connection" {
@@ -2312,6 +2407,17 @@ fn show_rewind(
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_pastes_and_draft_restores_round_trip_without_silent_truncation() {
+        let mut input = Composer::default();
+        let text = format!("{} 끝", "a가\n".repeat(25000));
+        input.set(&text);
+        input.insert(['!']);
+        assert_eq!(input.take(), format!("{text}!"));
+        input.set(&text);
+        assert_eq!(input.text(), text);
+    }
+
     fn model_agent(home: &Path, base: &str) -> Agent {
         let cfg = freehand_rs::config::Config::new(
             Default::default(),
@@ -2338,8 +2444,14 @@ mod tests {
         let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
         let mut view = View::new(&agent);
         view.add("first line");
-        for _ in 0..600 { view.add("additional line"); }
-        assert!(view.scroll_rows(80, 1000).iter().any(|(text, _)| text == "first line"));
+        for _ in 0..600 {
+            view.add("additional line");
+        }
+        assert!(
+            view.scroll_rows(80, 1000)
+                .iter()
+                .any(|(text, _)| text == "first line")
+        );
     }
 
     #[tokio::test]
@@ -2355,14 +2467,22 @@ mod tests {
         assert_eq!(choices.len(), 1);
         assert!(choices[0].starts_with(&id));
         let mut picker = Picker::open(PickerKind::Select("/resume", "Resume"), choices, &mut view);
-        picker.resume_key(&mut view, &agent, KeyCode::Char('r'), true).unwrap();
+        picker
+            .resume_key(&mut view, &agent, KeyCode::Char('r'), true)
+            .unwrap();
         view.input.set("renamed");
-        picker.resume_key(&mut view, &agent, KeyCode::Enter, false).unwrap();
+        picker
+            .resume_key(&mut view, &agent, KeyCode::Enter, false)
+            .unwrap();
         assert!(picker.choices[0].ends_with("renamed"));
         for answer in ["", "yes"] {
-            picker.resume_key(&mut view, &agent, KeyCode::Char('d'), true).unwrap();
+            picker
+                .resume_key(&mut view, &agent, KeyCode::Char('d'), true)
+                .unwrap();
             view.input.set(answer);
-            picker.resume_key(&mut view, &agent, KeyCode::Enter, false).unwrap();
+            picker
+                .resume_key(&mut view, &agent, KeyCode::Enter, false)
+                .unwrap();
             assert_eq!(picker.choices.is_empty(), answer == "yes");
         }
         freehand_rs::session::restore_trashed(home, &id).unwrap();
@@ -2397,7 +2517,14 @@ mod tests {
         job.choose_model(temp.path(), &selected, &mut view);
         job.choose_model(temp.path(), " ", &mut view);
         assert_eq!(job.config.model, "current-model");
+        job.choose(temp.path(), None, Some("low"), &mut view);
+        job.choose(temp.path(), None, Some("invalid"), &mut view);
+        assert!(job.chose_effort && job.chose_model);
         assert_eq!(job.pending.as_ref().unwrap().model, "next-model");
+        assert_eq!(
+            job.pending.as_ref().unwrap().reasoning_effort.as_deref(),
+            Some("low")
+        );
         server.abort();
     }
 
@@ -2421,7 +2548,9 @@ mod tests {
         let mut cache = ModelCache::new(&agent);
         cache.warm(&agent.session.config);
         cache.next().await.1.unwrap();
-        let picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        let picker = command_picker("/model", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
         assert!(matches!(picker.kind, PickerKind::Model));
         assert!(picker.loading.is_none());
         assert_eq!(picker.choices.len(), 60);
@@ -2440,18 +2569,28 @@ mod tests {
     #[tokio::test]
     async fn model_cache_shares_warmup_and_refreshes_expired_lists_in_place() {
         use axum::{Json, Router, http::StatusCode, routing::get};
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let app = Router::new().route("/v1/models", get(move || {
-            let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            async move {
-                if number == 2 { return Err(StatusCode::SERVICE_UNAVAILABLE); }
-                Ok(Json(serde_json::json!({"data":[{"id":format!("model-{number}")}]})))
-            }
-        }));
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if number == 2 {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(Json(
+                        serde_json::json!({"data":[{"id":format!("model-{number}")}]}),
+                    ))
+                }
+            }),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let temp = tempfile::tempdir().unwrap();
         let agent = model_agent(temp.path(), &base);
@@ -2481,6 +2620,12 @@ mod tests {
         assert_eq!(stale.choices, ["model-1"]);
         assert_eq!(cache.picker(cfg, &mut view).choices, ["model-3"]);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        cache.refresh(&mut picker, cfg, &mut view);
+        cache.refresh(&mut picker, cfg, &mut view);
+        let refreshed = cache.next().await;
+        cache.finish(&mut picker, refreshed, cfg, &mut view);
+        assert_eq!(picker.choices, ["model-4"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         server.abort();
     }
 
@@ -2490,7 +2635,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let app = Router::new().route(
-            "/v1/models", get(|| async { Json(serde_json::json!({"data":[{"id":"remote"}]})) }),
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data":[{"id":"remote"}]})) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let temp = tempfile::tempdir().unwrap();
@@ -2527,13 +2673,19 @@ mod tests {
             "connections":{"local":{"name":"Local", "config":cfg, "models":["saved-b", "saved-a"]}}
         })).unwrap();
         agent.session.config = freehand_rs::config::Config::new(
-            freehand_rs::config::settings(temp.path()).unwrap(), Default::default(), false,
-        ).unwrap();
+            freehand_rs::config::settings(temp.path()).unwrap(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
         let mut view = View::new(&agent);
         let mut cache = ModelCache::new(&agent);
         cache.warm(&agent.session.config);
-        let picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        let picker = command_picker("/model", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
         assert_eq!(picker.choices, ["saved-b", "saved-a"]);
+        assert_eq!(picker.offered("-a sav"), ["saved-a"]);
         assert!(picker.loading.is_none());
     }
 
@@ -2548,12 +2700,21 @@ mod tests {
         let agent = model_agent(temp.path(), &base);
         let mut view = View::new(&agent);
         let mut cache = ModelCache::new(&agent);
-        let mut picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        let mut picker = command_picker("/model", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
         assert!(picker.loading.is_some());
         let loaded = cache.next().await;
         cache.finish(&mut picker, loaded, &agent.session.config, &mut view);
-        assert_eq!(picker.choices, models::choices(temp.path(), &agent.session.config));
-        assert!(view.lines.iter().any(|line| line.display(false).contains("HTTP 404")));
+        assert_eq!(
+            picker.choices,
+            models::choices(temp.path(), &agent.session.config)
+        );
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| line.display(false).contains("HTTP 404"))
+        );
         view.input.set("custom-model");
         assert_eq!(picker.update(&mut view), None);
         assert_eq!(view.input.text(), "custom-model");

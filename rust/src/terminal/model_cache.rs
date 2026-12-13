@@ -74,6 +74,21 @@ impl ModelCache {
         }
     }
 
+    pub(super) fn refresh(&mut self, picker: &mut Picker, cfg: &Config, view: &mut View) {
+        if let Some(saved) = connections::saved_models(&self.home, cfg) {
+            picker.choices = saved;
+            picker.loading = None;
+            picker.index = 0;
+            picker.update(view);
+            return;
+        }
+        let key = connections::identity(cfg);
+        self.entries.entry(key.clone()).or_default().cached = None;
+        self.request(cfg, &key);
+        picker.loading = Some(key);
+        view.styled("Refreshing models…", Tone::Info);
+    }
+
     pub(super) fn picker(&mut self, cfg: &Config, view: &mut View) -> Picker {
         // Settings edits take effect even if discovery completed just before the edit.
         if let Some(saved) = connections::saved_models(&self.home, cfg) {

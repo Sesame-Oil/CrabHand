@@ -169,7 +169,10 @@ fn root(home: &Path) -> PathBuf {
 // with the short handoff from its lock file to the directory rename, not with the turn itself.
 #[cfg(windows)]
 fn move_guard(dir: &Path) -> Result<File> {
-    let home = dir.parent().and_then(Path::parent).context("missing session home")?;
+    let home = dir
+        .parent()
+        .and_then(Path::parent)
+        .context("missing session home")?;
     let guard = private_file(&home.join(".session-move.lock"), false)?;
     FileExt::lock_exclusive(&guard)?;
     Ok(guard)
@@ -200,7 +203,8 @@ pub fn list(home: &Path, cwd: Option<&Path>) -> Result<Vec<Info>> {
 
 pub fn read_config(home: &Path, selected: &Info) -> Result<Config> {
     let path = root(home).join(&selected.id).join("config.json");
-    let config: Config = serde_json::from_slice(&fs::read(path)?)?;
+    let mut config: Config = serde_json::from_slice(&fs::read(path)?)?;
+    config.upgrade_key();
     config.validate()?;
     Ok(config)
 }
@@ -370,9 +374,16 @@ impl Session {
 
     /// Only explicit picker or /model choices become defaults, never startup overrides.
     pub fn switch_model(&mut self, config: Config) -> Result<()> {
+        self.switch_choice(config, true, false)
+    }
+
+    pub fn switch_choice(&mut self, config: Config, model: bool, effort: bool) -> Result<()> {
         self.switch_config(config)?;
-        crate::connections::remember_model(self.home(), &self.config)
-            .context("model changed for this session, but could not save the default")
+        if !model && !effort {
+            return Ok(());
+        }
+        crate::connections::remember_choice(self.home(), &self.config, model, effort)
+            .context("selection changed for this session, but could not save the default")
     }
 
     pub fn switch_config(&mut self, config: Config) -> Result<()> {
@@ -549,7 +560,7 @@ impl Session {
                 .info
                 .title
                 .as_ref()
-                .map(|title| format!("{title} (fork)"));
+                .map(|title| format!("{title} (branch)"));
             copy.info.title_set_by_user = copy.info.title.is_some();
             if !archives.is_empty() {
                 private_dir(&copy.dir.join("context-archives"))?;

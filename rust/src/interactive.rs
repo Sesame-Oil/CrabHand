@@ -159,7 +159,11 @@ pub(crate) fn copy_choices(items: &[Value], arg: &str) -> Result<Vec<String>> {
     Ok(blocks)
 }
 
-pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
+pub async fn command(
+    agent: &mut Agent,
+    input: &str,
+    overrides: &freehand_rs::config::Settings,
+) -> Result<Option<String>> {
     let (command, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let arg = arg.trim();
     let cwd = agent.session.info.cwd.clone();
@@ -193,8 +197,22 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                 )
             } else {
                 let cfg = models::selection(&home, agent.session.config.clone(), Some(arg), None)?;
+                let previous = agent.session.config.reasoning_effort.clone();
                 agent.session.switch_model(cfg)?;
-                format!("Model: {arg}")
+                let mut notice = format!("Model: {arg}");
+                if previous != agent.session.config.reasoning_effort {
+                    notice.push_str(&format!(
+                        " · effort {} → {}",
+                        previous.as_deref().unwrap_or("default"),
+                        agent
+                            .session
+                            .config
+                            .reasoning_effort
+                            .as_deref()
+                            .unwrap_or("default")
+                    ));
+                }
+                notice
             }
         }
         "/connection" => {
@@ -247,13 +265,15 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
                     _ => arg,
                 };
                 models::check_effort(&home, &agent.session.config, arg)?;
-                agent.session.config.reasoning_effort = Some(arg.into());
-                agent.session.save_config()?;
+                let mut cfg = agent.session.config.clone();
+                cfg.reasoning_effort = Some(arg.into());
+                agent.session.switch_choice(cfg, false, true)?;
                 format!("Effort: {arg}")
             }
         }
         "/status" | "/usage" => serde_json::to_string_pretty(&json!({
             "model":agent.session.config.model,"provider":agent.session.config.provider,
+            "reasoning_effort":agent.session.config.reasoning_effort,
             "context":context::info(&agent.session),"usage":agent.session.info.usage,
         }))?,
         "/rename" => {
@@ -262,7 +282,14 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
             format!("Renamed to {arg}")
         }
         "/new" | "/clear" => {
-            agent.session = Session::create(&home, cwd, agent.session.config.clone())?;
+            let cfg = freehand_rs::config::Config::new(
+                freehand_rs::config::settings(&home)?,
+                overrides.clone(),
+                agent.session.config.trusted,
+            )?
+            .interactive(true);
+            let cfg = models::selection(&home, cfg, None, overrides.reasoning_effort.as_deref())?;
+            agent.session = Session::create(&home, cwd, cfg)?;
             format!("New session {}", agent.session.info.id)
         }
         "/fork" | "/branch" => {
@@ -305,15 +332,7 @@ pub async fn command(agent: &mut Agent, input: &str) -> Result<Option<String>> {
             if arg.is_empty() {
                 servers.keys().cloned().collect::<Vec<_>>().join("\n")
             } else {
-                let spec = servers.get(arg).context("unknown MCP server")?;
-                let mut connection = mcp::Connection::open(
-                    agent.http.clone(),
-                    spec.clone(),
-                    std::time::Duration::from_secs(30),
-                )
-                .await?;
-                connection
-                    .tools()
+                crate::mcp_cli::server_tools(&home, agent.http.clone(), arg)
                     .await?
                     .iter()
                     .filter_map(|tool| tool["name"].as_str())
@@ -399,7 +418,13 @@ pub(crate) async fn clipboard(text: &str) -> Result<()> {
             return Ok(());
         }
     }
-    anyhow::bail!("clipboard command is unavailable")
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout().lock();
+    ensure!(out.is_terminal(), "clipboard command is unavailable");
+    write!(out, "\x1b]52;c;{}\x07", STANDARD.encode(text))?;
+    out.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
