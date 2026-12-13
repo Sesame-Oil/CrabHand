@@ -8,7 +8,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -351,10 +350,6 @@ pub(crate) fn rewind_prefix(
     Ok((session.items[..cut].to_vec(), previous))
 }
 
-fn fingerprint(items: &[Value]) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(items)?)))
-}
-
 pub fn trim(session: &mut Session, keep: usize) -> Result<Value> {
     ensure!(keep > 0, "keep at least one recent user turn");
     session.reload_items()?;
@@ -411,7 +406,7 @@ fn replace(session: &mut Session, after: Vec<Value>, cut: usize, event: &str) ->
     session::private_dir(&folder)?;
     let archive = Archive {
         items: session.items.clone(),
-        retained: fingerprint(&after)?,
+        retained: session::fingerprint(&after)?,
         status: session.info.status.clone(),
         unfinished: session.info.unfinished,
         cut: Some(cut),
@@ -449,7 +444,7 @@ pub fn restore(session: &mut Session, id: &str) -> Result<()> {
         );
         crate::provider::convert(&retained, source, target)? == session.items
     } else {
-        archive.retained == fingerprint(&session.items)?
+        archive.retained == session::fingerprint(&session.items)?
     };
     ensure!(
         unchanged,

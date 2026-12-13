@@ -7,7 +7,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -119,6 +119,11 @@ pub struct Session {
     _lock: File,
 }
 
+#[derive(Serialize)]
+struct Transcript<'a> {
+    items: &'a [Value],
+}
+
 #[derive(Serialize, Deserialize)]
 struct ConnectionChange {
     config: Config,
@@ -146,7 +151,10 @@ impl ConnectionChange {
     fn apply(&self, dir: &Path) -> Result<()> {
         write_json(&dir.join("config.json"), &self.config)?;
         write_atomic(&dir.join("prompt.md"), self.prompt.as_bytes())?;
-        write_json(&dir.join("transcript.json"), &json!({"items":self.items}))?;
+        write_json(
+            &dir.join("transcript.json"),
+            &Transcript { items: &self.items },
+        )?;
         write_json(&dir.join("session.json"), &self.info)?;
         fs::remove_file(dir.join("connection-change.json"))?;
         Ok(())
@@ -214,6 +222,12 @@ pub fn trash_list(home: &Path) -> Result<Vec<Info>> {
 }
 
 fn list_directory(root: &Path, cwd: Option<&Path>) -> Result<Vec<Info>> {
+    let mut infos = matching_directory(root, cwd, "")?;
+    infos.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+    Ok(infos)
+}
+
+fn matching_directory(root: &Path, cwd: Option<&Path>, prefix: &str) -> Result<Vec<Info>> {
     let dirs = match fs::read_dir(root) {
         Ok(dirs) => dirs,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -222,20 +236,23 @@ fn list_directory(root: &Path, cwd: Option<&Path>) -> Result<Vec<Info>> {
     let mut infos = Vec::new();
     for entry in dirs {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+        // Filter directory names before opening metadata. Never turn a caller's prefix into a path.
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(prefix) || !entry.file_type()?.is_dir() {
             continue;
         }
         if let Ok(bytes) = fs::read(entry.path().join("session.json")) {
             if let Ok(info) = serde_json::from_slice::<Info>(&bytes) {
-                if entry.file_name().to_str() == Some(&info.id)
-                    && cwd.is_none_or(|cwd| cwd == info.cwd)
-                {
+                if name == info.id && cwd.is_none_or(|cwd| cwd == info.cwd) {
+                    if name == prefix {
+                        return Ok(vec![info]);
+                    }
                     infos.push(info);
                 }
             }
         }
     }
-    infos.sort_by(|a, b| b.updated.total_cmp(&a.updated));
     Ok(infos)
 }
 
@@ -251,12 +268,8 @@ impl std::fmt::Display for SessionLookupError {
 impl std::error::Error for SessionLookupError {}
 
 pub fn find(home: &Path, cwd: &Path, id: Option<&str>) -> Result<Info> {
-    let entries = list(home, if id.is_some() { None } else { Some(cwd) })?;
     if let Some(id) = id {
-        if let Some(exact) = entries.iter().find(|s| s.id == id) {
-            return Ok(exact.clone());
-        }
-        let mut matches = entries.into_iter().filter(|s| s.id.starts_with(id));
+        let mut matches = matching_directory(&root(home), None, id)?.into_iter();
         let first = matches
             .next()
             .ok_or_else(|| SessionLookupError(format!("no Rust session matches {id:?}")))?;
@@ -265,7 +278,7 @@ pub fn find(home: &Path, cwd: &Path, id: Option<&str>) -> Result<Info> {
         }
         return Ok(first);
     }
-    entries
+    list(home, Some(cwd))?
         .into_iter()
         .next()
         .context("no Rust sessions in this working directory yet")
@@ -336,7 +349,7 @@ impl Session {
         let prompt = fs::read_to_string(dir.join("prompt.md"))?;
         let items = read_items(&dir)?;
         let transcript_backup = if let Some(expected) = &info.transcript_hash {
-            let actual = fingerprint(&json!(items))?;
+            let actual = fingerprint(&items)?;
             if *expected != actual {
                 fs::read(dir.join("transcript.last_good.json"))
                     .ok()
@@ -362,8 +375,8 @@ impl Session {
 
     pub fn save(&mut self) -> Result<()> {
         self.info.updated = now();
-        let transcript = json!({"items": self.items});
-        self.info.transcript_hash = Some(fingerprint(&transcript["items"])?);
+        let transcript = Transcript { items: &self.items };
+        self.info.transcript_hash = Some(fingerprint(transcript.items)?);
         write_json(&self.dir.join("transcript.json"), &transcript)?;
         write_json(&self.dir.join("session.json"), &self.info)
     }
@@ -400,7 +413,7 @@ impl Session {
         );
         let mut info = self.info.clone();
         info.updated = now();
-        info.transcript_hash = Some(fingerprint(&json!(items))?);
+        info.transcript_hash = Some(fingerprint(&items)?);
         let change = ConnectionChange {
             config,
             info,
@@ -471,7 +484,7 @@ impl Session {
             items: self.items.clone(),
             info: self.info.clone(),
             provider: self.config.provider,
-            retained: fingerprint(&json!(plan.items))?,
+            retained: fingerprint(&plan.items)?,
             retained_archives: Some(plan.archives.clone()),
         };
         write_json(&self.dir.join("conversation-before-rewind.json"), &backup)?;
@@ -489,7 +502,7 @@ impl Session {
         anyhow::ensure!(
             self.config.provider.transcript() == backup.provider.transcript()
                 && self.info.calls == backup.info.calls
-                && backup.retained == fingerprint(&json!(self.items))?
+                && backup.retained == fingerprint(&self.items)?
                 && backup
                     .retained_archives
                     .as_ref()
@@ -592,8 +605,21 @@ impl Session {
     }
 
     pub fn request_trace(&self, call: usize, body: &Value, purpose: &str) -> Result<()> {
-        let fingerprint = fingerprint(body)?;
-        self.trace(&json!({"type":"request","call":call,"body":body,"purpose":purpose,"sha256":fingerprint}))
+        #[derive(Serialize)]
+        struct Request<'a> {
+            body: &'a Value,
+            call: usize,
+            purpose: &'a str,
+            sha256: String,
+            r#type: &'static str,
+        }
+        self.trace(&Request {
+            body,
+            call,
+            purpose,
+            sha256: fingerprint(body)?,
+            r#type: "request",
+        })
     }
 
     pub fn reload_items(&mut self) -> Result<()> {
@@ -617,13 +643,15 @@ impl Session {
         write_json(&self.dir.join("transcript.last_good.json"), &self.items)
     }
 
-    pub fn trace(&self, value: &Value) -> Result<()> {
+    pub fn trace(&self, value: &impl Serialize) -> Result<()> {
         let path = self.dir.join("trace.jsonl");
         let mut file = private_file(&path, false)?;
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::End(0))?;
-        serde_json::to_writer(&mut file, value)?;
-        file.write_all(b"\n")?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
         Ok(())
     }
 }
@@ -644,9 +672,12 @@ pub fn restore_trashed(home: &Path, id: &str) -> Result<()> {
     move_locked(&former, &target.join(id), lock)
 }
 
-pub fn fingerprint(body: &Value) -> Result<String> {
+pub fn fingerprint<T: Serialize + ?Sized>(body: &T) -> Result<String> {
     use sha2::{Digest, Sha256};
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(body)?)))
+    let mut writer = BufWriter::new(Sha256::new());
+    serde_json::to_writer(&mut writer, body)?;
+    let hash = writer.into_inner().map_err(|err| err.into_error())?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn purge_trashed(home: &Path, id: &str) -> Result<()> {

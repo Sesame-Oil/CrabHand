@@ -7,6 +7,23 @@ of giving the model a shell tool and control over its context.
 **English** · [한국어](README.ko.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) ·
 [Français](README.fr.md) · [Español](README.es.md)
 
+## Measured performance
+
+CrabHand reads metadata only for matching session IDs, buffers trace writes, and verifies requests one at a time.
+The terminal renders just the visible rows of a draft, and model selection reads the catalog once per choice.
+
+| Local operation | Before | After | Reduction |
+|---|---:|---:|---:|
+| Look up an exact ID among 512 sessions | 4.925 ms | 0.118 ms | 97.6% |
+| Write one 1.2 MB request to the trace | 177.118 ms | 3.878 ms | 97.8% |
+| Run `stats --all` on a 25.5 MB trace | 36.272 ms | 27.978 ms | 22.9% |
+| Peak memory for `trace --verify` on 64 requests | 81.12 MB | 8.06 MB | 90.1% |
+| Save a session with 2,048 messages | 11.016 ms | 11.042 ms | Essentially unchanged |
+
+These are medians from local release builds on macOS arm64 with synthetic data, not model response times or
+API cost savings. [Measurement details (Korean)](rust/PORT-RESULTS.ko.md#세션-성능과-입력-보존) ·
+[Benchmark code](rust/tests/session.rs)
+
 ## Quick start
 
 On Linux or macOS, install Rust 1.85 or later, a C compiler, and Bash. Then build from this repository:

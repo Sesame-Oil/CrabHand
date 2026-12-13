@@ -816,3 +816,42 @@ async fn browser_search_includes_older_replies_and_excludes_tool_output() {
         format!("…{}긴답변 here", "너".repeat(40))
     );
 }
+
+#[test]
+fn model_selection_preserves_explicit_effort_without_options_and_rereads_updated_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg = config::Config::new(Default::default(), Default::default(), false).unwrap();
+    let cfg = freehand_rs::models::selection(home, cfg, Some("local-start"), Some("low")).unwrap();
+    for value in [10000, 20000] {
+        let data = json!({"models":{"local-next":{"context_window":value}}});
+        freehand_rs::session::write_json(&home.join("models.json"), &data).unwrap();
+        let next =
+            freehand_rs::models::selection(home, cfg.clone(), Some("local-next"), None).unwrap();
+        assert_eq!(next.context_window, Some(value));
+        assert_eq!(next.reasoning_effort.as_deref(), Some("low"));
+    }
+}
+
+#[test]
+#[ignore = "manual benchmark with the same bundled catalog before and after a change"]
+fn measure_catalog_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::write(
+        home.join("models.json"),
+        include_bytes!("../../src/freehand/model-metadata.json"),
+    )
+    .unwrap();
+    let cfg = config::Config::new(Default::default(), Default::default(), false).unwrap();
+    let mut samples = [0u128; 11];
+    for elapsed in &mut samples {
+        let start = std::time::Instant::now();
+        let selected =
+            freehand_rs::models::selection(home, cfg.clone(), Some("gpt-6-astra"), None).unwrap();
+        *elapsed = start.elapsed().as_micros();
+        assert!(selected.context_window.is_some());
+    }
+    samples.sort_unstable();
+    println!("selection: {} μs", samples[5]);
+}

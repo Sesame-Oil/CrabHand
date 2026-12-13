@@ -197,35 +197,53 @@ impl Composer {
     // Use terminal cell widths for layout; byte or character counts can put the cursor inside a wide glyph.
     fn display(&self, columns: usize, height: usize) -> (Vec<String>, usize, usize) {
         let columns = columns.max(1);
-        let mut rows = vec![String::new()];
+        let height = height.max(1);
+        if self.chars.len() < columns
+            && self.chars.iter().all(|c| c.is_ascii_graphic() || *c == ' ')
+        {
+            return (vec![self.text()], 0, self.cursor);
+        }
+        // Lines ending before this point cannot be visible, even if every line fits without wrapping.
+        let first = self.chars[..self.cursor]
+            .iter()
+            .rev()
+            .enumerate()
+            .filter(|(_, c)| **c == '\n')
+            .nth(height - 1)
+            .map_or(0, |(distance, _)| self.cursor - distance);
+        let mut rows = VecDeque::from([String::new()]);
         let mut col = 0;
-        let mut caret = (0, 0);
-        for (at, c) in self.chars.iter().copied().chain(['\0']).enumerate() {
+        let mut caret = None;
+        for at in first..=self.chars.len() {
+            let c = self.chars.get(at).copied().unwrap_or('\0');
             let w = width(c);
-            if (col + w > columns || (at == self.cursor && col == columns)) && c != '\n' {
-                rows.push(String::new());
+            let wrap = (col + w > columns || (at == self.cursor && col == columns)) && c != '\n';
+            if at == self.cursor && !wrap {
+                caret = Some((rows.len() - 1, col.min(columns - 1)));
+            }
+            if wrap || c == '\n' {
+                if rows.len() == height {
+                    if caret.is_some() {
+                        break;
+                    }
+                    let mut row = rows.pop_front().unwrap();
+                    row.clear();
+                    rows.push_back(row);
+                } else {
+                    rows.push_back(String::new());
+                }
                 col = 0;
+                if at == self.cursor && wrap {
+                    caret = Some((rows.len() - 1, 0));
+                }
             }
-            if at == self.cursor {
-                caret = (rows.len() - 1, col.min(columns - 1));
-            }
-            if at == self.chars.len() {
-                break;
-            }
-            if c == '\n' {
-                rows.push(String::new());
-                col = 0;
-            } else if w <= columns {
-                rows.last_mut().unwrap().push(c);
+            if c != '\n' && at < self.chars.len() && w <= columns {
+                rows.back_mut().unwrap().push(c);
                 col += w;
             }
         }
-        let first = caret.0.saturating_add(1).saturating_sub(height);
-        (
-            rows.into_iter().skip(first).take(height).collect(),
-            caret.0 - first,
-            caret.1,
-        )
+        let (row, column) = caret.expect("cursor is inside the draft");
+        (rows.into(), row, column)
     }
 
     fn vertical(&mut self, up: bool) -> bool {
@@ -965,10 +983,12 @@ impl View {
                 .map(|(choice, label)| (choice.as_str(), label.as_str()))
                 .collect();
         }
-        let text = self.input.text();
-        if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+        if self.input.chars.first() != Some(&'/')
+            || self.input.chars.iter().any(|c| c.is_whitespace())
+        {
             return Vec::new();
         }
+        let text = self.input.text();
         let exact = |(name, _): &&(String, String)| name.starts_with(&text);
         self.commands
             .iter()
@@ -1012,6 +1032,10 @@ impl View {
             }
         }
         let remaining = limit.saturating_sub(rows.len());
+        if remaining == 0 {
+            rows.reverse();
+            return rows;
+        }
         rows.extend(
             self.banner
                 .banner(width)
@@ -2767,6 +2791,52 @@ mod tests {
         let row = view.lines.back().unwrap();
         assert!(!row.display(false).contains("Complete output"));
         assert!(row.display(true).contains("Complete output"));
+    }
+
+    #[test]
+    #[ignore = "local timing only: run in release mode without other tests"]
+    fn measure_composer_viewport() {
+        use std::hint::black_box;
+        for (name, text, iterations) in [
+            ("multi", "가a\n".repeat(25_000), 50),
+            ("single", "가a ".repeat(25_000), 50),
+            ("short", "hello world".into(), 50_000),
+        ] {
+            let mut input = Composer::default();
+            input.set(&text);
+            let mut samples = [0; 9];
+            for ns in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    black_box(black_box(&input).display(90, 8));
+                }
+                *ns = start.elapsed().as_nanos() / iterations;
+            }
+            samples.sort_unstable();
+            println!("{name}: {} ns", samples[4]);
+        }
+    }
+
+    #[test]
+    fn viewport_retains_wrapped_rows_before_the_cursor_and_stops_after_visible_lines() {
+        let mut input = Composer::default();
+        input.set(&format!(
+            "{}가나다라\nabc\n{}",
+            "old\n".repeat(25000),
+            "next\n".repeat(25000)
+        ));
+        input.cursor = 100006;
+        assert_eq!(
+            input.display(4, 2),
+            (vec!["다라".into(), "abc".into()], 1, 1)
+        );
+        input.cursor = 100004;
+        assert_eq!(
+            input.display(4, 2),
+            (vec!["가나".into(), "다라".into()], 1, 3)
+        );
+        input.cursor = 0;
+        assert_eq!(input.display(4, 1), (vec!["old".into()], 0, 0));
     }
 
     #[test]

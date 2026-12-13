@@ -116,7 +116,10 @@ impl std::fmt::Display for UnsupportedEffort {
 impl std::error::Error for UnsupportedEffort {}
 
 pub fn check_effort(home: &Path, cfg: &Config, effort: &str) -> Result<(), UnsupportedEffort> {
-    let levels = efforts(home, cfg);
+    validate_effort(cfg, effort, &efforts(home, cfg))
+}
+
+fn validate_effort(cfg: &Config, effort: &str, levels: &[&str]) -> Result<(), UnsupportedEffort> {
     if levels.contains(&effort) {
         Ok(())
     } else if levels.is_empty() {
@@ -134,7 +137,11 @@ pub fn check_effort(home: &Path, cfg: &Config, effort: &str) -> Result<(), Unsup
 }
 
 pub fn fit_effort(home: &Path, cfg: &mut Config) {
-    let Some(offered) = known_efforts(&cached(home), cfg) else {
+    fit_cached_effort(&cached(home), cfg);
+}
+
+fn fit_cached_effort(cache: &Value, cfg: &mut Config) {
+    let Some(offered) = known_efforts(cache, cfg) else {
         return;
     };
     let current = cfg.reasoning_effort.as_deref().unwrap_or("high");
@@ -161,7 +168,10 @@ static WINDOWS: LazyLock<Value> = LazyLock::new(|| {
 });
 
 pub fn context_window(home: &Path, model: &str) -> Option<usize> {
-    let cache = cached(home);
+    cached_window(&cached(home), model)
+}
+
+fn cached_window(cache: &Value, model: &str) -> Option<usize> {
     let base = usage::base_model(model);
     // A provider's live limit belongs to the exact ID, never to another provider's alias.
     window(&cache["models"][model]["context_window"])
@@ -187,14 +197,17 @@ pub fn selection(
         );
         cfg.set_model(model.into());
     }
+    // Use one snapshot for both lookups; the next selection will pick up catalog refreshes.
+    let cache = cached(home);
     if cfg.context_window.is_none() {
-        cfg.context_window = context_window(home, &cfg.model);
+        cfg.context_window = cached_window(&cache, &cfg.model);
     }
     if let Some(effort) = effort {
-        check_effort(home, &cfg, effort)?;
+        let levels = known_efforts(&cache, &cfg).unwrap_or_else(|| LEVELS[1..].to_vec());
+        validate_effort(&cfg, effort, &levels)?;
         cfg.reasoning_effort = Some(effort.into());
     } else {
-        fit_effort(home, &mut cfg);
+        fit_cached_effort(&cache, &mut cfg);
     }
     cfg.validate()?;
     Ok(cfg)

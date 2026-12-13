@@ -295,12 +295,24 @@ pub async fn check(
     Ok(())
 }
 
-fn lines(file: &Path) -> impl Iterator<Item = Value> {
+// Skip request bodies and response output: a trace can repeat the entire conversation on every call.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct TraceUsage {
+    r#type: Value,
+    time: Value,
+    model: Value,
+    accounting: Value,
+    usage: Value,
+}
+
+fn lines<T: serde::de::DeserializeOwned>(file: &Path) -> impl Iterator<Item = T> {
     fs::File::open(file)
         .ok()
         .into_iter()
         .flat_map(|file| BufReader::new(file).split(b'\n'))
         .map_while(Result::ok)
+        .filter(|bytes| bytes.trim_ascii_start().starts_with(b"{"))
         .filter_map(|bytes| serde_json::from_str(&String::from_utf8_lossy(&bytes)).ok())
 }
 
@@ -361,7 +373,7 @@ fn external_usage(
         let mut model = String::new();
         let mut total = None;
         let mut calls = 0;
-        for row in lines(&file) {
+        for row in lines::<Value>(&file) {
             let payload = &row["payload"];
             if row["type"] == "turn_context" {
                 if let Some(value) = payload["model"].as_str().filter(|s| !s.is_empty()) {
@@ -402,7 +414,7 @@ fn external_usage(
         }
         let mut seen = HashSet::new();
         let sid = file.file_stem().unwrap_or_default().to_string_lossy();
-        for row in lines(&file).filter(|row| row["type"] == "assistant") {
+        for row in lines::<Value>(&file).filter(|row| row["type"] == "assistant") {
             let message = &row["message"];
             let id = message["id"].as_str();
             let request_id = row["requestId"].as_str();
@@ -439,13 +451,16 @@ pub fn stats(home: &Path, cwd: &Path, all: bool, days: f64, by_model: bool) -> R
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        for call in lines(&dir.join("trace.jsonl")).filter(|row| row["type"] == "response") {
-            if call["time"].as_f64().is_some_and(|time| time < since) {
+        for call in
+            lines::<TraceUsage>(&dir.join("trace.jsonl")).filter(|row| row.r#type == "response")
+        {
+            if call.time.as_f64().is_some_and(|time| time < since) {
                 continue;
             }
-            let total = serde_json::from_value::<Total>(call["accounting"].clone())
-                .unwrap_or_else(|_| from_wire(&call["usage"]));
-            let model = call["model"]
+            let total = serde_json::from_value::<Total>(call.accounting)
+                .unwrap_or_else(|_| from_wire(&call.usage));
+            let model = call
+                .model
                 .as_str()
                 .or_else(|| cfg["model"].as_str())
                 .unwrap_or_default();

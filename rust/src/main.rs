@@ -721,17 +721,18 @@ fn emit_output(output: Option<&Path>, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn trace_requests(file: &Path) -> Result<Vec<Value>> {
+fn visit_requests(file: &Path, mut visit: impl FnMut(usize, Value) -> Result<()>) -> Result<()> {
     use std::io::BufRead;
     let lines = io::BufReader::new(fs::File::open(file)?).lines();
-    let mut requests = Vec::new();
+    let mut number = 0;
     for line in lines {
         let event: Value = serde_json::from_str(&line?).context("invalid trace record")?;
         if event["type"] == "request" {
-            requests.push(event);
+            number += 1;
+            visit(number, event)?;
         }
     }
-    Ok(requests)
+    Ok(())
 }
 
 fn show_skills(home: &Path, cwd: &Path, trusted: bool) {
@@ -1179,11 +1180,15 @@ async fn run(args: Args) -> Result<ExitCode> {
             let s = session::find(&home, &cwd, id.as_deref())?;
             let file = home.join("rust-sessions").join(s.id).join("trace.jsonl");
             if let Some(number) = request {
-                let requests = trace_requests(&file)?;
-                let row = number
-                    .checked_sub(1)
-                    .and_then(|index| requests.get(index))
-                    .context("no such request")?;
+                let mut selected = None;
+                // Still validate the rest of the file before emitting anything.
+                visit_requests(&file, |index, row| {
+                    if index == number {
+                        selected = Some(row);
+                    }
+                    Ok(())
+                })?;
+                let row = selected.context("no such request")?;
                 emit_output(
                     output.as_deref(),
                     &(serde_json::to_string_pretty(&row["body"])? + "\n"),
@@ -1191,18 +1196,18 @@ async fn run(args: Args) -> Result<ExitCode> {
             } else if verify {
                 let mut verified = 0;
                 let mut legacy = 0;
-                for (index, row) in trace_requests(&file)?.iter().enumerate() {
+                visit_requests(&file, |number, row| {
                     if let Some(hash) = row["sha256"].as_str() {
                         anyhow::ensure!(
                             session::fingerprint(&row["body"])? == hash,
-                            "request {} differs from its digest",
-                            index + 1
+                            "request {number} differs from its digest"
                         );
                         verified += 1;
                     } else {
                         legacy += 1;
                     }
-                }
+                    Ok(())
+                })?;
                 println!("Verified {verified} requests. {legacy} older entries have no digest.");
             } else {
                 io::copy(&mut fs::File::open(file)?, &mut io::stdout().lock())?;
