@@ -130,15 +130,12 @@ struct Job {
 struct ModelSelection {
     config: Config,
     remember_model: bool,
+    remember_effort: bool,
 }
 
 impl ModelSelection {
     fn apply(self, session: &mut Session) -> Result<()> {
-        if self.remember_model {
-            session.switch_model(self.config)
-        } else {
-            session.switch_config(self.config)
-        }
+        session.switch_choice(self.config, self.remember_model, self.remember_effort)
     }
 }
 
@@ -505,7 +502,10 @@ async fn status(
         .iter()
         .map(|(session, running)| {
             let pending = running.pending.as_ref().map(|next| &next.config.model);
-            (session, json!({"steerable":running.steer.is_some(),"pending_model":pending}))
+            (
+                session,
+                json!({"steerable":running.steer.is_some(),"pending_model":pending}),
+            )
         })
         .collect();
     let latest = job.latest();
@@ -712,14 +712,19 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             let mut job = shared.lock().unwrap();
             let failure = result.err().map(|e| e.to_string());
             // Apply before constructing the next message or its steering channel.
-            let pending = job.active.get_mut(&running).and_then(|active| active.pending.take());
-            let model_error = pending.and_then(|next| next.apply(&mut agent.session).err())
+            let pending = job
+                .active
+                .get_mut(&running)
+                .and_then(|active| active.pending.take());
+            let model_error = pending
+                .and_then(|next| next.apply(&mut agent.session).err())
                 .map(|e| format!("Could not change model: {e}"));
             job.push(
                 &running,
                 json!({"type":"result","status":agent.session.info.status,"error":failure,"model_error":model_error}),
             );
-            if failure.is_none() && model_error.is_none()
+            if failure.is_none()
+                && model_error.is_none()
                 && job
                     .active
                     .get(&running)

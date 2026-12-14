@@ -180,6 +180,67 @@ fn text_content(value: &Value) -> String {
     }
 }
 
+// Normalize the outgoing copy only: users must be able to reopen their original transcript.
+fn normalize(block: &mut Value) {
+    let kind = block["type"].as_str().unwrap_or_default();
+    let mut fixed = match kind {
+        "input_text" | "output_text" if block["text"].is_string() => {
+            json!({"type":"text","text":block["text"]})
+        }
+        "image_url"
+            if block["image_url"]["url"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            return;
+        }
+        "image" | "image_url" | "input_image" => {
+            let mut detail = &block["detail"];
+            let url = if kind == "image" {
+                let source = &block["source"];
+                match (
+                    source["type"].as_str(),
+                    source["media_type"].as_str(),
+                    source["data"].as_str(),
+                ) {
+                    (Some("url"), _, _) => source["url"].as_str().map(String::from),
+                    (
+                        Some("base64"),
+                        Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")),
+                        Some(data),
+                    ) if !data.is_empty() => Some(format!("data:{mime};base64,{data}")),
+                    _ => None,
+                }
+            } else {
+                let mut raw = &block["image_url"];
+                while raw.is_object() {
+                    detail = raw.get("detail").unwrap_or(detail);
+                    if raw["url"].as_str().is_some_and(|s| !s.is_empty()) {
+                        raw = &raw["url"];
+                        break;
+                    }
+                    raw = &raw["image_url"];
+                }
+                raw.as_str().map(String::from)
+            };
+            if let Some(url) = url.filter(|s| !s.is_empty()) {
+                let mut image = json!({"url":url});
+                if matches!(detail.as_str(), Some("auto" | "low" | "high")) {
+                    image["detail"] = detail.clone();
+                }
+                json!({"type":"image_url","image_url":image})
+            } else {
+                json!({"type":"text","text":"[harness] image not sent: missing or invalid image URL or source."})
+            }
+        }
+        _ => return,
+    };
+    if let Some(cache) = block.get("cache_control") {
+        fixed["cache_control"] = cache.clone();
+    }
+    *block = fixed;
+}
+
 pub(super) fn request(cfg: &Config, items: &[Value], prompt: &str, parameters: Value) -> Value {
     let url = reqwest::Url::parse(&cfg.api_base).ok();
     let host = url
@@ -234,6 +295,9 @@ pub(super) fn request(cfg: &Config, items: &[Value], prompt: &str, parameters: V
     let mut ids = BTreeMap::new();
     for item in items {
         let mut message = item.clone();
+        if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+            parts.iter_mut().for_each(normalize);
+        }
         match message["role"].as_str() {
             Some("assistant") => {
                 let fields = message

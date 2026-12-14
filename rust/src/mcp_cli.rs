@@ -148,6 +148,10 @@ fn spec(home: &Path, server: &str) -> Result<Spec> {
         .with_context(|| format!("no MCP server named {server:?}"))
 }
 
+pub(crate) async fn server_tools(home: &Path, http: Client, name: &str) -> Result<Vec<Value>> {
+    connect(home, http, name, 30.0).await?.tools().await
+}
+
 async fn connect(
     home: &Path,
     http: Client,

@@ -1001,6 +1001,53 @@ impl Assembly {
     }
 }
 
+// Pings can accompany genuine long thinking, but they must not keep a stalled reply alive forever.
+struct StreamClock {
+    idle: std::time::Duration,
+    traffic: Instant,
+    progress: Instant,
+}
+
+impl StreamClock {
+    fn new(idle: std::time::Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            idle,
+            traffic: now,
+            progress: now,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        (self.traffic + self.idle).min(self.progress + self.idle.saturating_mul(4))
+    }
+
+    fn received(&mut self, progress: bool) {
+        self.traffic = Instant::now();
+        if progress {
+            self.progress = self.traffic;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pings_extend_silence_but_only_reply_data_refreshes_the_stall_budget() {
+    let second = std::time::Duration::from_secs(1);
+    let mut clock = StreamClock::new(2 * second);
+    assert_eq!(clock.deadline(), Instant::now() + 2 * second);
+    for _ in 0..4 {
+        tokio::time::advance(second).await;
+        clock.received(false);
+    }
+    clock.received(true);
+    for _ in 0..8 {
+        assert!(clock.deadline() > Instant::now());
+        tokio::time::advance(second).await;
+        clock.received(false);
+    }
+    assert_eq!(clock.deadline(), Instant::now());
+}
+
 async fn stream(
     response: reqwest::Response,
     cfg: &Config,
@@ -1012,20 +1059,25 @@ async fn stream(
     let mut assembly = Assembly::default();
     let mut stream = response.bytes_stream();
     let mut size = 0;
-    let idle = cfg.stream_idle_timeout();
-    let mut deadline = Instant::now() + idle;
-    while let Some(chunk) = timeout_at(deadline, stream.next())
+    let mut clock = StreamClock::new(cfg.stream_idle_timeout());
+    while let Some(chunk) = timeout_at(clock.deadline(), stream.next())
         .await
         .map_err(|_| StreamInterrupted)?
     {
         let chunk = chunk.map_err(|_| StreamInterrupted)?;
+        if Instant::now() >= clock.deadline() {
+            return Err(
+                anyhow::Error::new(StreamInterrupted).context("stream stalled without reply data")
+            );
+        }
+        clock.received(false);
         size += chunk.len();
         if size > MAX_RESPONSE {
             bail!("model stream exceeded 32 MB");
         }
         sse.push(&chunk, |event| {
             if assembly.event(provider, event, retry_after, &mut on_delta)? {
-                deadline = Instant::now() + idle;
+                clock.received(true);
             }
             Ok(())
         })?;

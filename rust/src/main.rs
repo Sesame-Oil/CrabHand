@@ -68,6 +68,9 @@ struct Args {
     resume: Option<String>,
     #[arg(long, visible_alias = "fork-session")]
     fork: bool,
+    /// Explicitly move a resumed conversation and its history to the supplied connection.
+    #[arg(long)]
+    switch_connection: bool,
     /// Retry the unfinished turn without appending a new prompt.
     #[arg(long, group = "headless")]
     resume_pending: bool,
@@ -110,6 +113,11 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Use earned Codex reset credits automatically in the last five minutes before expiry.
+    AutoReset {
+        #[arg(default_value = "status", value_parser = ["status", "on", "off", "watch-once"])]
+        action: String,
+    },
     /// Sign in with ChatGPT, save an API key, or configure Google Vertex AI.
     Login {
         #[arg(value_name = "SERVICE", default_value = "chatgpt")]
@@ -161,6 +169,10 @@ enum Action {
     Status,
     /// List models from the configured provider.
     Models {
+        #[arg(long)]
+        api_base: Option<String>,
+        #[arg(long)]
+        api_key_env: Option<String>,
         #[arg(long, value_enum)]
         provider: Option<Provider>,
         #[arg(long)]
@@ -399,6 +411,12 @@ struct MissingApiCredentials(String);
 
 impl std::fmt::Display for MissingApiCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return write!(
+                f,
+                "Name the key variable for this address with --api-key-env."
+            );
+        }
         write!(f, "Not signed in. Set ${} or run `crabhand login`.", self.0)
     }
 }
@@ -461,11 +479,20 @@ fn find_config(
         if args.fork {
             s = s.fork_at(s.items.len())?;
         }
-        if overrides.provider.is_some()
-            || overrides.api_base.is_some()
-            || overrides.api_key_env.is_some()
-            || overrides.auth.is_some()
-        {
+        let bound: Vec<_> = [
+            (overrides.provider.is_some(), "--provider"),
+            (overrides.api_base.is_some(), "--api-base"),
+            (overrides.api_key_env.is_some(), "--api-key-env"),
+            (overrides.auth.is_some(), "--auth"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect();
+        if args.switch_connection {
+            anyhow::ensure!(
+                !bound.is_empty(),
+                "--switch-connection needs connection options"
+            );
             let mut cfg = s.config.with_overrides(overrides)?;
             freehand_rs::models::fit_effort(home, &mut cfg);
             if cfg.context_window.is_none() {
@@ -473,11 +500,17 @@ fn find_config(
             }
             s.switch_config(cfg)?;
         } else {
+            if !bound.is_empty() {
+                eprintln!("Ignored for a resumed session: {}.", bound.join(", "));
+            }
+            // A one-off model must not reroute a gateway or change the stored transcript format.
             if let Some(model) = overrides.model {
-                let cfg = freehand_rs::models::selection(home, s.config.clone(), Some(&model), None)?;
-                s.switch_config(cfg)?;
+                let gateway = s.config.connection_gateway.take();
+                s.config = freehand_rs::models::selection(home, s.config, Some(&model), None)?;
+                s.config.connection_gateway = gateway;
             }
             if let Some(effort) = overrides.reasoning_effort {
+                freehand_rs::models::check_effort(home, &s.config, &effort)?;
                 s.config.reasoning_effort = Some(effort);
             }
             if let Some(snapshots) = overrides.snapshots {
@@ -496,12 +529,25 @@ fn find_config(
         }
         return Ok(s);
     }
+    anyhow::ensure!(
+        !args.switch_connection,
+        "--switch-connection requires an existing session"
+    );
+    if overrides.provider == Some(Provider::OpenaiChat)
+        && (overrides.api_base.is_none() || overrides.model.is_none())
+    {
+        bail!("--provider openai-chat needs --api-base and --model");
+    }
     let decision = config::project_trust(home, cwd)?;
     let project = commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
     let has_instructions = cwd.join("AGENTS.md").is_file()
         || cwd.join("CLAUDE.md").is_file()
         || project.join("AGENTS.md").is_file()
-        || project.join("CLAUDE.md").is_file();
+        || project.join("CLAUDE.md").is_file()
+        || commands::skill_dirs(home, cwd, true)
+            .iter()
+            .skip(1)
+            .any(|dir| dir.is_dir());
     let trusted = if decision.is_none()
         && !args.trust_project
         && args.print.is_none()
@@ -515,6 +561,11 @@ fn find_config(
     } else {
         args.trust_project || decision == Some(true)
     };
+    if !trusted && has_instructions && args.print.is_some() {
+        eprintln!(
+            "Project instructions and skills are disabled. Use --trust-project to include them."
+        );
+    }
     let mut cfg =
         Config::new(config::settings(home)?, overrides, trusted)?.interactive(args.print.is_none());
     if let Some(effort) = &args.effort {
@@ -587,7 +638,11 @@ async fn send_turn(
         "cache_write_tokens":stats.cache_write_tokens,
         "output_tokens":stats.output_tokens,"cost_usd":stats.cost_usd});
     let report = |summary: &str| {
-        json!({"type":"result","status":agent.session.info.status,"summary":summary,
+        let status = match agent.session.info.status.as_str() {
+            "done" if was_resumed && input.is_some() => "replied",
+            status => status,
+        };
+        json!({"type":"result","status":status,"summary":summary,
         "session":path,"model":agent.session.config.model,"usage":usage})
     };
     match result {
@@ -671,17 +726,18 @@ fn emit_output(output: Option<&Path>, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn trace_requests(file: &Path) -> Result<Vec<Value>> {
+fn visit_requests(file: &Path, mut visit: impl FnMut(usize, Value) -> Result<()>) -> Result<()> {
     use std::io::BufRead;
     let lines = io::BufReader::new(fs::File::open(file)?).lines();
-    let mut requests = Vec::new();
+    let mut number = 0;
     for line in lines {
         let event: Value = serde_json::from_str(&line?).context("invalid trace record")?;
         if event["type"] == "request" {
-            requests.push(event);
+            number += 1;
+            visit(number, event)?;
         }
     }
-    Ok(requests)
+    Ok(())
 }
 
 fn show_skills(home: &Path, cwd: &Path, trusted: bool) {
@@ -747,6 +803,12 @@ async fn run(args: Args) -> Result<ExitCode> {
     let http = auth::client()?;
     let store = Store::new(&home, http.clone());
     match args.command {
+        Some(Action::AutoReset { action }) if action == "watch-once" => {
+            println!("{}", codex_reset::watch_once(&home).await?);
+        }
+        Some(Action::AutoReset { action }) => {
+            println!("{}", codex_reset::command(&home, &action).await?)
+        }
         Some(Action::Login {
             service,
             key_env,
@@ -871,6 +933,8 @@ async fn run(args: Args) -> Result<ExitCode> {
             }
         }
         Some(Action::Models {
+            api_base,
+            api_key_env,
             provider,
             sync,
             catalog_url,
@@ -882,6 +946,8 @@ async fn run(args: Args) -> Result<ExitCode> {
             }
             let mut overrides = overrides;
             overrides.provider = provider.or(overrides.provider);
+            overrides.api_base = api_base.or(overrides.api_base);
+            overrides.api_key_env = api_key_env.or(overrides.api_key_env);
             let cfg = Config::new(config::settings(&home)?, overrides, false)?;
             let models = match freehand_rs::models::discover(&home, &http, &store, &cfg).await {
                 Ok(models) => models,
@@ -959,7 +1025,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             cfg.snapshots = false;
             cfg.auto_resume_usage_limit = false;
             cfg.runtime.compaction = None;
-            cfg.max_turns = 4;
+            cfg.max_turns = Some(4);
             maintenance::check(&home, cfg, store, http).await?;
         }
         Some(Action::Gc { days, dry_run }) => {
@@ -1125,11 +1191,15 @@ async fn run(args: Args) -> Result<ExitCode> {
             let s = session::find(&home, &cwd, id.as_deref())?;
             let file = home.join("rust-sessions").join(s.id).join("trace.jsonl");
             if let Some(number) = request {
-                let requests = trace_requests(&file)?;
-                let row = number
-                    .checked_sub(1)
-                    .and_then(|index| requests.get(index))
-                    .context("no such request")?;
+                let mut selected = None;
+                // Still validate the rest of the file before emitting anything.
+                visit_requests(&file, |index, row| {
+                    if index == number {
+                        selected = Some(row);
+                    }
+                    Ok(())
+                })?;
+                let row = selected.context("no such request")?;
                 emit_output(
                     output.as_deref(),
                     &(serde_json::to_string_pretty(&row["body"])? + "\n"),
@@ -1137,18 +1207,18 @@ async fn run(args: Args) -> Result<ExitCode> {
             } else if verify {
                 let mut verified = 0;
                 let mut legacy = 0;
-                for (index, row) in trace_requests(&file)?.iter().enumerate() {
+                visit_requests(&file, |number, row| {
                     if let Some(hash) = row["sha256"].as_str() {
                         anyhow::ensure!(
                             session::fingerprint(&row["body"])? == hash,
-                            "request {} differs from its digest",
-                            index + 1
+                            "request {number} differs from its digest"
                         );
                         verified += 1;
                     } else {
                         legacy += 1;
                     }
-                }
+                    Ok(())
+                })?;
                 println!("Verified {verified} requests. {legacy} older entries have no digest.");
             } else {
                 io::copy(&mut fs::File::open(file)?, &mut io::stdout().lock())?;
@@ -1203,7 +1273,7 @@ async fn run(args: Args) -> Result<ExitCode> {
                 );
                 return Ok(ExitCode::from(2));
             }
-            let session = match find_config(&home, &cwd, &args, overrides, &store) {
+            let session = match find_config(&home, &cwd, &args, overrides.clone(), &store) {
                 Err(error) if error.is::<freehand_rs::models::UnsupportedEffort>() => {
                     eprintln!("{error}");
                     return Ok(ExitCode::from(2));
@@ -1230,9 +1300,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                 store,
                 http,
             };
-            let _codex_reset = (!args.resume_pending && task.is_none()
-                && (args.tui || io::stdin().is_terminal()))
-                .then(|| codex_reset::start(&home));
+            let _codex_reset =
+                (!args.resume_pending && task.is_none() && (args.tui || io::stdin().is_terminal()))
+                    .then(|| codex_reset::start(&home));
             if args.resume_pending {
                 send_turn(&mut agent, None, args.json, false).await?;
             } else if let Some(task) = task {
@@ -1247,16 +1317,16 @@ async fn run(args: Args) -> Result<ExitCode> {
             } else if args.tui
                 || (!args.line && io::stdin().is_terminal() && io::stdout().is_terminal())
             {
-                terminal::run(home, agent, args.image, args.initial).await?;
+                terminal::run(home, agent, args.image, args.initial, &overrides).await?;
             } else {
                 eprintln!(
-                    "Freehand Rust · {} · {} · /exit to leave",
+                    "CrabHand · {} · {} · /exit to leave",
                     agent.session.info.cwd.display(),
                     agent.session.config.model
                 );
                 if !args.trust_project
                     && !agent.session.config.trusted
-                    && cwd.join("AGENTS.md").is_file()
+                    && agent.session.info.cwd.join("AGENTS.md").is_file()
                 {
                     eprintln!(
                         "Project instructions are disabled. Use --trust-project to include them in a new session."
@@ -1270,6 +1340,7 @@ async fn run(args: Args) -> Result<ExitCode> {
                     interactive::include_images(&agent.session.info.cwd, &initial, &mut images);
                     let initial = expand(&home, &agent, &initial);
                     send_turn(&mut agent, Some((&initial, &images)), false, true).await?;
+                    interactive::show_next(&agent).await;
                     images.clear();
                 }
                 while let Some(input) = line("› ")? {
@@ -1295,7 +1366,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                         }
                         "/help" => {
                             for &(_, name, about) in terminal::layout::COMMANDS {
-                                if name != "/rewind" { println!("{name}  {about}"); }
+                                if name != "/rewind" {
+                                    println!("{name}  {about}");
+                                }
                             }
                             println!("/exit  leave");
                             for (name, command) in commands::available(
@@ -1309,8 +1382,15 @@ async fn run(args: Args) -> Result<ExitCode> {
                         }
                         _ => {}
                     }
-                    match interactive::command(&mut agent, &input).await {
+                    let previous = agent.session.info.id.clone();
+                    match interactive::command(&mut agent, &input, &overrides).await {
                         Ok(Some(response)) => {
+                            if previous != agent.session.info.id && !images.is_empty() {
+                                images.clear();
+                                eprintln!(
+                                    "Session changed. Previous images detached; attach them again to send here."
+                                );
+                            }
                             println!("{response}");
                             continue;
                         }
@@ -1326,8 +1406,9 @@ async fn run(args: Args) -> Result<ExitCode> {
                     }
                     let input = expand(&home, &agent, &input);
                     let message = (!retry).then_some((input.as_str(), images.as_slice()));
-                    if let Err(error) = send_turn(&mut agent, message, false, true).await {
-                        eprintln!("Error: {error:#}");
+                    match send_turn(&mut agent, message, false, true).await {
+                        Ok(_) => interactive::show_next(&agent).await,
+                        Err(error) => eprintln!("Error: {error:#}"),
                     }
                     images.clear();
                 }

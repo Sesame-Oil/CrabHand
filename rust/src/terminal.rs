@@ -22,7 +22,9 @@ use crossterm::{
 };
 use freehand_rs::{
     agent::{Agent, Steering, UserShell},
-    commands, config::Config, models,
+    commands,
+    config::Config,
+    models,
 };
 use serde_json::Value;
 use std::{
@@ -43,7 +45,7 @@ use layout::{Footer, Palette, fit};
 use model_cache::ModelCache;
 
 const SCROLLBACK_ROWS: usize = 5000;
-const INPUT_LIMIT: usize = 64_000;
+const EDITOR_BYTES: usize = 16 * 1024 * 1024;
 
 struct Screen(io::Stdout, bool);
 impl Screen {
@@ -147,10 +149,7 @@ struct Composer {
 
 impl Composer {
     fn insert(&mut self, text: impl IntoIterator<Item = char>) {
-        let chars: Vec<_> = text
-            .into_iter()
-            .take(INPUT_LIMIT.saturating_sub(self.chars.len()))
-            .collect();
+        let chars: Vec<_> = text.into_iter().collect();
         let count = chars.len();
         self.chars.splice(self.cursor..self.cursor, chars);
         self.cursor += count;
@@ -198,35 +197,53 @@ impl Composer {
     // Use terminal cell widths for layout; byte or character counts can put the cursor inside a wide glyph.
     fn display(&self, columns: usize, height: usize) -> (Vec<String>, usize, usize) {
         let columns = columns.max(1);
-        let mut rows = vec![String::new()];
+        let height = height.max(1);
+        if self.chars.len() < columns
+            && self.chars.iter().all(|c| c.is_ascii_graphic() || *c == ' ')
+        {
+            return (vec![self.text()], 0, self.cursor);
+        }
+        // Lines ending before this point cannot be visible, even if every line fits without wrapping.
+        let first = self.chars[..self.cursor]
+            .iter()
+            .rev()
+            .enumerate()
+            .filter(|(_, c)| **c == '\n')
+            .nth(height - 1)
+            .map_or(0, |(distance, _)| self.cursor - distance);
+        let mut rows = VecDeque::from([String::new()]);
         let mut col = 0;
-        let mut caret = (0, 0);
-        for (at, c) in self.chars.iter().copied().chain(['\0']).enumerate() {
+        let mut caret = None;
+        for at in first..=self.chars.len() {
+            let c = self.chars.get(at).copied().unwrap_or('\0');
             let w = width(c);
-            if (col + w > columns || (at == self.cursor && col == columns)) && c != '\n' {
-                rows.push(String::new());
+            let wrap = (col + w > columns || (at == self.cursor && col == columns)) && c != '\n';
+            if at == self.cursor && !wrap {
+                caret = Some((rows.len() - 1, col.min(columns - 1)));
+            }
+            if wrap || c == '\n' {
+                if rows.len() == height {
+                    if caret.is_some() {
+                        break;
+                    }
+                    let mut row = rows.pop_front().unwrap();
+                    row.clear();
+                    rows.push_back(row);
+                } else {
+                    rows.push_back(String::new());
+                }
                 col = 0;
+                if at == self.cursor && wrap {
+                    caret = Some((rows.len() - 1, 0));
+                }
             }
-            if at == self.cursor {
-                caret = (rows.len() - 1, col.min(columns - 1));
-            }
-            if at == self.chars.len() {
-                break;
-            }
-            if c == '\n' {
-                rows.push(String::new());
-                col = 0;
-            } else if w <= columns {
-                rows.last_mut().unwrap().push(c);
+            if c != '\n' && at < self.chars.len() && w <= columns {
+                rows.back_mut().unwrap().push(c);
                 col += w;
             }
         }
-        let first = caret.0.saturating_add(1).saturating_sub(height);
-        (
-            rows.into_iter().skip(first).take(height).collect(),
-            caret.0 - first,
-            caret.1,
-        )
+        let (row, column) = caret.expect("cursor is inside the draft");
+        (rows.into(), row, column)
     }
 
     fn vertical(&mut self, up: bool) -> bool {
@@ -303,17 +320,13 @@ fn edit_draft(draft: &str, cwd: &Path) -> Result<String> {
     ensure!(status.success(), "editor exited with {status}; draft kept");
     let mut text = String::new();
     std::fs::File::open(file.path())?
-        .take((4 * INPUT_LIMIT + 1) as u64)
+        .take((EDITOR_BYTES + 1) as u64)
         .read_to_string(&mut text)?;
     ensure!(
-        text.len() <= 4 * INPUT_LIMIT,
+        text.len() <= EDITOR_BYTES,
         "edited draft is too long; draft kept"
     );
     let text = clean(&text.replace("\r\n", "\n"));
-    ensure!(
-        text.chars().count() <= INPUT_LIMIT,
-        "edited draft is too long; draft kept"
-    );
     Ok(text)
 }
 
@@ -362,12 +375,14 @@ impl Picker {
     fn label(&self) -> &'static str {
         match &self.edit_session {
             Some(ResumeEdit::Rename(_)) => return "Rename session · Enter saves · Esc cancels",
-            Some(ResumeEdit::Trash(_)) => return "Move to Trash? Type yes and press Enter · Esc cancels",
+            Some(ResumeEdit::Trash(_)) => {
+                return "Move to Trash? Type yes and press Enter · Esc cancels";
+            }
             None => (),
         }
         match self.kind {
             PickerKind::Model if self.loading.is_some() => "Loading models…",
-            PickerKind::Model => "Switch model",
+            PickerKind::Model => "Switch model · Ctrl+R refresh",
             PickerKind::History => "Search input history",
             PickerKind::Conversation => "Find conversation",
             PickerKind::Select("/resume", _) if self.everywhere => {
@@ -377,17 +392,28 @@ impl Picker {
         }
     }
 
-    fn resume_key(&mut self, view: &mut View, agent: &Agent, code: KeyCode, ctrl: bool) -> Result<bool> {
+    fn resume_key(
+        &mut self,
+        view: &mut View,
+        agent: &Agent,
+        code: KeyCode,
+        ctrl: bool,
+    ) -> Result<bool> {
         let home = agent.session.home();
         if self.edit_session.is_some() {
             if code == KeyCode::Enter {
                 let input = view.input.text();
                 let input = input.trim();
                 let edit = self.edit_session.as_ref().unwrap();
-                let id = match edit { ResumeEdit::Rename(id) | ResumeEdit::Trash(id) => id };
+                let id = match edit {
+                    ResumeEdit::Rename(id) | ResumeEdit::Trash(id) => id,
+                };
                 if !input.is_empty() && (matches!(edit, ResumeEdit::Rename(_)) || input == "yes") {
                     let info = freehand_rs::session::find(home, &agent.session.info.cwd, Some(id))?;
-                    ensure!(info.id == *id && info.id != agent.session.info.id, "Choose another session");
+                    ensure!(
+                        info.id == *id && info.id != agent.session.info.id,
+                        "Choose another session"
+                    );
                     let mut target = freehand_rs::session::Session::open(home, info)?;
                     match edit {
                         ResumeEdit::Rename(_) => target.rename(input)?,
@@ -395,7 +421,10 @@ impl Picker {
                     }
                 }
             } else if code != KeyCode::Esc && !(ctrl && code == KeyCode::Char('c')) {
-                if !ctrl { view.input.edit(code); self.update(view); }
+                if !ctrl {
+                    view.input.edit(code);
+                    self.update(view);
+                }
                 return Ok(true);
             }
             self.edit_session = None;
@@ -403,8 +432,12 @@ impl Picker {
         } else if ctrl && code == KeyCode::Char('a') {
             self.everywhere = !self.everywhere;
         } else if ctrl && matches!(code, KeyCode::Char('r' | 'd')) {
-            let Some(row) = self.update(view) else { return Ok(true); };
-            let Some((id, title)) = row.split_once("  ") else { return Ok(true); };
+            let Some(row) = self.update(view) else {
+                return Ok(true);
+            };
+            let Some((id, title)) = row.split_once("  ") else {
+                return Ok(true);
+            };
             view.input.take();
             self.edit_session = Some(if code == KeyCode::Char('r') {
                 view.input.set(title);
@@ -415,7 +448,9 @@ impl Picker {
             self.choices = vec![row];
             self.update(view);
             return Ok(true);
-        } else { return Ok(false); }
+        } else {
+            return Ok(false);
+        }
         self.index = 0;
         self.choices = session_choices(agent, self.everywhere)?;
         self.update(view);
@@ -427,7 +462,17 @@ impl Picker {
             .choices
             .iter()
             .map(String::as_str)
-            .filter(|line| self.edit_session.is_some() || clean(line).to_lowercase().contains(query))
+            .filter(|line| {
+                if self.edit_session.is_some() || query.is_empty() {
+                    return true;
+                }
+                let text = clean(line).to_lowercase();
+                if matches!(self.kind, PickerKind::Model) {
+                    query.split_whitespace().all(|word| text.contains(word))
+                } else {
+                    text.contains(query)
+                }
+            })
             .collect();
         if matches!(self.kind, PickerKind::History) {
             choices.reverse();
@@ -629,6 +674,12 @@ struct View {
     lines: VecDeque<Scrollback>,
     pane: scroll::Pane,
     input: Composer,
+    cleared_draft: Option<Composer>,
+    history_draft: String,
+    history_at: usize,
+    images: Vec<PathBuf>,
+    clipboard_files: Vec<tempfile::NamedTempFile>,
+    next_prompt: Option<String>,
     scroll: usize,
     dirty: bool,
     status: String,
@@ -666,6 +717,12 @@ impl View {
             lines: VecDeque::new(),
             pane: scroll::Pane::default(),
             input: Composer::default(),
+            cleared_draft: None,
+            history_draft: String::new(),
+            history_at: 0,
+            images: Vec::new(),
+            clipboard_files: Vec::new(),
+            next_prompt: None,
             scroll: 0,
             dirty: true,
             status: String::new(),
@@ -713,6 +770,13 @@ impl View {
             }
         }
         view
+    }
+    fn switch_session(&mut self, agent: &Agent) {
+        let attached = !self.images.is_empty();
+        *self = Self::new(agent);
+        if attached {
+            self.add("Session changed. Previous images detached; attach them again to send here.");
+        }
     }
     fn push(&mut self, line: Scrollback) {
         self.lines.push_back(line);
@@ -798,7 +862,9 @@ impl View {
                 output.trim_end().lines().last().unwrap_or("")
             });
         }
-        if !self.summary.is_empty() { return Some(&self.summary); }
+        if !self.summary.is_empty() {
+            return Some(&self.summary);
+        }
         (!self.live.is_empty()).then_some(self.live.as_str())
     }
     fn toggle_output(&mut self) {
@@ -823,8 +889,13 @@ impl View {
     }
     fn appearance(&mut self, prefs: &Value) {
         self.thinking = prefs["show_thinking"] == "full";
-        if !self.thinking { self.summary.clear(); }
-        self.palette = Palette::new(prefs["theme"].as_str(), std::env::var("COLORFGBG").ok().as_deref());
+        if !self.thinking {
+            self.summary.clear();
+        }
+        self.palette = Palette::new(
+            prefs["theme"].as_str(),
+            std::env::var("COLORFGBG").ok().as_deref(),
+        );
         self.dirty = true;
     }
     fn flush_summary(&mut self) {
@@ -834,7 +905,9 @@ impl View {
         }
     }
     fn on_event(&mut self, event: Value) {
-        if event["type"] != "reasoning_delta" { self.flush_summary(); }
+        if event["type"] != "reasoning_delta" {
+            self.flush_summary();
+        }
         match event["type"].as_str() {
             Some("text") => {
                 self.live.clear();
@@ -866,12 +939,10 @@ impl View {
                     self.dirty = true;
                 }
             }
-            Some("reasoning_delta") if self.thinking => {
-                if self.summary.len() < 64_000 {
-                    self.summary
-                        .push_str(&clean(event["text"].as_str().unwrap_or_default()));
-                    self.dirty = true;
-                }
+            Some("reasoning_delta") if self.thinking && self.summary.len() < 64_000 => {
+                self.summary
+                    .push_str(&clean(event["text"].as_str().unwrap_or_default()));
+                self.dirty = true;
             }
             Some("tool_end") => {
                 self.tool_live = None;
@@ -931,10 +1002,12 @@ impl View {
                 .map(|(choice, label)| (choice.as_str(), label.as_str()))
                 .collect();
         }
-        let text = self.input.text();
-        if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+        if self.input.chars.first() != Some(&'/')
+            || self.input.chars.iter().any(|c| c.is_whitespace())
+        {
             return Vec::new();
         }
+        let text = self.input.text();
         let exact = |(name, _): &&(String, String)| name.starts_with(&text);
         self.commands
             .iter()
@@ -978,6 +1051,10 @@ impl View {
             }
         }
         let remaining = limit.saturating_sub(rows.len());
+        if remaining == 0 {
+            rows.reverse();
+            return rows;
+        }
         rows.extend(
             self.banner
                 .banner(width)
@@ -1018,6 +1095,8 @@ impl View {
             input[0] = fit(
                 if self.turn.is_some() {
                     "Write to the model; it reads this before its next step"
+                } else if let Some(prompt) = &self.next_prompt {
+                    prompt
                 } else {
                     "Ask anything · / commands · @ files"
                 },
@@ -1100,9 +1179,15 @@ impl View {
             0
         };
         let visible = top.saturating_sub(activity.is_some() as usize + queued_count + 1);
-        let limit = if self.scroll > 0 || self.pane.tracking() { usize::MAX } else { visible.max(1) };
+        let limit = if self.scroll > 0 || self.pane.tracking() {
+            usize::MAX
+        } else {
+            visible.max(1)
+        };
         let log = self.scroll_rows(cols, limit);
-        let page = self.pane.viewport(log.len(), &mut self.scroll, visible, cols);
+        let page = self
+            .pane
+            .viewport(log.len(), &mut self.scroll, visible, cols);
         for (y, row) in page.enumerate() {
             let (text, tone) = &log[row];
             queue!(out, MoveTo(0, y as u16))?;
@@ -1112,8 +1197,14 @@ impl View {
                 continue;
             }
             if let Some(range) = self.pane.highlight(row, text) {
-                queue!(out, Print(&text[..range.start]), SetAttribute(Attribute::Reverse),
-                    Print(&text[range.clone()]), SetAttribute(Attribute::Reset), Print(&text[range.end..]))?;
+                queue!(
+                    out,
+                    Print(&text[..range.start]),
+                    SetAttribute(Attribute::Reverse),
+                    Print(&text[range.clone()]),
+                    SetAttribute(Attribute::Reset),
+                    Print(&text[range.end..])
+                )?;
                 continue;
             }
             match tone {
@@ -1238,6 +1329,8 @@ struct Active {
     dir: PathBuf,
     config: Config,
     pending: Option<Config>,
+    chose_model: bool,
+    chose_effort: bool,
     handle: JoinHandle<(Agent, Result<String>)>,
     cancel: Option<oneshot::Sender<()>>,
     steer: mpsc::Sender<String>,
@@ -1247,9 +1340,23 @@ struct Active {
 
 impl Active {
     fn choose_model(&mut self, home: &Path, model: &str, view: &mut View) {
-        match models::selection(home, self.config.clone(), Some(model), None) {
+        self.choose(home, Some(model), None, view);
+    }
+
+    fn choose(&mut self, home: &Path, model: Option<&str>, effort: Option<&str>, view: &mut View) {
+        let base = self.pending.as_ref().unwrap_or(&self.config);
+        match models::selection(home, base.clone(), model, effort) {
             Ok(cfg) => {
-                view.styled(&format!("Next turn: {}", cfg.model), Tone::Info);
+                let before = base.reasoning_effort.as_deref().unwrap_or("default");
+                let after = cfg.reasoning_effort.as_deref().unwrap_or("default");
+                let level = if before == after {
+                    after.to_owned()
+                } else {
+                    format!("{before} → {after}")
+                };
+                self.chose_model |= model.is_some();
+                self.chose_effort |= effort.is_some();
+                view.styled(&format!("Next turn: {} · {level}", cfg.model), Tone::Info);
                 self.pending = Some(cfg);
             }
             Err(error) => view.add(&error.to_string()),
@@ -1304,6 +1411,8 @@ fn begin(
         dir,
         config,
         pending: None,
+        chose_model: false,
+        chose_effort: false,
         handle,
         cancel: Some(cancel),
         steer,
@@ -1399,14 +1508,17 @@ fn command_picker(
                 .collect(),
         ),
         "/resume" => (
-            PickerKind::Select("/resume", "Resume · Ctrl+A all folders · Ctrl+R rename · Ctrl+D delete"),
+            PickerKind::Select(
+                "/resume",
+                "Resume · Ctrl+A all folders · Ctrl+R rename · Ctrl+D delete",
+            ),
             session_choices(agent, false)?,
         ),
         "/login" => {
             let title = if agent.store.has_api_credentials(&agent.session.config)? {
                 "Sign in"
             } else {
-                "Set up Freehand"
+                "Set up CrabHand"
             };
             (PickerKind::Select("/login", title), login_choices())
         }
@@ -1494,6 +1606,7 @@ pub async fn run(
     agent: Agent,
     mut images: Vec<PathBuf>,
     initial: Option<String>,
+    overrides: &freehand_rs::config::Settings,
 ) -> Result<()> {
     let mut screen = Screen::enter()?;
     let mut mouse = settings(&home)["mouse"].as_bool().unwrap_or(true);
@@ -1501,7 +1614,11 @@ pub async fn run(
     let mut cwd = agent.session.info.cwd.clone();
     let mut view = View::new(&agent);
     let mut cache = ModelCache::new(&agent);
-    let setup = initial.is_none() && !agent.store.has_api_credentials(&agent.session.config).unwrap_or(true);
+    let setup = initial.is_none()
+        && !agent
+            .store
+            .has_api_credentials(&agent.session.config)
+            .unwrap_or(true);
     if !setup {
         cache.warm(&agent.session.config);
     }
@@ -1528,29 +1645,28 @@ pub async fn run(
             ));
         }
     }
+    view.images = images;
     let mut quitting = false;
     let mut last_eof = None::<Instant>;
     let mut edit_prefix = false;
     let mut escape = None::<std::time::Instant>;
-    let mut cleared_draft = None;
-    let mut history_at = 0;
     let mut picker = if setup {
         Some(Picker::open(
-            PickerKind::Select("/login", "Set up Freehand"),
+            PickerKind::Select("/login", "Set up CrabHand"),
             login_choices(),
             &mut view,
         ))
     } else {
         None
     };
-    let mut clipboard_files = Vec::new();
     let mut running_clipboard_files = Vec::new();
-    let mut history_draft = String::new();
     let mut vim = settings(&home)["editor_mode"] == "vim";
     let mut insert = true;
     let mut queued = VecDeque::<String>::new();
     let mut shell: Option<ShellJob> = None;
     let mut shell_note = None;
+    let mut next: Option<tokio::task::JoinHandle<Result<String>>> = None;
+    let mut requested = false;
     let mut tick = interval(Duration::from_millis(30));
     loop {
         if view.dirty {
@@ -1559,6 +1675,24 @@ pub async fn run(
         view.draw(&mut screen, &queued)?;
         tokio::select! {
             event = rx.recv() => { if let Some(event) = event { view.on_event(event); } }
+            suggestion = async {
+                match next.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                next = None;
+                if active.is_none() && view.input.chars.is_empty() && picker.is_none() && view.images.is_empty() {
+                    match suggestion {
+                        Ok(Ok(text)) => {
+                            view.next_prompt = Some(text);
+                            view.status("Next prompt · Tab or → to edit · Esc to dismiss");
+                        }
+                        Ok(Err(error)) if requested => view.add(&format!("Next: {error}")),
+                        _ => (),
+                    }
+                }
+            }
             loaded = cache.next() => {
                 if let Some(search) = &mut picker {
                     let cfg = active.as_ref().map(|job| &job.config)
@@ -1596,7 +1730,9 @@ pub async fn run(
                     None => std::future::pending().await,
                 }
             } => {
-                let pending = active.take().and_then(|mut job| job.pending.take());
+                let pending = active.take().and_then(|mut job| {
+                    job.pending.take().map(|cfg| (cfg, job.chose_model, job.chose_effort))
+                });
                 running_clipboard_files.clear();
                 while let Ok(event) = rx.try_recv() { view.on_event(event); }
                 let (mut completed, result) = result?;
@@ -1619,7 +1755,11 @@ pub async fn run(
                     }
                 }
                 view.finish_turn(&result);
-                let switched = pending.map(|cfg| completed.session.switch_model(cfg)).transpose();
+                let switched = pending.map(|(cfg, model, effort)| {
+                    completed.session.switch_choice(cfg, model, effort)?;
+                    if model { cache.remember(&completed.session.config); }
+                    Ok::<(), anyhow::Error>(())
+                }).transpose();
                 if let Err(error) = &switched {
                     view.add(&format!("Could not change model: {error:#}"));
                 }
@@ -1648,6 +1788,11 @@ pub async fn run(
                             .unwrap_or_else(|| text.trim().into())
                     };
                     active = Some(begin(agent, Some(prompt), images, tx.clone()));
+                } else if view.input.chars.is_empty() && view.images.is_empty() && picker.is_none()
+                    && shell.is_none() && settings(&home)["next_question"] == true
+                {
+                    requested = false;
+                    next = Some(tokio::spawn(crate::interactive::follow_up(agent.as_ref().unwrap())));
                 }
                 view.live.clear();
                 if let Some(output) = view.tool_live.take().filter(|s| !s.is_empty()) {
@@ -1673,6 +1818,8 @@ pub async fn run(
                         continue;
                     }
                     Event::Paste(text) => {
+                        if let Some(pending) = next.take() { pending.abort(); }
+                        view.next_prompt = None;
                         view.menu_closed = false;
                         view.menu_index = 0;
                         view.input.insert(clean(&text).chars());
@@ -1684,9 +1831,27 @@ pub async fn run(
                     _ => continue,
                 };
                 let KeyEvent { code, modifiers, .. } = key;
+                // Any edit, turn or session switch invalidates an in-flight suggestion.
+                if let Some(pending) = next.take() { pending.abort(); }
+                if let Some(prompt) = view.next_prompt.take() {
+                    view.dirty = true;
+                    if modifiers.is_empty() && matches!(code, KeyCode::Tab | KeyCode::Right)
+                        && view.input.chars.is_empty() && picker.is_none() && view.images.is_empty() {
+                        view.input.set(&prompt);
+                        view.status("Edit the draft or press Enter to send");
+                        continue;
+                    }
+                    if code == KeyCode::Esc { continue; }
+                }
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                 let alt = modifiers.contains(KeyModifiers::ALT);
                 if let Some(search) = &mut picker {
+                    if matches!(search.kind, PickerKind::Model) && ctrl && code == KeyCode::Char('r') {
+                        let cfg = active.as_ref().map(|job| &job.config)
+                            .unwrap_or_else(|| &agent.as_ref().unwrap().session.config);
+                        cache.refresh(search, cfg, &mut view);
+                        continue;
+                    }
                     if matches!(search.kind, PickerKind::Select("/resume", _)) {
                         if let Some(current) = &agent {
                             match search.resume_key(&mut view, current, code, ctrl) {
@@ -1750,17 +1915,20 @@ pub async fn run(
                                 let response = if login {
                                     drop(screen);
                                     cache.clear();
-                                    let response = crate::interactive::command(current, &command).await;
+                                    let response = crate::interactive::command(current, &command, overrides).await;
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
                                     response
-                                } else { crate::interactive::command(current, &command).await };
+                                } else { crate::interactive::command(current, &command, overrides).await };
+                                if response.is_ok() && command.starts_with("/model ") {
+                                    cache.remember(&current.session.config);
+                                }
                                 if response.is_ok() && (login || old != current.session.info.id) {
                                     cache.warm(&current.session.config);
                                 }
                                 if old != current.session.info.id {
                                     cwd.clone_from(&current.session.info.cwd);
-                                    view = View::new(current);
+                                    view.switch_session(current);
                                 }
                                 refresh_view(&mut view, current);
                                 let message = response.unwrap_or_else(|error| Some(error.to_string()));
@@ -1870,10 +2038,10 @@ pub async fn run(
                             let result = crate::terminal_rewind::rewind(&mut agent.session).await;
                             screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
-                            show_rewind(&mut view, agent, &mut images, &mut clipboard_files, result);
+                            show_rewind(&mut view, agent, result);
                         }
                     } else {
-                        cleared_draft = Some(std::mem::take(&mut view.input));
+                        view.cleared_draft = Some(std::mem::take(&mut view.input));
                         view.status("Draft cleared · Up to put it back");
                     }
                     continue;
@@ -1918,13 +2086,13 @@ pub async fn run(
                     KeyCode::Char('a') if ctrl => { view.dirty |= view.input.edit(KeyCode::Home); }
                     KeyCode::Char('e') if ctrl => { view.dirty |= view.input.edit(KeyCode::End); }
                     KeyCode::Char('v') if ctrl && active.is_none() => {
-                        if images.len() >= 8 { view.status("Attach at most eight images"); }
+                        if view.images.len() >= 8 { view.status("Attach at most eight images"); }
                         else {
                             match clipboard_image().await {
                                 Ok(file) => {
-                                    images.push(file.path().to_owned());
-                                    clipboard_files.push(file);
-                                    view.status(&format!("Clipboard image attached · {} image(s)", images.len()));
+                                    view.images.push(file.path().to_owned());
+                                    view.clipboard_files.push(file);
+                                    view.status(&format!("Clipboard image attached · {} image(s)", view.images.len()));
                                 }
                                 Err(error) => view.status(&error.to_string()),
                             }
@@ -1973,8 +2141,8 @@ pub async fn run(
                         view.scroll = view.scroll.saturating_sub(view.pane.page());
                         view.dirty = true;
                     }
-                    KeyCode::Up if view.input.chars.is_empty() && cleared_draft.is_some() => {
-                        view.input = cleared_draft.take().unwrap();
+                    KeyCode::Up if view.input.chars.is_empty() && view.cleared_draft.is_some() => {
+                        view.input = view.cleared_draft.take().unwrap();
                         view.dirty = true;
                     }
                     KeyCode::Up if active.is_some() && view.input.chars.is_empty() && !queued.is_empty() => {
@@ -1986,13 +2154,13 @@ pub async fn run(
                         {
                             let history = history_read(&command_history(&home, &cwd));
                             if code == KeyCode::Up && !history.is_empty() {
-                                if history_at == 0 { history_draft = view.input.chars.iter().collect(); }
-                                history_at = (history_at + 1).min(history.len());
-                            } else if code == KeyCode::Down && history_at > 0 {
-                                history_at -= 1;
+                                if view.history_at == 0 { view.history_draft = view.input.chars.iter().collect(); }
+                                view.history_at = (view.history_at + 1).min(history.len());
+                            } else if code == KeyCode::Down && view.history_at > 0 {
+                                view.history_at -= 1;
                             } else { continue; }
-                            let text = history.iter().rev().nth(history_at.saturating_sub(1))
-                                .filter(|_| history_at > 0).map(String::as_str).unwrap_or(&history_draft);
+                            let text = view.history_at.checked_sub(1)
+                                .and_then(|at| history.iter().rev().nth(at)).unwrap_or(&view.history_draft);
                             view.input.set(text);
                             view.dirty = true;
                         }
@@ -2022,7 +2190,7 @@ pub async fn run(
                             else { continue; };
                             view.input.take();
                             let _ = history_append(&command_history(&home, &cwd), line);
-                            history_at = 0;
+                            view.history_at = 0;
                             view.styled(&format!(" ! {command}"), Tone::Info);
                             view.status("Shell running · Esc stops it");
                             let cmd = command.to_owned();
@@ -2034,7 +2202,7 @@ pub async fn run(
                         let arg = arg.trim();
                         if !literal && name == "/copy" {
                             let _ = history_append(&command_history(&home, &cwd), line);
-                            history_at = 0;
+                            view.history_at = 0;
                             view.input.take();
                             let choices = if let Some(job) = &active {
                                 freehand_rs::session::read_items(&job.dir)
@@ -2052,9 +2220,30 @@ pub async fn run(
                             }
                             continue;
                         }
+                        if !literal && name == "/next" && arg.is_empty() && active.is_none() {
+                            view.input.take();
+                            view.history_at = 0;
+                            if view.images.is_empty() {
+                                requested = true;
+                                view.status("Suggesting next prompt…");
+                                next = Some(tokio::spawn(crate::interactive::follow_up(agent.as_ref().unwrap())));
+                            } else {
+                                view.add("Remove attachments before requesting a suggestion.");
+                            }
+                            continue;
+                        }
+                        if !literal && name == "/auto-reset" {
+                            view.input.take();
+                            view.history_at = 0;
+                            match crate::codex_reset::command(&home, arg).await {
+                                Ok(message) => view.styled(&message, Tone::Info),
+                                Err(error) => view.add(&format!("Error: {error:#}")),
+                            }
+                            continue;
+                        }
                         if !literal && matches!(name, "/mouse" | "/vim" | "/theme" | "/thinking") {
                             let _ = history_append(&command_history(&home, &cwd), line);
-                            history_at = 0;
+                            view.history_at = 0;
                             view.input.take();
                             if arg.is_empty() {
                                 if let Some((kind, choices)) = preference_picker(name) {
@@ -2088,7 +2277,7 @@ pub async fn run(
                             }
                             if !literal && matches!(name, "/help" | "/skills" | "/usage" | "/status") {
                                 let _ = history_append(&command_history(&home, &cwd), line);
-                                history_at = 0;
+                                view.history_at = 0;
                                 view.input.take();
                                 match name {
                                     "/help" => help(&mut view),
@@ -2108,10 +2297,23 @@ pub async fn run(
                                 }
                                 continue;
                             }
+                            if !literal && name == "/effort" {
+                                view.input.take();
+                                view.history_at = 0;
+                                if arg.is_empty() {
+                                    let cfg = job.pending.as_ref().unwrap_or(&job.config);
+                                    let levels = models::efforts(&home, cfg).join(" · ");
+                                    view.styled(&format!("Effort: {} · {levels}",
+                                        cfg.reasoning_effort.as_deref().unwrap_or("default")), Tone::Info);
+                                } else {
+                                    job.choose(&home, None, Some(arg), &mut view);
+                                }
+                                continue;
+                            }
                             if !literal && slash_name(line) == Some("model") {
                                 let model = line["/model".len()..].trim();
                                 let _ = history_append(&command_history(&home, &cwd), line);
-                                history_at = 0;
+                                view.history_at = 0;
                                 view.input.take();
                                 if model.is_empty() {
                                     picker = Some(cache.picker(&job.config, &mut view));
@@ -2132,7 +2334,7 @@ pub async fn run(
                                 queued.push_back(original.clone());
                             }
                             let _ = history_append(&command_history(&home, &cwd), line);
-                            history_at = 0;
+                            view.history_at = 0;
                             view.input.take();
                             view.scroll = 0;
                             view.dirty = true;
@@ -2144,14 +2346,14 @@ pub async fn run(
                         let text = input.trim();
                         view.scroll = 0;
                         view.dirty = true;
-                        history_at = 0;
+                        view.history_at = 0;
                         if !text.is_empty() {
                             let path = command_history(&home, &current.session.info.cwd);
                             if let Err(error) = history_append(&path, text) { view.status(&error.to_string()); }
                         }
                         let builtin = if literal { "" } else { text };
                         match builtin {
-                            "" if text.is_empty() && images.is_empty() => (),
+                            "" if text.is_empty() && view.images.is_empty() => (),
                             "/quit" | "/exit" => break,
                             "/help" => { view.styled(" › /help", Tone::Plain); help(&mut view); }
                             "/skills" => {
@@ -2172,7 +2374,7 @@ pub async fn run(
                                     let result = crate::terminal_rewind::rewind(&mut current.session).await;
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
-                                    show_rewind(&mut view, current, &mut images, &mut clipboard_files, result);
+                                    show_rewind(&mut view, current, result);
                                 }
                             }
                             "/retry" => {
@@ -2197,7 +2399,7 @@ pub async fn run(
                                 if !literal && matches!(command, "/login" | "/logout" | "/context") {
                                     drop(screen);
                                     if matches!(command, "/login" | "/logout") { cache.clear(); }
-                                    let result = crate::interactive::command(current, text).await;
+                                    let result = crate::interactive::command(current, text, overrides).await;
                                     if command == "/login" && result.is_ok() { cache.warm(&current.session.config); }
                                     screen = Screen::enter()?;
                                     screen.mouse(mouse)?;
@@ -2206,15 +2408,18 @@ pub async fn run(
                                     continue;
                                 }
                                 let response = if literal { Ok(None) }
-                                    else { crate::interactive::command(current, text).await };
+                                    else { crate::interactive::command(current, text, overrides).await };
                                 match response {
                                     Ok(Some(response)) => {
+                                        if command == "/model" && text.split_whitespace().nth(1).is_some() {
+                                            cache.remember(&current.session.config);
+                                        }
                                         if old != current.session.info.id || command == "/connection" {
                                             cache.warm(&current.session.config);
                                         }
                                         if old != current.session.info.id {
                                             cwd.clone_from(&current.session.info.cwd);
-                                            view = View::new(current);
+                                            view.switch_session(current);
                                         }
                                         refresh_view(&mut view, current);
                                         view.styled(&format!(" › {text}"), Tone::Plain);
@@ -2236,15 +2441,15 @@ pub async fn run(
                                 }
                                 if !current.store.has_api_credentials(&current.session.config).unwrap_or(true) {
                                     view.input.set(&input);
-                                    picker = Some(Picker::open(PickerKind::Select("/login", "Set up Freehand"),
+                                    picker = Some(Picker::open(PickerKind::Select("/login", "Set up CrabHand"),
                                         login_choices(), &mut view));
                                     continue;
                                 }
                                 let prompt = expanded.unwrap_or_else(|| if literal { input.to_owned() } else { typed.to_owned() });
                                 view.user(typed);
                                 view.start_turn();
-                                running_clipboard_files = std::mem::take(&mut clipboard_files);
-                                let mut images = std::mem::take(&mut images);
+                                running_clipboard_files = std::mem::take(&mut view.clipboard_files);
+                                let mut images = std::mem::take(&mut view.images);
                                 crate::interactive::include_images(&current.session.info.cwd, typed, &mut images);
                                 active = Some(begin(agent.take().unwrap(), Some(prompt), images, tx.clone()));
                             }
@@ -2287,20 +2492,14 @@ pub async fn run(
     Ok(())
 }
 
-fn show_rewind(
-    view: &mut View,
-    agent: &Agent,
-    images: &mut Vec<PathBuf>,
-    clipboard_files: &mut Vec<tempfile::NamedTempFile>,
-    result: Result<crate::terminal_rewind::Rewind>,
-) {
+fn show_rewind(view: &mut View, agent: &Agent, result: Result<crate::terminal_rewind::Rewind>) {
     match result {
         Ok(rewind) => {
             if let Some((text, files)) = rewind.draft {
                 *view = View::new(agent);
                 view.input.set(&text);
-                *images = files.iter().map(|file| file.path().to_owned()).collect();
-                *clipboard_files = files;
+                view.images = files.iter().map(|file| file.path().to_owned()).collect();
+                view.clipboard_files = files;
             }
             view.add(&rewind.message);
         }
@@ -2311,6 +2510,17 @@ fn show_rewind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_pastes_and_draft_restores_round_trip_without_silent_truncation() {
+        let mut input = Composer::default();
+        let text = format!("{} 끝", "a가\n".repeat(25000));
+        input.set(&text);
+        input.insert(['!']);
+        assert_eq!(input.take(), format!("{text}!"));
+        input.set(&text);
+        assert_eq!(input.text(), text);
+    }
 
     fn model_agent(home: &Path, base: &str) -> Agent {
         let cfg = freehand_rs::config::Config::new(
@@ -2333,13 +2543,39 @@ mod tests {
     }
 
     #[test]
+    fn session_switch_drops_private_clipboard_files_and_old_draft_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let other = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let mut view = View::new(&agent);
+        let file = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        let path = file.path().to_path_buf();
+        view.images.push(path.clone());
+        view.clipboard_files.push(file);
+        view.history_draft = "old input".into();
+        view.history_at = 3;
+        view.cleared_draft = Some(Composer::default());
+        view.switch_session(&other);
+        assert!(!path.exists());
+        assert!(view.images.is_empty() && view.cleared_draft.is_none());
+        assert!(view.history_draft.is_empty());
+        assert_eq!(view.history_at, 0);
+    }
+
+    #[test]
     fn earlier_output_is_retained_beyond_five_hundred_entries() {
         let temp = tempfile::tempdir().unwrap();
         let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
         let mut view = View::new(&agent);
         view.add("first line");
-        for _ in 0..600 { view.add("additional line"); }
-        assert!(view.scroll_rows(80, 1000).iter().any(|(text, _)| text == "first line"));
+        for _ in 0..600 {
+            view.add("additional line");
+        }
+        assert!(
+            view.scroll_rows(80, 1000)
+                .iter()
+                .any(|(text, _)| text == "first line")
+        );
     }
 
     #[tokio::test]
@@ -2355,14 +2591,22 @@ mod tests {
         assert_eq!(choices.len(), 1);
         assert!(choices[0].starts_with(&id));
         let mut picker = Picker::open(PickerKind::Select("/resume", "Resume"), choices, &mut view);
-        picker.resume_key(&mut view, &agent, KeyCode::Char('r'), true).unwrap();
+        picker
+            .resume_key(&mut view, &agent, KeyCode::Char('r'), true)
+            .unwrap();
         view.input.set("renamed");
-        picker.resume_key(&mut view, &agent, KeyCode::Enter, false).unwrap();
+        picker
+            .resume_key(&mut view, &agent, KeyCode::Enter, false)
+            .unwrap();
         assert!(picker.choices[0].ends_with("renamed"));
         for answer in ["", "yes"] {
-            picker.resume_key(&mut view, &agent, KeyCode::Char('d'), true).unwrap();
+            picker
+                .resume_key(&mut view, &agent, KeyCode::Char('d'), true)
+                .unwrap();
             view.input.set(answer);
-            picker.resume_key(&mut view, &agent, KeyCode::Enter, false).unwrap();
+            picker
+                .resume_key(&mut view, &agent, KeyCode::Enter, false)
+                .unwrap();
             assert_eq!(picker.choices.is_empty(), answer == "yes");
         }
         freehand_rs::session::restore_trashed(home, &id).unwrap();
@@ -2397,7 +2641,14 @@ mod tests {
         job.choose_model(temp.path(), &selected, &mut view);
         job.choose_model(temp.path(), " ", &mut view);
         assert_eq!(job.config.model, "current-model");
+        job.choose(temp.path(), None, Some("low"), &mut view);
+        job.choose(temp.path(), None, Some("invalid"), &mut view);
+        assert!(job.chose_effort && job.chose_model);
         assert_eq!(job.pending.as_ref().unwrap().model, "next-model");
+        assert_eq!(
+            job.pending.as_ref().unwrap().reasoning_effort.as_deref(),
+            Some("low")
+        );
         server.abort();
     }
 
@@ -2421,7 +2672,9 @@ mod tests {
         let mut cache = ModelCache::new(&agent);
         cache.warm(&agent.session.config);
         cache.next().await.1.unwrap();
-        let picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        let picker = command_picker("/model", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
         assert!(matches!(picker.kind, PickerKind::Model));
         assert!(picker.loading.is_none());
         assert_eq!(picker.choices.len(), 60);
@@ -2440,18 +2693,28 @@ mod tests {
     #[tokio::test]
     async fn model_cache_shares_warmup_and_refreshes_expired_lists_in_place() {
         use axum::{Json, Router, http::StatusCode, routing::get};
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let app = Router::new().route("/v1/models", get(move || {
-            let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            async move {
-                if number == 2 { return Err(StatusCode::SERVICE_UNAVAILABLE); }
-                Ok(Json(serde_json::json!({"data":[{"id":format!("model-{number}")}]})))
-            }
-        }));
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if number == 2 {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(Json(
+                        serde_json::json!({"data":[{"id":format!("model-{number}")}]}),
+                    ))
+                }
+            }),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let temp = tempfile::tempdir().unwrap();
         let agent = model_agent(temp.path(), &base);
@@ -2481,6 +2744,12 @@ mod tests {
         assert_eq!(stale.choices, ["model-1"]);
         assert_eq!(cache.picker(cfg, &mut view).choices, ["model-3"]);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        cache.refresh(&mut picker, cfg, &mut view);
+        cache.refresh(&mut picker, cfg, &mut view);
+        let refreshed = cache.next().await;
+        cache.finish(&mut picker, refreshed, cfg, &mut view);
+        assert_eq!(picker.choices, ["model-4"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         server.abort();
     }
 
@@ -2490,7 +2759,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let app = Router::new().route(
-            "/v1/models", get(|| async { Json(serde_json::json!({"data":[{"id":"remote"}]})) }),
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data":[{"id":"remote"}]})) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let temp = tempfile::tempdir().unwrap();
@@ -2527,13 +2797,36 @@ mod tests {
             "connections":{"local":{"name":"Local", "config":cfg, "models":["saved-b", "saved-a"]}}
         })).unwrap();
         agent.session.config = freehand_rs::config::Config::new(
-            freehand_rs::config::settings(temp.path()).unwrap(), Default::default(), false,
-        ).unwrap();
+            freehand_rs::config::settings(temp.path()).unwrap(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
         let mut view = View::new(&agent);
         let mut cache = ModelCache::new(&agent);
         cache.warm(&agent.session.config);
-        let picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        let picker = command_picker("/model", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
         assert_eq!(picker.choices, ["saved-b", "saved-a"]);
+        assert_eq!(picker.offered("-a sav"), ["saved-a"]);
+        let mut typed = agent.session.config.clone();
+        typed.model = "private-local".into();
+        cache.remember(&typed);
+        cache.remember(&typed);
+        assert_eq!(
+            cache.picker(&typed, &mut view).choices,
+            ["saved-b", "saved-a", "private-local"]
+        );
+        assert_eq!(
+            freehand_rs::connections::saved_models(temp.path(), &typed).unwrap(),
+            ["saved-b", "saved-a"]
+        );
+        cache.clear();
+        assert_eq!(
+            cache.picker(&typed, &mut view).choices,
+            ["saved-b", "saved-a"]
+        );
         assert!(picker.loading.is_none());
     }
 
@@ -2548,12 +2841,21 @@ mod tests {
         let agent = model_agent(temp.path(), &base);
         let mut view = View::new(&agent);
         let mut cache = ModelCache::new(&agent);
-        let mut picker = command_picker("/model", &agent, &mut cache, &mut view).unwrap().unwrap();
+        let mut picker = command_picker("/model", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
         assert!(picker.loading.is_some());
         let loaded = cache.next().await;
         cache.finish(&mut picker, loaded, &agent.session.config, &mut view);
-        assert_eq!(picker.choices, models::choices(temp.path(), &agent.session.config));
-        assert!(view.lines.iter().any(|line| line.display(false).contains("HTTP 404")));
+        assert_eq!(
+            picker.choices,
+            models::choices(temp.path(), &agent.session.config)
+        );
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| line.display(false).contains("HTTP 404"))
+        );
         view.input.set("custom-model");
         assert_eq!(picker.update(&mut view), None);
         assert_eq!(view.input.text(), "custom-model");
@@ -2606,6 +2908,52 @@ mod tests {
         let row = view.lines.back().unwrap();
         assert!(!row.display(false).contains("Complete output"));
         assert!(row.display(true).contains("Complete output"));
+    }
+
+    #[test]
+    #[ignore = "local timing only: run in release mode without other tests"]
+    fn measure_composer_viewport() {
+        use std::hint::black_box;
+        for (name, text, iterations) in [
+            ("multi", "가a\n".repeat(25_000), 50),
+            ("single", "가a ".repeat(25_000), 50),
+            ("short", "hello world".into(), 50_000),
+        ] {
+            let mut input = Composer::default();
+            input.set(&text);
+            let mut samples = [0; 9];
+            for ns in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    black_box(black_box(&input).display(90, 8));
+                }
+                *ns = start.elapsed().as_nanos() / iterations;
+            }
+            samples.sort_unstable();
+            println!("{name}: {} ns", samples[4]);
+        }
+    }
+
+    #[test]
+    fn viewport_retains_wrapped_rows_before_the_cursor_and_stops_after_visible_lines() {
+        let mut input = Composer::default();
+        input.set(&format!(
+            "{}가나다라\nabc\n{}",
+            "old\n".repeat(25000),
+            "next\n".repeat(25000)
+        ));
+        input.cursor = 100006;
+        assert_eq!(
+            input.display(4, 2),
+            (vec!["다라".into(), "abc".into()], 1, 1)
+        );
+        input.cursor = 100004;
+        assert_eq!(
+            input.display(4, 2),
+            (vec!["가나".into(), "다라".into()], 1, 3)
+        );
+        input.cursor = 0;
+        assert_eq!(input.display(4, 1), (vec!["old".into()], 0, 0));
     }
 
     #[test]

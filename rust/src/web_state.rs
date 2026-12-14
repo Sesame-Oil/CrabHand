@@ -71,33 +71,41 @@ pub(super) struct Action {
 }
 
 fn change_model(web: &Web, selected: session::Info, action: Action) -> anyhow::Result<Value> {
-    let select = |base: config::Config, remember_model: bool| -> anyhow::Result<super::ModelSelection> {
+    let select = |base: config::Config,
+                  prior: Option<&super::ModelSelection>|
+     -> anyhow::Result<super::ModelSelection> {
         let cfg = match &action.connection {
             Some(id) => freehand_rs::connections::pick(&web.home, id, base.trusted)?,
             None => base,
         };
-        let config = freehand_rs::models::selection(&web.home, cfg, action.model.as_deref(), action.effort.as_deref())?;
+        let config = freehand_rs::models::selection(
+            &web.home,
+            cfg,
+            action.model.as_deref(),
+            action.effort.as_deref(),
+        )?;
         Ok(super::ModelSelection {
             config,
             // An effort-only edit keeps the queued choice; switching connections replaces it.
-            remember_model: action.model.is_some() || (remember_model && action.connection.is_none()),
+            remember_model: action.model.is_some()
+                || (prior.is_some_and(|p| p.remember_model) && action.connection.is_none()),
+            remember_effort: action.effort.is_some()
+                || (prior.is_some_and(|p| p.remember_effort) && action.connection.is_none()),
         })
     };
-    let reply = |cfg: &config::Config, pending: bool| {
-        json!({"id":action.session,"model":cfg.model,"reasoning_effort":cfg.reasoning_effort,"pending":pending})
-    };
+    let reply = |cfg: &config::Config, pending: bool| json!({"id":action.session,"model":cfg.model,"reasoning_effort":cfg.reasoning_effort,"pending":pending});
     // Serialize with the handoff between turns. Only the worker may edit a running session.
     let mut job = web.job.lock().unwrap();
     if let Some(running) = job.active.get_mut(&selected.id) {
         let next = match &running.pending {
-            Some(prev) => select(prev.config.clone(), prev.remember_model)?,
-            None => select(session::read_config(&web.home, &selected)?, false)?,
+            Some(prev) => select(prev.config.clone(), Some(prev))?,
+            None => select(session::read_config(&web.home, &selected)?, None)?,
         };
         return Ok(reply(&running.pending.insert(next).config, true));
     }
     drop(job);
     let mut target = Session::open(&web.home, selected)?;
-    select(target.config.clone(), false)?.apply(&mut target)?;
+    select(target.config.clone(), None)?.apply(&mut target)?;
     Ok(reply(&target.config, false))
 }
 
@@ -274,6 +282,101 @@ pub(super) struct Search {
     trash: bool,
 }
 
+fn excerpt(item: &Value, query: &str) -> Option<String> {
+    let user = match item["role"].as_str()? {
+        "user" => true,
+        "assistant" => false,
+        _ => return None,
+    };
+    let mut text = String::new();
+    if let Some(value) = item["content"].as_str() {
+        text.push_str(value);
+    } else {
+        for block in item["content"].as_array()? {
+            if matches!(
+                block["type"].as_str(),
+                Some("text" | "input_text" | "output_text")
+            ) {
+                text.push_str(block["text"].as_str().unwrap_or_default());
+            }
+        }
+    }
+    let visible = if user {
+        freehand_rs::instructions::user_text(&text)
+    } else {
+        &text
+    };
+    if visible.starts_with("[harness]") {
+        return None;
+    }
+    visible.lines().find_map(|line| {
+        let line = line.trim();
+        let lower = line.to_lowercase();
+        let byte = lower.find(query)?;
+        let at = lower[..byte].chars().count();
+        let mut snippet = if at > 40 { "…" } else { "" }.to_string();
+        snippet.extend(
+            line.chars()
+                .skip(at.saturating_sub(40))
+                .take(120.max(40 + query.chars().count())),
+        );
+        Some(snippet)
+    })
+}
+
+fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
+    let q: String = query.q.trim().to_lowercase().chars().take(200).collect();
+    if !query.trash && q.is_empty() {
+        return Ok(json!({"hits":[]}));
+    }
+    let projects = known_projects(web);
+    let rows = if query.trash {
+        session::trash_list(&web.home)?
+    } else {
+        session::list(&web.home, None)?
+    };
+    let mut hits = Vec::new();
+    for row in rows {
+        if query.trash && row.cwd != web.cwd {
+            continue;
+        }
+        let Some(project) = projects.iter().find(|project| project.path == row.cwd) else {
+            continue;
+        };
+        let title = row.title.as_deref().unwrap_or_default();
+        let mut snippet = None;
+        if !title.to_lowercase().contains(&q)
+            && !row.id.contains(&q)
+            && !project.name.to_lowercase().contains(&q)
+        {
+            if query.trash {
+                continue;
+            }
+            let dir = web.home.join("rust-sessions").join(&row.id);
+            let history =
+                session::read_items(&dir).and_then(|items| context::history(&dir, &row, items));
+            let Ok(history) = history else { continue };
+            snippet = history.iter().find_map(|item| excerpt(item, &q));
+            if snippet.is_none() {
+                continue;
+            }
+        }
+        let path = if row.cwd == web.primary_cwd {
+            Path::new("")
+        } else {
+            &row.cwd
+        };
+        hits.push(
+            json!({"id":row.id,"title":title,"snippet":snippet,"pinned":row.pinned,
+            "archived":row.archived,"project":project.name,"workspace":path}),
+        );
+        if hits.len() >= 40 {
+            break;
+        }
+    }
+    Ok(json!({"hits":hits}))
+}
+
 pub(super) async fn search(
     Workspace(web): Workspace,
     headers: HeaderMap,
@@ -282,47 +385,19 @@ pub(super) async fn search(
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
-    result((|| {
-        let q: String = query.q.trim().to_lowercase().chars().take(200).collect();
-        let rows = if query.trash {
-            session::trash_list(&web.home)?
-        } else {
-            session::list(&web.home, Some(&web.cwd))?
-        };
-        let mut hits = Vec::new();
-        for row in rows.into_iter().filter(|row| row.cwd == web.cwd).take(500) {
-            let title = row.title.as_deref().unwrap_or_default();
-            let mut snippet = None;
-            if !q.is_empty() && !title.to_lowercase().contains(&q) && !row.id.contains(&q) {
-                if query.trash {
-                    continue;
-                }
-                let history =
-                    crate::workbench::history(&web.home, &web.cwd, &row.id).unwrap_or_default();
-                snippet = history["messages"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value["text"].as_str())
-                    .find(|text| text.to_lowercase().contains(&q))
-                    .map(|text| text.chars().take(240).collect::<String>());
-                if snippet.is_none() {
-                    continue;
-                }
-            }
-            hits.push(json!({"id":row.id,"title":title,"snippet":snippet,"pinned":row.pinned,"archived":row.archived}));
-            if hits.len() >= 40 {
-                break;
-            }
-        }
-        Ok(json!({"hits":hits}))
-    })())
+    result(
+        tokio::task::spawn_blocking(move || search_projects(&web, query))
+            .await
+            .context("search worker failed")
+            .and_then(|hits| hits),
+    )
 }
 
 const READ_SESSIONS: &str = "rust_read_sessions";
 
 fn finished(status: &str) -> bool {
-    matches!(status, "done" | "error" | "context_full") || status.starts_with("stopped_")
+    matches!(status, "done" | "error" | "interrupted" | "context_full")
+        || status.starts_with("stopped_")
 }
 
 pub(super) async fn activity(State(web): State<Web>, headers: HeaderMap) -> Response {
@@ -389,6 +464,13 @@ pub(super) async fn mark_read(
     })())
 }
 
+// The default workspace outlives trust edits. Use the startup flag only when there is no saved decision.
+fn project_commands_allowed(web: &Web) -> bool {
+    config::project_trust(&web.home, &web.cwd)
+        .map(|decision| decision.unwrap_or(web.cfg.trusted))
+        .unwrap_or(false)
+}
+
 pub(super) async fn completions(
     Workspace(web): Workspace,
     headers: HeaderMap,
@@ -398,7 +480,7 @@ pub(super) async fn completions(
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
     let list: Vec<_> = if let Some(prefix) = query.q.strip_prefix('/') {
-        freehand_rs::commands::available(&web.home, &web.cwd, web.cfg.trusted)
+        freehand_rs::commands::available(&web.home, &web.cwd, project_commands_allowed(&web))
             .into_keys()
             .filter(|command| command.starts_with(prefix))
             .take(12)
@@ -539,6 +621,16 @@ pub(super) async fn return_queue(
     })())
 }
 
+#[test]
+fn zero_reserve_or_recent_is_valid_but_zero_threshold_is_not() {
+    let mut config = context::Compaction::default();
+    config.budgets.reserve_tokens = Some(0);
+    config.budgets.keep_recent_tokens = Some(0);
+    assert!(validate_compaction(&config).is_ok());
+    config.budgets.threshold_tokens = Some(0);
+    assert!(validate_compaction(&config).is_err());
+}
+
 fn validate_compaction(cfg: &context::Compaction) -> anyhow::Result<()> {
     anyhow::ensure!(
         cfg.model_overrides.len() <= 128 && cfg.model_overrides.keys().all(|key| key.len() <= 256),
@@ -546,21 +638,28 @@ fn validate_compaction(cfg: &context::Compaction) -> anyhow::Result<()> {
     );
     for budget in std::iter::once(&cfg.budgets).chain(cfg.model_overrides.values()) {
         anyhow::ensure!(
-            [
-                budget.threshold_tokens,
-                budget.reserve_tokens,
-                budget.keep_recent_tokens
-            ]
-            .into_iter()
-            .flatten()
-            .all(|tokens| (1..=100_000_000).contains(&tokens)),
+            budget.threshold_tokens != Some(0)
+                && [
+                    budget.threshold_tokens,
+                    budget.reserve_tokens,
+                    budget.keep_recent_tokens
+                ]
+                .into_iter()
+                .flatten()
+                .all(|tokens| tokens <= 100_000_000),
             "enter a positive token count"
         );
     }
     Ok(())
 }
 
-const INTERFACE_SETTINGS: &[&str] = &["show_thinking", "web_theme", "notify", "progress_updates", "next_question"];
+const INTERFACE_SETTINGS: &[&str] = &[
+    "show_thinking",
+    "web_theme",
+    "notify",
+    "progress_updates",
+    "next_question",
+];
 
 const SETTINGS: &[&str] = &[
     "show_thinking",
@@ -1287,9 +1386,17 @@ fn valid_model_preferences(value: &Value) -> bool {
 }
 
 fn interface_values(values: &serde_json::Map<String, Value>) -> Value {
-    Value::Object(INTERFACE_SETTINGS.iter().map(|&key| {
-        (key.to_owned(), values.get(key).cloned().unwrap_or(Value::Null))
-    }).collect())
+    Value::Object(
+        INTERFACE_SETTINGS
+            .iter()
+            .map(|&key| {
+                (
+                    key.to_owned(),
+                    values.get(key).cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect(),
+    )
 }
 
 pub(super) async fn set_setting(
@@ -1552,7 +1659,7 @@ pub(super) async fn suggestion(
             if cached["call"] == json!(calls) || (kind == "title" && cached["call"].is_number()) {
                 return Ok(cached);
             }
-            let cfg: config::Config = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+            let cfg = session::read_config(&web.home, &selected)?;
             let history = crate::workbench::history(&web.home, &web.cwd, &input.session)?;
             let rows = history["messages"]
                 .as_array()
@@ -1612,7 +1719,11 @@ pub(super) struct ModelQuery {
 fn session_selection(web: &Web, id: &str) -> anyhow::Result<config::Config> {
     let info = find(web, id)?;
     let job = web.job.lock().unwrap();
-    if let Some(next) = job.active.get(id).and_then(|running| running.pending.as_ref()) {
+    if let Some(next) = job
+        .active
+        .get(id)
+        .and_then(|running| running.pending.as_ref())
+    {
         return Ok(next.config.clone());
     }
     session::read_config(&web.home, &info)
@@ -1801,14 +1912,14 @@ pub(super) async fn tools(
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
     result(async {
-        let mut servers = freehand_rs::mcp::servers(&web.home)?;
         if let Some(server) = input.server {
-            let spec = servers.remove(&server).ok_or_else(|| anyhow::anyhow!("unknown MCP server"))?;
-            let mut connection = freehand_rs::mcp::Connection::open(web.http.clone(), spec, Duration::from_secs(30)).await?;
-            return Ok(json!({"tools":connection.tools().await?}));
+            let tools = crate::mcp_cli::server_tools(&web.home, web.http.clone(), &server).await?;
+            return Ok(json!({"tools":tools}));
         }
+        let servers = freehand_rs::mcp::servers(&web.home)?;
         let names: Vec<_> = servers.into_iter().map(|(name, spec)| json!({"name":name,"kind":if spec.url.is_some(){"http"}else{"stdio"}})).collect();
-        let skills: Vec<_> = freehand_rs::commands::skills(&web.home, &web.cwd, web.cfg.trusted).iter()
+        let trusted = project_commands_allowed(&web);
+        let skills: Vec<_> = freehand_rs::commands::skills(&web.home, &web.cwd, trusted).iter()
             .map(|skill| json!({"name":skill.name,"description":skill.description,"path":skill.path,
                 "personal":skill.path.starts_with(web.home.join("skills"))})).collect();
         Ok(json!({"servers":names,"skills":skills}))

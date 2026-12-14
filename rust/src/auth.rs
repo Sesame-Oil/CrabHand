@@ -152,6 +152,7 @@ impl Store {
     }
 
     pub async fn save_key(&self, name: &str, value: Option<&str>) -> Result<()> {
+        crate::services::validate_key_name(name)?;
         let _lock = self.lock().await?;
         let mut data = self.read()?;
         let keys = map_field(&mut data, "api_keys")?;
@@ -178,6 +179,9 @@ impl Store {
     }
 
     fn api_key(cfg: &Config, data: &Value) -> Option<String> {
+        if cfg.api_key_env.is_empty() {
+            return None;
+        }
         env::var(&cfg.api_key_env)
             .ok()
             .filter(|key| !key.is_empty())
@@ -255,6 +259,9 @@ impl Store {
             });
         }
         if Self::requires_key(cfg) {
+            if cfg.api_key_env.is_empty() {
+                bail!("Name the key variable for this address with --api-key-env");
+            }
             bail!(
                 "no API credential; set {} or sign in with `crabhand login`",
                 cfg.api_key_env

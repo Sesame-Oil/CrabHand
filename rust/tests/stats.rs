@@ -175,3 +175,41 @@ fn corrupt_text_in_a_jsonl_file_does_not_hide_later_usage() {
     assert_eq!(model["usage"]["input_tokens"], 42);
     assert_eq!(model["usage"]["unpriced_calls"], 0);
 }
+
+#[test]
+fn native_stats_ignore_large_bodies_and_preserve_legacy_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("freehand");
+    let s = freehand_rs::session::Session::create(
+        &home,
+        dir.path().canonicalize().unwrap(),
+        freehand_rs::config::Config::new(Default::default(), Default::default(), false).unwrap(),
+    )
+    .unwrap();
+    let file = s.dir.join("trace.jsonl");
+    let model = s.config.model.clone();
+    drop(s);
+    let ignored =
+        json!({"type":"response", "usage":{"input_tokens":99},"text":"한글\n".repeat(30000)});
+    let mut f = fs::File::create(file).unwrap();
+    for row in [
+        json!({"type":"request","body":ignored}),
+        json!({"type":"response","output":ignored,"accounting":{"calls":1,"input_tokens":10},
+            "usage":{"input_tokens":800}}),
+        json!({"type":"response","time":1,"usage":{"input_tokens":900}}),
+        json!(["response", null, null, null, {"input_tokens":444}]),
+    ] {
+        writeln!(f, "{row}").unwrap();
+    }
+    writeln!(f, "not JSON").unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({"type":"response","accounting":false,"usage":{"prompt_tokens":7}})
+    )
+    .unwrap();
+    drop(f);
+    let report = stats(dir.path(), &["--by-model", "--days", "1", "--all"]);
+    assert_eq!(report["input_tokens"], 17);
+    assert_eq!(group(&report, "Freehand", &model)["usage"]["calls"], 2);
+}

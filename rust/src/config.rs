@@ -27,6 +27,21 @@ impl Provider {
         }
     }
 
+    fn key_for(self, address: &str, named: Option<String>) -> String {
+        if let Some(name) = named.filter(|n| !n.is_empty()) {
+            return name;
+        }
+        let (own, _, key) = self.defaults();
+        let address = address.trim_end_matches('/');
+        if (self != Self::OpenaiChat && address == own)
+            || (self == Self::Anthropic && address == "https://api.anthropic.com")
+        {
+            key.to_owned()
+        } else {
+            String::new()
+        }
+    }
+
     pub fn defaults(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::OpenaiResponses => (OPENAI_BASE, "gpt-6.1-sol", "OPENAI_API_KEY"),
@@ -212,7 +227,10 @@ pub struct Config {
     pub provider: Provider,
     pub model: String,
     pub api_base: String,
+    #[serde(default)]
     pub api_key_env: String,
+    #[serde(default)]
+    address_bound_key: bool,
     pub auth: Auth,
     pub reasoning_effort: Option<String>,
     pub auto_resume_usage_limit: bool,
@@ -223,7 +241,7 @@ pub struct Config {
     pub mid_turn_steering: SteeringSetting,
     pub retry_budget_s: Option<f64>,
     pub bash_timeout_s: u64,
-    pub max_turns: usize,
+    pub max_turns: Option<usize>,
     pub max_output_tokens: Option<u64>,
     #[serde(default)]
     pub context_window: Option<usize>,
@@ -245,6 +263,16 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn upgrade_key(&mut self) {
+        // Earlier releases always serialized the provider default, even on an unrelated host.
+        if !self.address_bound_key {
+            if self.api_key_env.is_empty() || self.api_key_env == self.provider.defaults().2 {
+                self.api_key_env = self.provider.key_for(&self.api_base, None);
+            }
+            self.address_bound_key = true;
+        }
+    }
+
     pub fn interactive(mut self, defaults: bool) -> Self {
         if defaults {
             self.runtime.progress_updates.get_or_insert(true);
@@ -292,7 +320,14 @@ impl Config {
             settings.request.accounts.clone_from(&gateway.accounts);
         }
         let provider = overrides.provider.or(settings.provider).unwrap_or_default();
-        let (base, model, key) = provider.defaults();
+        let (base, model, _) = provider.defaults();
+        let configured = settings.api_base.as_deref().unwrap_or(base);
+        let api_base = overrides.api_base.unwrap_or_else(|| configured.to_owned());
+        let same_address = configured.trim_end_matches('/') == api_base.trim_end_matches('/');
+        let named = overrides
+            .api_key_env
+            .or_else(|| settings.api_key_env.filter(|_| same_address));
+        let api_key_env = provider.key_for(&api_base, named);
         let explicit_effort = overrides.reasoning_effort.clone();
         let mut config = Self {
             model_options: settings.model_options,
@@ -302,14 +337,9 @@ impl Config {
                 .model
                 .or(settings.model)
                 .unwrap_or_else(|| model.into()),
-            api_base: overrides
-                .api_base
-                .or(settings.api_base)
-                .unwrap_or_else(|| base.into()),
-            api_key_env: overrides
-                .api_key_env
-                .or(settings.api_key_env)
-                .unwrap_or_else(|| key.into()),
+            api_base,
+            api_key_env,
+            address_bound_key: true,
             auth: overrides.auth.or(settings.auth).unwrap_or_default(),
             reasoning_effort: overrides
                 .reasoning_effort
@@ -327,7 +357,7 @@ impl Config {
                 .unwrap_or_default(),
             retry_budget_s: settings.retry_budget_s,
             bash_timeout_s: settings.bash_timeout_s.unwrap_or(120).max(1),
-            max_turns: settings.max_turns.unwrap_or(1000).max(1),
+            max_turns: settings.max_turns.map(|limit| limit.max(1)),
             max_output_tokens: settings.max_output_tokens,
             context_window: settings.context_window,
             connection_id: settings.connection_id,
@@ -337,18 +367,16 @@ impl Config {
             retry: settings.retry,
             runtime: settings.runtime,
         };
-        if !config.model_options.is_empty() || config.context_window.is_some() {
-            config.model_defaults = Some(ModelOptions {
-                context_window: config.context_window,
-                max_output_tokens: config.max_output_tokens,
-                reasoning_effort: config.reasoning_effort.clone(),
-                request_extra: Some(config.request.request_extra.clone()),
-                service_tier: config.request.service_tier.clone(),
-            });
-            config.apply_model_options();
-            if explicit_effort.is_some() {
-                config.reasoning_effort = explicit_effort;
-            }
+        config.model_defaults = Some(ModelOptions {
+            context_window: config.context_window,
+            max_output_tokens: config.max_output_tokens,
+            reasoning_effort: config.reasoning_effort.clone(),
+            request_extra: Some(config.request.request_extra.clone()),
+            service_tier: config.request.service_tier.clone(),
+        });
+        config.apply_model_options();
+        if explicit_effort.is_some() {
+            config.reasoning_effort = explicit_effort;
         }
         config.validate()?;
         Ok(config)
@@ -373,6 +401,9 @@ impl Config {
             || url.host().is_none()
         {
             bail!("API base must be an HTTP(S) URL without credentials, query, or fragment");
+        }
+        if !self.api_key_env.is_empty() {
+            crate::services::validate_key_name(&self.api_key_env)?;
         }
         if self.provider == Provider::Copilot
             && (self.auth != Auth::Auto
@@ -437,12 +468,7 @@ impl Config {
             let (provider, base) = gateway.route(&model);
             self.provider = provider;
             self.api_base = base.to_owned();
-            self.api_key_env = gateway
-                .api_key_env
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .unwrap_or_else(|| provider.defaults().2)
-                .to_owned();
+            self.api_key_env = provider.key_for(base, gateway.api_key_env.clone());
         }
         self.model = model;
         self.apply_model_options();
@@ -598,6 +624,7 @@ pub(crate) fn edit_document_if(
     fs2::FileExt::lock_exclusive(&lock)?;
     let mut data = document(home)?;
     if edit(&mut data)? {
+        crate::connections::sync_active(&mut data);
         write_json(&home.join("config.json"), &data)?;
     }
     Ok(())

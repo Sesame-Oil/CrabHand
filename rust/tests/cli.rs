@@ -17,6 +17,10 @@ struct Server {
 }
 
 fn request(connection: &mut TcpStream) -> (String, Value) {
+    read_request(connection, |_| {})
+}
+
+fn read_request(connection: &mut TcpStream, mut inspect: impl FnMut(&str)) -> (String, Value) {
     // Windows inherits the listener's nonblocking mode; the reader relies on the timeout below.
     connection.set_nonblocking(false).unwrap();
     connection
@@ -32,6 +36,7 @@ fn request(connection: &mut TcpStream) -> (String, Value) {
         if line.trim().is_empty() {
             break;
         }
+        inspect(&line);
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             len = value.trim().parse().unwrap();
         }
@@ -199,16 +204,39 @@ fn cli_print_reads_stdin_and_resumes_the_latest_session_without_prompting() {
         ("--resume", "second task", "second answer"),
         ("--continue", "third task", "third answer"),
     ] {
-        let output = cmd(temp.path())
+        let mut invocation = cmd(temp.path());
+        if selector == "--resume" {
+            invocation.args([
+                "--model",
+                "temporary",
+                "--provider",
+                "anthropic",
+                "--api-base",
+                "http://127.0.0.1:1/v1",
+                "--api-key-env",
+                "OTHER",
+                "--auth",
+                "api-key",
+            ]);
+        }
+        let output = invocation
             .args([selector, "-p", task, "--json"])
             .output()
             .unwrap();
+        if selector == "--resume" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(
+                "Ignored for a resumed session: --provider, --api-base, --api-key-env, --auth."
+            ));
+        }
         let continued = events(output);
         assert_eq!(continued[0]["id"], first[0]["id"]);
         assert_eq!(continued[0]["resumed"], true);
+        assert_eq!(continued.last().unwrap()["status"], "replied");
         assert_eq!(continued.last().unwrap()["summary"], answer);
     }
     let requests = mock.task.join().unwrap();
+    assert_eq!(requests[1]["model"], "temporary");
+    assert_eq!(requests[2]["model"], requests[0]["model"]);
     let users: Vec<_> = requests[2]["input"]
         .as_array()
         .unwrap()
@@ -369,6 +397,7 @@ fn native_resume_switches_provider_and_preserves_tool_history() {
     let output = cmd(home.path())
         .args([
             "--continue",
+            "--switch-connection",
             "--provider",
             "anthropic",
             "--api-base",
@@ -532,6 +561,7 @@ fn native_sessions_can_be_forked_exported_and_recovered() {
     let forked = run(&[
         "--api-base",
         &branch.url,
+        "--switch-connection",
         "-c",
         "--fork",
         "-p",
@@ -617,7 +647,7 @@ fn bash_lifecycle_hooks_and_environment_policy_use_user_settings() {
     }).to_string()).unwrap();
     run(
         "test -z \"$PORT_TEST_SECRET\" && echo \"$PORT_TEST_VALUE\"",
-        "local\n\n[exit 0]",
+        "local\n\n[exit 0 · ",
     );
     assert!(temp.path().join("after.json").is_file());
 }
@@ -952,6 +982,8 @@ fn api_key_quota_error_is_not_polled_and_a_pending_turn_can_be_retried() {
             &mock.url,
             "--auth",
             "api-key",
+            "--api-key-env",
+            "OPENAI_API_KEY",
             "-p",
             "test",
             "--json",
@@ -1006,6 +1038,8 @@ fn chat_and_anthropic_parse_streaming_text() {
             .args([
                 "--provider",
                 provider,
+                "--model",
+                "local",
                 "--api-base",
                 &mock.url,
                 "--auth",
@@ -1110,6 +1144,8 @@ fn streamed_chat_refusal_finishes_without_retrying_an_empty_reply() {
         .args([
             "--provider",
             "openai-chat",
+            "--model",
+            "local",
             "--api-base",
             &mock.url,
             "--auth",
@@ -1512,8 +1548,17 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         let value: Value = accepted.json().await.unwrap();
         sessions.push(value["session"].as_str().unwrap().to_owned());
     }
-    let original = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
-    assert_eq!(timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap(), original);
+    let original = timeout(Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        original
+    );
     let view = || async {
         send("status", None)
             .send()
@@ -1541,17 +1586,35 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     // Both calls are in flight. Only the second session should change, before its queued turn.
     assert_ne!(original, "next-model");
     let queued = json!({"session":second,"queue":true,"text":"Follow up on second"});
-    assert_eq!(send("run", Some(queued)).send().await.unwrap().status(), 202);
+    assert_eq!(
+        send("run", Some(queued)).send().await.unwrap().status(),
+        202
+    );
     for model in ["intermediate", "next-model"] {
         let action = json!({"session":second,"action":"model","model":model});
-        let selected: Value = send("sessions", Some(action)).send().await.unwrap()
-            .error_for_status().unwrap().json().await.unwrap();
+        let selected: Value = send("sessions", Some(action))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(selected["pending"], true);
         assert_eq!(selected["model"], model);
     }
     let active = view().await;
-    assert_eq!(active["active_sessions"][second]["pending_model"], "next-model");
-    assert!(freehand_rs::config::settings(&home).unwrap().model.is_none());
+    assert_eq!(
+        active["active_sessions"][second]["pending_model"],
+        "next-model"
+    );
+    assert!(
+        freehand_rs::config::settings(&home)
+            .unwrap()
+            .model
+            .is_none()
+    );
     assert!(active["active_sessions"][first]["pending_model"].is_null());
     let pending = json!({"session":first,"queue":true,"text":"Unstarted follow-up",
         "images":[{"name":"queued.png","data":"iVBORw0KGgo="}]});
@@ -1636,12 +1699,28 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     .await
     .unwrap();
     assert_eq!(calls.try_recv().unwrap(), "next-model");
-    assert_eq!(freehand_rs::config::settings(&home).unwrap().model.as_deref(), Some("next-model"));
+    assert_eq!(
+        freehand_rs::config::settings(&home)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("next-model")
+    );
     let settings: Value = send(&format!("settings?session={second}"), None)
-        .send().await.unwrap().json().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(settings["model"], "next-model");
     let unchanged: Value = send(&format!("settings?session={first}"), None)
-        .send().await.unwrap().json().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(unchanged["model"], original);
     let activity = || async {
         send("activity", None)
@@ -1685,7 +1764,13 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         .await
         .unwrap();
     let failed = failed["session"].as_str().unwrap();
-    assert_eq!(timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap(), "next-model");
+    assert_eq!(
+        timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "next-model"
+    );
     assert_eq!(
         send(
             "run",
@@ -1956,6 +2041,8 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
             .success()
     );
     let mut child = cmd(&root)
+        // Interactive shell plugins may prepend escape sequences to the script's output.
+        .env("SHELL", "/bin/sh")
         .args(["--auth", "none", "web", "--no-open"])
         .stderr(Stdio::piped())
         .spawn()
@@ -2007,6 +2094,56 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
     .unwrap()
     .error_for_status()
     .unwrap();
+    // The default workspace uses the server's original Web instance, even after a trust edit.
+    std::fs::create_dir_all(root.join(".freehand/skills/project-notes")).unwrap();
+    std::fs::write(
+        root.join(".freehand/skills/project-notes/SKILL.md"),
+        "Notes",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".freehand/commands")).unwrap();
+    std::fs::write(root.join(".freehand/commands/project-demo.md"), "Demo").unwrap();
+    for trusted in [true, false] {
+        send("trust", Some(json!({"trusted":trusted})), false)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let commands: Value = send("completions?q=%2Fproject-demo", None, false)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            commands["results"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("/project-demo")),
+            trusted
+        );
+        let tools: Value = send("tools", None, false)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            tools["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|skill| skill["name"] == "project-notes"),
+            trusted
+        );
+    }
     send("draft", Some(json!({"text":"worktree draft"})), true)
         .send()
         .await
@@ -2205,6 +2342,7 @@ fn headless_slash_commands_use_session_project_trust() {
                 responses(message("untrusted")),
             ),
             ("200 OK", "text/event-stream", responses(message("trusted"))),
+            ("200 OK", "text/event-stream", responses(message("resumed"))),
         ],
     );
     for flags in [&[][..], &["--trust-project"][..]] {
@@ -2226,7 +2364,25 @@ fn headless_slash_commands_use_session_project_trust() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let home = root.join("home");
+    let session = freehand_rs::session::find(&home, &root.canonicalize().unwrap(), None).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let resumed = cmd(root)
+        .current_dir(elsewhere.path())
+        .args(["--resume", &session.id, "-p", "/notes saved-workdir"])
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
     let requests = mock.task.join().unwrap();
+    assert!(
+        requests[2]["input"]
+            .to_string()
+            .contains("Write notes on saved-workdir.")
+    );
     assert_eq!(
         freehand_rs::instructions::user_text(
             requests[0]["input"][0]["content"][0]["text"]
@@ -2435,8 +2591,16 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let task = thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let (_, first) = request(&mut conn);
+        let next_turn = || loop {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (method, body) = request(&mut conn);
+            if !method.starts_with("GET /v1/models ") {
+                assert!(method.starts_with("POST /v1/responses "));
+                break (conn, body);
+            }
+            reply(&mut conn, "200 OK", "application/json", r#"{"data":[]}"#);
+        };
+        let (mut conn, first) = next_turn();
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
         reply(
             &mut conn,
@@ -2444,13 +2608,20 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
             "text/event-stream",
             &responses(message("viewport reply")),
         );
-        let (mut conn, _) = listener.accept().unwrap();
-        let (_, next) = request(&mut conn);
+        let (mut conn, next) = next_turn();
         reply(
             &mut conn,
             "200 OK",
             "text/event-stream",
             &responses(message("follow-up reply")),
+        );
+        let (mut conn, proposed) = next_turn();
+        assert_eq!(proposed["tools"], json!([]));
+        reply(
+            &mut conn,
+            "200 OK",
+            "text/event-stream",
+            &responses(message("Verify the change")),
         );
         [first, next]
     });
@@ -2468,7 +2639,7 @@ fn full_screen_terminal_runs_a_prompt_and_leaves_alternate_screen() {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
             std::ptr::addr_of_mut!(size),
         )
     };
@@ -2528,7 +2699,9 @@ cat 'sample image.png'
         false
     }
     let mut rendered = Vec::new();
-    let started = screen(&mut master, &mut rendered, b"Ask anything");
+    let started = screen(&mut master, &mut rendered, b"Ask anything")
+        && screen(&mut master, &mut rendered, "▀██████▀".as_bytes())
+        && screen(&mut master, &mut rendered, b"CrabHand  v");
     let shortcuts = started
         && master.write_all(b"?").is_ok()
         && screen(&mut master, &mut rendered, b"search history")
@@ -2580,13 +2753,20 @@ cat 'sample image.png'
         && screen(&mut master, &mut rendered, b"Worked for");
     rendered.clear();
     let found = answered
+        && master.write_all(b"/next\r").is_ok()
+        && screen(&mut master, &mut rendered, b"Verify the change")
+        && master.write_all(b"\t!").is_ok()
+        && screen(&mut master, &mut rendered, b"Verify the change!")
+        && master.write_all(b"\x03").is_ok()
         && master.write_all(b"\x06viewport").is_ok()
         && screen(&mut master, &mut rendered, b"Find conversation")
         && master.write_all(b"\x1b").is_ok();
     rendered.clear();
     let quit = found
         && screen(&mut master, &mut rendered, b"Ask anything")
-        && master.write_all(b"/quit\r").is_ok();
+        && master.write_all(b"/quit\r").is_ok()
+        // Drain the final redraw before waiting so a small PTY buffer cannot block exit.
+        && screen(&mut master, &mut rendered, b"Session saved");
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = if quit {
         loop {
@@ -2608,8 +2788,7 @@ cat 'sample image.png'
         "{}",
         String::from_utf8_lossy(&rendered)
     );
-    assert!(screen(&mut master, &mut rendered, b"\x1b[?1049l"));
-    assert!(screen(&mut master, &mut rendered, b"Session saved"));
+    assert!(String::from_utf8_lossy(&rendered).contains("\x1b[?1049l"));
     let calls = task.join().unwrap();
     assert!(calls[1]["input"].to_string().contains("shared-active"));
     assert!(!calls[1]["input"].to_string().contains("private-active"));
@@ -2681,4 +2860,174 @@ fn interactive_export_uses_markdown_for_markdown_extensions_and_html_by_default(
     let html = std::fs::read_to_string(root.join(format!("freehand-{id}.html"))).unwrap();
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("Reply &lt;&amp;&gt;"));
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_auto_reset_shares_account_consent_with_cli_and_can_disable_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, r#"#!/bin/sh
+while read -r request; do
+    case "$request" in
+        *'"initialize"'*) echo '{"id":0,"result":{}}';;
+        *'"account/read"'*) echo '{"id":1,"result":{"account":{"type":"chatgpt"},"userId":"test-user"}}';;
+        *'"account/rateLimits/read"'*)
+            echo '{"id":2,"result":{"accountId":"test-workspace","rateLimitResetCredits":{"availableCount":0}}}';;
+    esac
+done
+"#).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = cmd(root)
+        .arg("--line")
+        .env("PATH", root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/auto-reset on\n/auto-reset\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("0 available"));
+    let status = cmd(root)
+        .arg("auto-reset")
+        .env("PATH", root)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("auto-reset: on"));
+    let settings = std::fs::read_to_string(root.join("home/config.json")).unwrap();
+    assert!(!settings.contains("test-user") && !settings.contains("test-workspace"));
+    std::fs::remove_file(codex).unwrap();
+    let off = cmd(root).args(["auto-reset", "off"]).output().unwrap();
+    assert!(off.status.success());
+    assert!(String::from_utf8_lossy(&off.stdout).contains("auto-reset: off"));
+}
+
+#[test]
+fn a_custom_service_does_not_receive_the_providers_implicit_api_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream, |line| {
+            assert!(!line.to_lowercase().starts_with("authorization:"))
+        });
+        reply(&mut stream, "401 Unauthorized", "application/json", "{}");
+    });
+    let output = cmd(temp.path())
+        .args(["--api-base", &address, "-p", "local only"])
+        .env("OPENAI_API_KEY", "local-placeholder")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--api-key-env"));
+    task.join().unwrap();
+}
+
+#[test]
+fn next_prompt_is_optional_and_never_submits_itself_or_adds_a_user_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        [
+            "main reply",
+            "Try another test",
+            "!not a prompt",
+            "last reply",
+        ]
+        .map(|text| ("200 OK", "text/event-stream", responses(message(text))))
+        .into(),
+    );
+    let mut child = cmd(temp.path())
+        .args(["--line", "--api-base", &mock.url, "--auth", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/next status\n/next on\nfirst\n/next\n/next off\nsecond\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(stdout.contains("Next: Try another test"));
+    assert!(!stdout.contains("!not a prompt"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No next prompt available"));
+    let requests = mock.task.join().unwrap();
+    assert_eq!(requests[1]["tools"], json!([]));
+    assert!(requests[1]["input"].to_string().contains("main reply"));
+    assert!(
+        !requests[3]["input"]
+            .to_string()
+            .contains("Try another test")
+    );
+    assert_eq!(
+        requests[3]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["role"] == "user")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn line_mode_does_not_forward_unsent_images_into_another_session() {
+    let root = tempfile::tempdir().unwrap();
+    let mock = server(
+        "/v1/responses",
+        vec![("200 OK", "text/event-stream", responses(message("ok")))],
+    );
+    let mut child = cmd(root.path())
+        .args([
+            "--line",
+            "--api-base",
+            &mock.url,
+            "--auth",
+            "none",
+            "--image",
+            "absent.png",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/new\nnew message\n/exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("images detached"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
+    let calls = mock.task.join().unwrap();
+    let user = calls[0]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "user")
+        .unwrap();
+    let parts = user["content"].as_array().unwrap();
+    assert!(parts.iter().any(|part| {
+        part["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("new message"))
+    }));
+    assert!(!parts.iter().any(|part| part["type"] == "input_image"));
 }
