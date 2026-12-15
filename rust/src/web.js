@@ -1615,7 +1615,7 @@ async function usage() {
       row.tool, row.model, row.usage.input_tokens, row.usage.output_tokens, '$' + row.usage.cost_usd.toFixed(2),
     ]) tr.insertCell().textContent = value;
   }
-  panel.replaceChildren(total, table, button('ChatGPT plan limits', () => planLimits(false)));
+  panel.replaceChildren(total, table, button('Codex account limits', () => planLimits(false)));
 }
 async function refreshInbox() {
   const data = await api('/api/activity', 'GET', undefined, '');
@@ -1641,13 +1641,16 @@ async function inbox() {
 async function planLimits(fresh) {
   const data = await api('/api/limits' + (fresh ? '?fresh=true' : ''));
   const heading = document.createElement('p');
-  heading.textContent = 'ChatGPT plan' + (data.plan ? ' · ' + data.plan : '') + ' · ' + data.source;
+  heading.textContent = 'Codex account limits' + (data.plan ? ' · ' + data.plan : '') + ' · ' + data.source;
+  const account = document.createElement('p');
+  account.textContent = 'These limits belong to the account signed in to Codex, which may differ from CrabHand.';
   const manage = document.createElement('a');
   manage.textContent = 'Manage plan usage';
   manage.href = data.manage;
   manage.target = '_blank';
   manage.rel = 'noreferrer';
-  panel.replaceChildren(heading, manage, button('Refresh', () => planLimits(true)), button('Back to usage', usage));
+  panel.replaceChildren(heading, account, manage, button('Refresh', () => planLimits(true)),
+    button('Back to usage', usage));
   for (const window of data.windows || []) {
     const row = document.createElement('p');
     const duration = window.minutes ? `${Math.round(window.minutes / 60 * 10) / 10} h` : window.id;

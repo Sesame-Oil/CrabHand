@@ -132,7 +132,7 @@ conversation as an HTML file named after the session. Use `--line` for the line 
 - Rust CLI, terminal interaction, headless execution and JSONL events. The local browser and Electron workbench
   provide multiple projects, standalone workspaces, per-session drafts, image attachments, search, session actions,
   concurrent sessions, an inbox, Git controls, file previews, local file actions, integrated Unix terminals,
-  connection profiles, MCP settings and skill editing. The usage panel can read ChatGPT plan limits from Codex CLI.
+  connection profiles, MCP settings and skill editing. The usage panel can show Codex account limits on request.
   The Electron shell can [bundle the Rust backend](../desktop/README.md#use-the-rust-backend). Settings include
   per-connection model favorites and recents, keyboard shortcuts, context budgets, project scripts, and standalone
   workspace storage and owners. A confirmed move promotes an unshared standalone workspace to an unused folder;
@@ -253,8 +253,10 @@ this account’s current five-hour window. At 5% remaining or below it submits a
 earliest-expiring credit selected at startup. It stops on a window or account change, a prior reset or
 withdrawal of consent. Stop this watcher with Ctrl+C; the separate expiry setting remains unchanged.
 
-In the browser workbench, go to **Usage → ChatGPT plan limits** to see the earned reset credits reported by
-Codex. Automatic redemption is off by default. Turn it on and confirm to let CrabHand use an eligible credit
+In the browser workbench, **Usage → Codex account limits** shows limits and earned reset credits for the account
+signed in to Codex, which can differ from the CrabHand login. The terminal context bar does not query Codex.
+CrabHand uses the standalone CLI or the Codex bundled with the registered OpenAI VS Code extension.
+Automatic redemption is off by default. Turn it on and confirm to let CrabHand use an eligible credit
 in the last five minutes before the **credit** expires. This is independent of the usage window's usual reset.
 CrabHand rechecks the selected ChatGPT account, workspace and credit through the
 [Codex CLI app server](https://developers.openai.com/codex/app-server#8-earned-rate-limit-resets-chatgpt).

@@ -612,7 +612,8 @@ mod tests {
         assert!(narrow.contains("$1.23"));
         assert!(narrow.contains("? for shortcuts"));
         assert!(!narrow.contains('━'));
-        assert!(footer.line(100, "? for shortcuts", false).contains('━'));
+        let wide = footer.line(120, "? for shortcuts", false);
+        assert!(wide.ends_with(&format!("context {}   $1.23  ", Bar::Wide.display(40, 42))));
     }
 
     #[test]

@@ -3,7 +3,12 @@
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -33,19 +38,64 @@ fn find(program: &str) -> Option<PathBuf> {
                 vec![dir.join(program)]
             }
         })
-        .find(|path| {
-            let Ok(meta) = path.metadata() else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return false;
-                }
-            }
-            meta.is_file()
-        })
+        .find(|path| executable(path))
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+// Only use the active marketplace extension from the user's registry, not arbitrary
+// matching directories or executable paths supplied by a workspace.
+fn bundled_codex(dir: &Path) -> Option<PathBuf> {
+    let registry: Vec<Value> =
+        serde_json::from_slice(&fs::read(dir.join("extensions.json")).ok()?).ok()?;
+    let entry = registry.iter().find(|item| {
+        item["identifier"]["id"] == "openai.chatgpt"
+            && item["identifier"]["uuid"] == "90b52117-6fd1-4f1c-9e14-256bd6e21d79"
+    })?;
+    let name = entry["relativeLocation"].as_str()?;
+    if !name.starts_with("openai.chatgpt-")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    {
+        return None;
+    }
+    let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    let path = dir
+        .join(name)
+        .join("bin")
+        .join(platform)
+        .join(format!("codex{}", env::consts::EXE_SUFFIX));
+    (executable(&path)
+        && path
+            .canonicalize()
+            .ok()?
+            .starts_with(dir.canonicalize().ok()?))
+    .then_some(path)
+}
+
+fn codex_path() -> Option<PathBuf> {
+    find("codex").or_else(|| {
+        let home = PathBuf::from(env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?);
+        if !home.is_absolute() {
+            return None;
+        }
+        [".vscode-server", ".vscode"]
+            .into_iter()
+            .find_map(|root| bundled_codex(&home.join(root).join("extensions")))
+    })
 }
 
 pub(crate) struct Codex {
@@ -57,7 +107,7 @@ pub(crate) struct Codex {
 
 impl Codex {
     pub(crate) async fn connect() -> Result<Self> {
-        let path = find("codex").context("Install Codex CLI first.")?;
+        let path = codex_path().context("Install Codex CLI first.")?;
         Self::start(path).await
     }
 
@@ -194,7 +244,7 @@ fn windows(response: Value) -> Value {
 }
 
 pub async fn read() -> Value {
-    match find("codex") {
+    match codex_path() {
         Some(codex) => match timeout(Duration::from_secs(15), rpc(codex)).await {
             Ok(Ok(response)) => windows(response),
             _ => json!({"state":"error","source":"Codex CLI","manage":MANAGE,
@@ -228,7 +278,35 @@ pub async fn install() -> Value {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn bundled_codex_requires_registered_extension_and_confined_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let name = "openai.chatgpt-1.0.0";
+        let binary = dir
+            .join(name)
+            .join("bin")
+            .join(format!("{}-{}", env::consts::OS, env::consts::ARCH))
+            .join("codex");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, "").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(bundled_codex(dir).is_none());
+        let register = |location: &str| {
+            let entry = json!([{"relativeLocation":location, "identifier":{
+                "id":"openai.chatgpt", "uuid":"90b52117-6fd1-4f1c-9e14-256bd6e21d79"}}]);
+            fs::write(dir.join("extensions.json"), entry.to_string()).unwrap();
+        };
+        register("openai.chatgpt-1.0.0/../openai.chatgpt-1.0.0");
+        assert!(bundled_codex(dir).is_none());
+        register(name);
+        assert_eq!(bundled_codex(dir).as_ref(), Some(&binary));
+        fs::remove_file(&binary).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &binary).unwrap();
+        assert!(bundled_codex(dir).is_none());
+    }
 
     #[tokio::test]
     async fn reads_codex_limits_after_refreshing_the_account() {
