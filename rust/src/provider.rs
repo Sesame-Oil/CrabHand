@@ -140,27 +140,26 @@ pub fn user(
     paths: &[PathBuf],
     limit: Option<usize>,
 ) -> Result<Value> {
+    use crate::attachments::{COUNT_MAX, INPUT_MAX, OUTPUT_MAX, prepare};
     use std::io::Read;
-    let limit = limit.filter(|n| *n > 0).unwrap_or(4_000_000);
+    anyhow::ensure!(paths.len() <= COUNT_MAX, "attach at most eight images");
+    let limit = limit.filter(|n| *n > 0).unwrap_or(OUTPUT_MAX);
     let mut images = Vec::new();
     for path in paths {
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() {
             bail!("image is not a regular file: {}", path.display());
         }
-        if metadata.len() > limit as u64 {
-            bail!("image exceeds {limit} bytes: {}", path.display());
+        if metadata.len() > INPUT_MAX as u64 {
+            bail!("image exceeds 20 MB: {}", path.display());
         }
         let mut data = Vec::new();
         fs::File::open(path)?
-            .take((limit as u64).saturating_add(1))
+            .take((INPUT_MAX + 1) as u64)
             .read_to_end(&mut data)?;
-        if data.len() > limit {
-            bail!("image exceeds {limit} bytes: {}", path.display());
-        }
-        let kind =
-            image_mime(&data).with_context(|| format!("unsupported image: {}", path.display()))?;
-        images.push((kind, data));
+        images.push(
+            prepare(data, limit).map_err(|error| anyhow::anyhow!("{error}: {}", path.display()))?,
+        );
     }
     Ok(user_body(provider, text, &images))
 }

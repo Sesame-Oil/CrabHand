@@ -347,6 +347,7 @@ struct Picker {
     everywhere: bool,
     edit_session: Option<ResumeEdit>,
     loading: Option<Value>,
+    model_source: Option<String>,
     kind: PickerKind,
     draft: Composer,
     scroll: usize,
@@ -361,6 +362,7 @@ impl Picker {
             everywhere: false,
             edit_session: None,
             loading: None,
+            model_source: None,
             kind,
             choices,
             draft: std::mem::take(&mut view.input),
@@ -458,6 +460,11 @@ impl Picker {
     }
 
     fn offered(&self, query: &str) -> Vec<&str> {
+        let source = self
+            .model_source
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
         let mut choices: Vec<_> = self
             .choices
             .iter()
@@ -468,7 +475,9 @@ impl Picker {
                 }
                 let text = clean(line).to_lowercase();
                 if matches!(self.kind, PickerKind::Model) {
-                    query.split_whitespace().all(|word| text.contains(word))
+                    query
+                        .split_whitespace()
+                        .all(|word| text.contains(word) || source.contains(word))
                 } else {
                     text.contains(query)
                 }
@@ -518,7 +527,13 @@ impl Picker {
                 let found = choices.get(self.index).map(|&s| s.to_owned());
                 let options = choices
                     .iter()
-                    .map(|&s| clean(s).replace(char::is_control, " "))
+                    .map(|&s| {
+                        let id = clean(s).replace(char::is_control, " ");
+                        match &self.model_source {
+                            Some(source) => format!("{id} · {source}"),
+                            None => id,
+                        }
+                    })
                     .collect();
                 view.modal = Some((self.label().into(), options));
                 view.menu_index = self.index;
@@ -539,7 +554,7 @@ impl Picker {
 }
 
 async fn clipboard_image() -> Result<tempfile::NamedTempFile> {
-    const LIMIT: usize = 4_000_000;
+    const LIMIT: usize = freehand_rs::attachments::INPUT_MAX;
     let mut file = tempfile::Builder::new().suffix(".png").tempfile()?;
     if cfg!(target_os = "macos") {
         let script = "on run argv\nset f to open for access POSIX file (item 1 of argv) with write permission\n\
@@ -1517,6 +1532,21 @@ fn command_picker(
 ) -> Result<Option<Picker>> {
     let (kind, choices) = match name {
         "/model" => return Ok(Some(cache.picker(&agent.session.config, view))),
+        "/connection" => (
+            PickerKind::Select("/connection", "Switch connection"),
+            freehand_rs::connections::list(agent.session.home())?["connections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some(format!(
+                        "{}  {}",
+                        row["id"].as_str()?,
+                        row["name"].as_str()?
+                    ))
+                })
+                .collect(),
+        ),
         "/effort" => (
             PickerKind::Select("/effort", "Reasoning effort"),
             models::efforts(agent.session.home(), &agent.session.config)
@@ -1567,7 +1597,9 @@ fn selection_command(name: &str, selected: &str) -> String {
         ("/login", "Paste an OpenAI API key") => "openai",
         ("/login", "Paste an Anthropic API key") => "anthropic",
         ("/login", "Continue with GitHub Copilot") => "copilot",
-        ("/resume", selected) => selected.split_whitespace().next().unwrap_or_default(),
+        ("/resume" | "/connection", selected) => {
+            selected.split_whitespace().next().unwrap_or_default()
+        }
         _ => selected,
     };
     format!("{name} {arg}")
@@ -1940,7 +1972,8 @@ pub async fn run(
                                 if response.is_ok() && command.starts_with("/model ") {
                                     cache.remember(&current.session.config);
                                 }
-                                if response.is_ok() && (login || old != current.session.info.id) {
+                                if response.is_ok() && (login || command.starts_with("/connection ")
+                                    || old != current.session.info.id) {
                                     cache.warm(&current.session.config);
                                 }
                                 if old != current.session.info.id {
@@ -2827,6 +2860,20 @@ mod tests {
             .unwrap();
         assert_eq!(picker.choices, ["saved-b", "saved-a"]);
         assert_eq!(picker.offered("-a sav"), ["saved-a"]);
+        assert_eq!(view.modal.as_ref().unwrap().1[0], "saved-b · Local");
+        view.input.set("LOCAL -a");
+        assert_eq!(picker.update(&mut view).as_deref(), Some("saved-a"));
+        view.input.take();
+        let mut moved = agent.session.config.clone();
+        moved.api_base = "http://localhost:12345".into();
+        assert!(freehand_rs::connections::label(temp.path(), &moved).is_none());
+        let connections = command_picker("/connection", &agent, &mut cache, &mut view)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selection_command("/connection", connections.offered("local")[0]),
+            "/connection local"
+        );
         let mut typed = agent.session.config.clone();
         typed.model = "private-local".into();
         cache.remember(&typed);

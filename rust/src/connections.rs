@@ -18,6 +18,7 @@ const KEYS: &[&str] = &[
     "request_extra",
     "context_window",
     "max_output_tokens",
+    "image_max_bytes",
     "model_options",
     "accounts",
     "service_tier",
@@ -196,13 +197,32 @@ pub fn identity(config: &Config) -> Value {
 }
 
 // A connection's saved choices must not be reused when the session is routed to a different account or endpoint.
-pub fn saved_models(home: &Path, cfg: &Config) -> Option<Vec<String>> {
+fn matching_profile(home: &Path, cfg: &Config) -> Option<Value> {
     let id = cfg.connection_id.as_deref()?;
-    let (_, profiles) = profiles(&config::document(home).ok()?);
-    let profile = profiles.get(id)?;
-    let models = stored_models(profile)?;
-    let current = profile_config(profile, id, cfg.trusted).ok()?;
-    (identity(cfg) == identity(&current)).then(|| models.into_iter().map(str::to_owned).collect())
+    let (_, mut profiles) = profiles(&config::document(home).ok()?);
+    let profile = profiles.remove(id)?;
+    let current = profile_config(&profile, id, cfg.trusted).ok()?;
+    (identity(cfg) == identity(&current)).then_some(profile)
+}
+
+pub fn label(home: &Path, cfg: &Config) -> Option<String> {
+    let profile = matching_profile(home, cfg)?;
+    Some(
+        profile["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(cfg.connection_id.as_deref()?)
+            .to_owned(),
+    )
+}
+
+pub fn saved_models(home: &Path, cfg: &Config) -> Option<Vec<String>> {
+    Some(
+        stored_models(&matching_profile(home, cfg)?)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 // Check under the settings lock: a resumed session may predate a profile or endpoint change.

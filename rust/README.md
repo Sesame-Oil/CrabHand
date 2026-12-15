@@ -120,6 +120,8 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   Once applied, an explicit model choice on the active connection also becomes the default for new sessions.
   A startup `--model` override or a choice on a different connection does not change this default.
   While a switch is pending, Enter queues a follow-up instead of steering the current response.
+  Search by model ID and connection name in the web picker or the terminal. The web picker searches other saved
+  lists without querying their providers. The terminal filters the current connection; use `/connection` to switch.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.
   The client falls back to HTTP if WebSocket transport is unavailable.
@@ -177,6 +179,25 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   reset was reported. Wait at most 5 hours 5 minutes (or `retry_budget_s`, if lower). Only the blocked request is
   retried. Ctrl-C or Stop cancels it; the process must remain running for auto-resume. API key quota errors are not
   polled. Disable with `--no-auto-resume` or `"auto_resume_usage_limit": false` in the settings.
+
+### Image attachments
+
+The CLI, terminal, browser and ACP accept up to eight PNG, JPEG, GIF or WebP attachments, up to 20 MB per original.
+ACP also limits the entire message, including base64, to 32 MiB. Images within the byte budget are sent unchanged.
+For larger images, CrabHand makes a local copy up to 4096 pixels on the longer side, rejecting inputs over 40 MP
+when resizing. JPEG stays JPEG; other resized formats become PNG, so animated images lose their animation.
+Original files are not modified. The browser shows the before/after sizes. Click an attachment to preview it,
+copy it as PNG or save the displayed copy. Clipboard access requires a browser that permits image writes.
+
+The default output budget is 4,000,000 bytes per image. Set `image_max_bytes` in the connection's advanced settings
+or override it for a model (1,024–4,000,000 bytes). For example:
+
+```json
+{
+  "image_max_bytes": 3000000,
+  "model_options": { "vendor/model": { "image_max_bytes": 1500000 } }
+}
+```
 
 ### Next prompt
 

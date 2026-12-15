@@ -269,6 +269,10 @@ pub struct Footer {
 impl Footer {
     pub fn new(agent: &Agent) -> Self {
         let cfg = &agent.session.config;
+        let source = freehand_rs::connections::label(agent.session.home(), cfg)
+            .filter(|name| name != "Current connection")
+            .map(|name| format!(" · {name}"))
+            .unwrap_or_default();
         let cwd = &agent.session.info.cwd;
         let home = env::var_os("HOME")
             .or_else(|| env::var_os("USERPROFILE"))
@@ -308,7 +312,7 @@ impl Footer {
                 _ => Bar::Wide,
             },
             model: clean(&format!(
-                "{} · {}",
+                "{} · {}{source}",
                 cfg.model,
                 cfg.reasoning_effort.as_deref().unwrap_or("none")
             ))

@@ -190,6 +190,7 @@ pub struct RuntimeSettings {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelOptions {
+    pub image_max_bytes: Option<usize>,
     pub context_window: Option<usize>,
     pub max_output_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,
@@ -199,6 +200,12 @@ pub struct ModelOptions {
 
 impl ModelOptions {
     fn validate(&self) -> Result<()> {
+        if self
+            .image_max_bytes
+            .is_some_and(|n| !(1024..=crate::attachments::OUTPUT_MAX).contains(&n))
+        {
+            bail!("invalid model image byte limit");
+        }
         if self
             .context_window
             .is_some_and(|n| !(1..=100_000_000).contains(&n))
@@ -368,6 +375,7 @@ impl Config {
             runtime: settings.runtime,
         };
         config.model_defaults = Some(ModelOptions {
+            image_max_bytes: config.runtime.image_max_bytes,
             context_window: config.context_window,
             max_output_tokens: config.max_output_tokens,
             reasoning_effort: config.reasoning_effort.clone(),
@@ -499,6 +507,16 @@ impl Config {
             .or_else(|| defaults.and_then(|d| d.request_extra.as_ref()))
             .cloned()
             .unwrap_or_default();
+    }
+
+    pub fn image_budget(&self) -> usize {
+        self.model_options
+            .get(&self.model)
+            .and_then(|options| options.image_max_bytes)
+            .or(self.runtime.image_max_bytes)
+            .filter(|n| *n > 0)
+            .unwrap_or(crate::attachments::OUTPUT_MAX)
+            .min(crate::attachments::OUTPUT_MAX)
     }
 
     pub fn can_steer(&self) -> bool {

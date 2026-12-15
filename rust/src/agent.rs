@@ -262,15 +262,19 @@ impl Agent {
         steering: Steering,
     ) -> Result<String> {
         let input = if let Some((text, images)) = input {
-            Some((
-                text,
-                provider::user(
-                    self.session.config.provider,
-                    text,
-                    images,
-                    self.session.config.runtime.image_max_bytes,
-                )?,
-            ))
+            let cfg = &self.session.config;
+            let item = if images.is_empty() {
+                provider::user_body(cfg.provider, text, &[])
+            } else {
+                let (provider, limit) = (cfg.provider, cfg.image_budget());
+                let paths = images.to_vec();
+                let message = text.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    provider::user(provider, &message, &paths, Some(limit))
+                })
+                .await??
+            };
+            Some((text, item))
         } else {
             None
         };

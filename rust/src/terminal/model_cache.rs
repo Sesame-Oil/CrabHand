@@ -94,6 +94,7 @@ impl ModelCache {
     }
 
     pub(super) fn refresh(&mut self, picker: &mut Picker, cfg: &Config, view: &mut View) {
+        picker.model_source = self.source(cfg);
         if let Some(saved) = connections::saved_models(&self.home, cfg) {
             picker.choices = self.with_manual(&connections::identity(cfg), saved);
             picker.loading = None;
@@ -108,22 +109,28 @@ impl ModelCache {
         view.styled("Refreshing models…", Tone::Info);
     }
 
+    fn source(&self, cfg: &Config) -> Option<String> {
+        connections::label(&self.home, cfg)
+            .map(|name| super::clean(&name).replace(char::is_control, " "))
+    }
+
     pub(super) fn picker(&mut self, cfg: &Config, view: &mut View) -> Picker {
-        // Settings edits take effect even if discovery completed just before the edit.
-        if let Some(saved) = connections::saved_models(&self.home, cfg) {
-            return Picker::open(
-                PickerKind::Model,
-                self.with_manual(&connections::identity(cfg), saved),
-                view,
-            );
-        }
         let key = connections::identity(cfg);
-        if let Some((_, choices)) = &self.request(cfg, &key).cached {
-            let choices = choices.clone();
-            return Picker::open(PickerKind::Model, self.with_manual(&key, choices), view);
-        }
-        let mut picker = Picker::open(PickerKind::Model, self.with_manual(&key, Vec::new()), view);
-        picker.loading = Some(key);
+        // Settings edits take effect even if discovery completed just before the edit.
+        let choices = connections::saved_models(&self.home, cfg).or_else(|| {
+            self.request(cfg, &key)
+                .cached
+                .as_ref()
+                .map(|(_, rows)| rows.clone())
+        });
+        let loading = choices.is_none();
+        let mut picker = Picker::open(
+            PickerKind::Model,
+            self.with_manual(&key, choices.unwrap_or_default()),
+            view,
+        );
+        picker.model_source = self.source(cfg);
+        picker.loading = loading.then_some(key);
         picker.update(view);
         picker
     }

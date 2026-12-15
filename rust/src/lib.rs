@@ -2,6 +2,7 @@
 //! Front ends translate input and events; this crate owns provider calls, transcripts, and workspace operations.
 
 pub mod agent;
+pub mod attachments;
 pub mod auth;
 pub mod commands;
 pub mod config;

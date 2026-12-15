@@ -74,3 +74,87 @@ test('a pending submission cannot clear another session or accept attachments', 
   assert.equal(run('task.readOnly'), false);
   assert.equal(run('task.value'), '');
 });
+
+test('model search combines the connection name with the unmodified model ID', () => {
+  const { run } = browser();
+  assert.ok(run(`modelMatches('team nova', 'vendor/nova', 'Team gateway')`));
+  assert.ok(!run(`modelMatches('team nova', 'vendor/nova', 'Personal')`));
+});
+
+test('an older settings reply never relabels the composer after switching session', async () => {
+  const { run, sandbox } = browser();
+  let finish;
+  sandbox.api = () => new Promise(resolve => { finish = resolve; });
+  const earlier = run('refreshModel()');
+  sandbox.api = async () => ({ model: 'nova', connection_name: 'Work' });
+  await run(`selected = 'second'; refreshModel()`);
+  finish({ model: 'nova', connection_name: 'Personal' });
+  await earlier;
+  assert.equal(run(`$('model-picker').textContent`), 'nova · Work');
+});
+
+test('image fitting leaves small originals untouched and rejects over 20 MB before decoding', async () => {
+  const { run, sandbox } = browser();
+  sandbox.file = { type: 'image/png', name: 'test.png', size: 1500 };
+  assert.equal(await run('fitImage(file, 1500)'), sandbox.file);
+  sandbox.file.size = 20_000_001;
+  await assert.rejects(run('fitImage(file, 1500)'), /20 MB/);
+});
+
+test('a paste waits behind a large drop and uses the session image budget', async () => {
+  const { run, sandbox } = browser();
+  const blobs = [], revoked = [];
+  sandbox.api = async () => ({ image_max_bytes: 1200 });
+  sandbox.URL = { createObjectURL: () => 'blob:local', revokeObjectURL: url => revoked.push(url) };
+  sandbox.Image = class { naturalWidth = 5000; naturalHeight = 1000; async decode() {} };
+  sandbox.document.createElement = () => ({
+    getContext: () => ({ drawImage() {} }),
+    toBlob(resolve, type) {
+      assert.equal(type, 'image/png');
+      blobs.push(this.width);
+      resolve({ size: this.width > 3000 ? 4800 : 1100 });
+    },
+  });
+  sandbox.FileReader = class { readAsDataURL(blob) { this.result = 'data:,' + blob.size; this.onload(); } };
+  run(`addFiles([{ type: 'image/png', name: 'first', size: 5000000 }])`);
+  const pending = run(`addFiles([{ type: 'image/jpeg', name: 'second', size: 900 }])`);
+  assert.equal(run(`$('send').disabled`), true);
+  await pending;
+  assert.equal(run(`pictures.map(file => file.data).join(',')`), '1100,900');
+  assert.match(run('attachmentLabel(pictures[0])'), /5.00 MB → 2 KB/);
+  assert.deepEqual(blobs, [4096, 1966]);
+  assert.deepEqual(revoked, ['blob:local']);
+  assert.equal(run(`$('send').disabled`), false);
+});
+
+test('image previews download the prepared bytes under the correct extension and reject other URLs', async () => {
+  const { run, sandbox } = browser();
+  const links = [];
+  sandbox.document.createElement = tag => ({
+    setAttribute() {}, append(...nodes) { this.children = nodes; }, click() { if (tag === 'a') links.push(this); },
+  });
+  assert.equal(run(`imageFilename('folder/name.JPEG', 'jpeg')`), 'name.JPEG');
+  assert.throws(() => run(`imageActions({}, 'https://example.invalid/pic.png')`), /Unsupported/);
+  run(`globalThis.bar = imageActions({}, pictureUrl('iVBORw0KGgo='), 'folder/test.webp')`);
+  await run('bar.children[1].onclick()');
+  assert.equal(links[0].download, 'test.png');
+  assert.equal(links[0].href, 'data:image/png;base64,iVBORw0KGgo=');
+  await run('bar.children[0].onclick()');
+  assert.match(run('bar.children[2].textContent'), /Save image instead/);
+});
+
+test('image copy provides PNG to the clipboard and releases its canvas', async () => {
+  const { run, sandbox } = browser();
+  const canvas = { getContext: () => ({ drawImage() {} }), toBlob(callback, type) { callback({ type }); } };
+  sandbox.document.createElement = tag => tag === 'canvas' ? canvas : {
+    setAttribute() {}, append(...nodes) { this.children = nodes; },
+  };
+  sandbox.ClipboardItem = class { constructor(data) { this.data = data; } };
+  let copy;
+  sandbox.navigator = { clipboard: { async write([item]) { copy = await item.data['image/png']; } } };
+  run(`globalThis.bar = imageActions({ decode() {}, naturalWidth: 32, naturalHeight: 10 }, pictureUrl('/9j/'))`);
+  await run('bar.children[0].onclick()');
+  assert.equal(copy.type, 'image/png');
+  assert.equal(canvas.width, 0);
+  assert.equal(run('bar.children[2].textContent'), 'Image copied');
+});

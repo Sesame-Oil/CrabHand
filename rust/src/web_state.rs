@@ -1281,6 +1281,11 @@ pub(super) async fn settings(
             default
         };
         settings.insert("model".into(), json!(cfg.model));
+        settings.insert("image_max_bytes".into(), json!(cfg.image_budget()));
+        if let Some(name) = freehand_rs::connections::label(&web.home, &cfg) {
+            settings.insert("connection_name".into(), json!(name));
+            settings.insert("connection_id".into(), json!(cfg.connection_id));
+        }
         settings.entry("session_titles").or_insert(json!("auto"));
         settings.insert("reasoning_effort".into(), json!(cfg.reasoning_effort));
         settings.insert(

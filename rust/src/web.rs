@@ -559,7 +559,10 @@ fn decode_pictures(pictures: &[Picture]) -> Result<Vec<(&'static str, Vec<u8>)>>
         .iter()
         .map(|picture| {
             let data = STANDARD.decode(&picture.data)?;
-            anyhow::ensure!(data.len() <= 4_000_000, "each image must be at most 4 MB");
+            anyhow::ensure!(
+                data.len() <= freehand_rs::attachments::OUTPUT_MAX,
+                "each image must be at most 4 MB"
+            );
             let kind = freehand_rs::provider::image_mime(&data)
                 .ok_or_else(|| anyhow::anyhow!("unsupported image format"))?;
             Ok((kind, data))
@@ -688,27 +691,32 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
         let mut next = (!input.retry).then_some((text, images));
         let mut steering = steering;
         loop {
-            let item = next.as_ref().map(|(text, images)| {
-                (
-                    text.trim(),
-                    freehand_rs::provider::user_body(
-                        agent.session.config.provider,
+            let result = async {
+                let item = if let Some((text, images)) = &mut next {
+                    let cfg = &agent.session.config;
+                    let images =
+                        freehand_rs::attachments::fit(std::mem::take(images), cfg.image_budget())
+                            .await?;
+                    Some((
                         text.trim(),
-                        images,
-                    ),
-                )
-            });
-            let result = agent
-                .run_item_with_steering(
-                    item,
-                    |e| shared.lock().unwrap().push(&running, e),
-                    async {
-                        (&mut cancel).await?;
-                        Ok(())
-                    },
-                    steering,
-                )
-                .await;
+                        freehand_rs::provider::user_body(cfg.provider, text.trim(), &images),
+                    ))
+                } else {
+                    None
+                };
+                agent
+                    .run_item_with_steering(
+                        item,
+                        |e| shared.lock().unwrap().push(&running, e),
+                        async {
+                            (&mut cancel).await?;
+                            Ok(())
+                        },
+                        steering,
+                    )
+                    .await
+            }
+            .await;
             let mut job = shared.lock().unwrap();
             let failure = result.err().map(|e| e.to_string());
             // Apply before constructing the next message or its steering channel.

@@ -183,11 +183,87 @@ function mergeDraft(text, images = []) {
   editedDraft();
   controls();
 }
+function pictureUrl(data) {
+  const type = data.startsWith('/9j/') ? 'jpeg' : data.startsWith('R0lG') ? 'gif'
+    : data.startsWith('UklG') ? 'webp' : 'png';
+  return `data:image/${type};base64,${data}`;
+}
 function renderAttachments() {
-  attachmentList.replaceChildren(...pictures.map((file, i) => button((file.name || 'Image') + ' · Remove', () => {
-    if (draftLocked()) return;
-    pictures.splice(i, 1); renderAttachments(); editedDraft(); controls();
-  })));
+  attachmentList.replaceChildren(...pictures.flatMap((file, i) => {
+    const label = attachmentLabel(file);
+    const preview = button(label, () => openImage(pictureUrl(file.data), file.name));
+    preview.title = 'Preview image';
+    const remove = button('Remove', () => {
+      if (draftLocked()) return;
+      pictures.splice(i, 1); renderAttachments(); editedDraft(); controls();
+    });
+    remove.title = 'Remove ' + label;
+    return [preview, remove];
+  }));
+}
+function imageFilename(name, type) {
+  const base = (name || 'image').split(/[\\/]/).pop().replace(/[\x00-\x1f:*?"<>|]/g, '_');
+  const ext = type === 'jpeg' ? 'jpg' : type;
+  if (base.toLowerCase().endsWith('.' + ext) || (type === 'jpeg' && /\.jpeg$/i.test(base))) return base;
+  return (base.replace(/\.(png|jpe?g|webp|gif)$/i, '') || 'image') + '.' + ext;
+}
+async function clipboardPng(image) {
+  await image.decode();
+  const { naturalWidth: w, naturalHeight: h } = image;
+  if (w * h > 40_000_000) throw Error('Image exceeds 40 MP. Save it instead.');
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').drawImage(image, 0, 0);
+    const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!png) throw Error('Could not copy this image.');
+    return png;
+  } finally { canvas.width = canvas.height = 0; }
+}
+function imageActions(image, url, name) {
+  const type = /^data:image\/(png|jpeg|webp|gif);base64,/.exec(url)?.[1];
+  if (!type) throw Error('Unsupported image preview');
+  const actions = document.createElement('div');
+  actions.className = 'buttons';
+  const note = document.createElement('span');
+  note.setAttribute('role', 'status');
+  const copy = button('Copy image', async () => {
+    try {
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') throw Error();
+      // Start the write on the click itself; some browsers drop user activation after decoding.
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': clipboardPng(image) })]);
+      note.textContent = 'Image copied';
+    } catch (_) { note.textContent = 'Could not copy. Use Save image instead.'; }
+  });
+  const save = button('Save image', () => {
+    const link = document.createElement('a');
+    link.download = imageFilename(name, type);
+    link.href = url;
+    link.click();
+  });
+  actions.append(copy, save, note);
+  return actions;
+}
+function openImage(url, name) {
+  const dialog = $('image-preview');
+  const photo = document.createElement('img');
+  photo.alt = name || 'Attached image';
+  photo.src = url;
+  const actions = imageActions(photo, url, name);
+  actions.append(button('Close', () => dialog.close()));
+  dialog.replaceChildren(actions, photo);
+  dialog.onclose = () => dialog.replaceChildren();
+  dialog.showModal();
+}
+function imagePreview(url, name) {
+  const photo = document.createElement('img');
+  photo.src = url;
+  photo.alt = name || 'Attached image';
+  const zoom = button('', () => openImage(url, name));
+  zoom.className = 'zoom-image';
+  zoom.title = 'Preview image';
+  zoom.append(photo);
+  return [zoom, imageActions(photo, url, name)];
 }
 function renderHistory(messages, target) {
   target.replaceChildren(...messages.map(message => {
@@ -198,10 +274,7 @@ function renderHistory(messages, target) {
       item.append(label, pre(message.text));
     }
     for (const url of message.images || []) {
-      const photo = document.createElement('img');
-      photo.src = url;
-      photo.alt = 'Attached image';
-      item.append(photo);
+      item.append(...imagePreview(url));
     }
     return item;
   }));
@@ -231,6 +304,7 @@ async function switchSession(id, save = true, place = workspace) {
       sessions.replaceChildren(new Option('New session', ''));
     }
     selected = id;
+    refreshModel();
     waitUntil = 0;
     queueList.replaceChildren();
     task.value = data.text || '';
@@ -431,6 +505,7 @@ async function submit(pending, queued = false) {
         text: task.value, session: selected || null, retry: pending, queue: queued, images: pending ? [] : pictures,
       });
       selected = result.session;
+      if (previous !== selected) refreshModel();
       saveView();
       if (!result.queue_id) activeSessions[selected] = { steerable: result.steerable ?? steerable };
     }
@@ -493,36 +568,86 @@ task.onkeydown = e => {
   e.preventDefault();
   submit(false, e.ctrlKey || e.metaKey);
 };
-async function addFiles(files) {
+function imageSize(n) {
+  return n >= 1e6 ? (n / 1e6).toFixed(2) + ' MB' : Math.ceil(n / 1000) + ' KB';
+}
+function attachmentLabel(file) {
+  const size = file.originalSize > file.size ? imageSize(file.originalSize) + ' → ' + imageSize(file.size)
+    : file.size ? imageSize(file.size) : '';
+  return (file.name || 'Image') + (size ? ' · ' + size : '');
+}
+async function fitImage(file, limit) {
+  if (file.size > 20_000_000) throw Error(file.name + ' exceeds 20 MB');
+  if (!/^image\/(jpeg|png|gif|webp)$/.test(file.type)) throw Error('Unsupported image: ' + file.name);
+  if (file.size <= limit) return file;
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  const canvas = document.createElement('canvas');
+  try {
+    image.src = url;
+    await image.decode();
+    const { naturalWidth: width, naturalHeight: height } = image;
+    if (width * height > 40_000_000) throw Error(file.name + ' exceeds 40 MP');
+    const type = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+    let scale = Math.min(1, 4096 / Math.max(width, height));
+    for (let i = 0; i < 8; i++) {
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const copy = await new Promise(resolve => canvas.toBlob(resolve, type, 0.9));
+      if (!copy) break;
+      if (copy.size <= limit) return copy;
+      scale *= Math.min(0.9, 0.96 * Math.sqrt(limit / copy.size));
+    }
+    throw Error('Cannot resize ' + file.name + ' to ' + imageSize(limit));
+  } finally {
+    canvas.width = canvas.height = 0;
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Serialize drops and pastes so a small file cannot overtake a resize or bypass the attachment count.
+let attachmentWork = Promise.resolve();
+function addFiles(files) {
   if (draftLocked()) return;
   const revision = draftRevision;
   pendingFiles += 1;
   controls();
-  try {
-    for (const file of files) {
+  attachmentWork = attachmentWork.then(() => readFiles(files, revision))
+    .catch(e => { status.textContent = e.message; })
+    .finally(() => {
+      pendingFiles -= 1;
+      if (revision === draftRevision) { renderAttachments(); editedDraft(); }
+      controls();
+    });
+  return attachmentWork;
+}
+async function readFiles(files, revision) {
+  let budget;
+  for (const file of files) {
+    if (revision !== draftRevision) return;
+    if (file.type.startsWith('image/')) {
+      if (pictures.length >= 8) throw Error('Attach at most eight images');
+      budget ??= (await api('/api/settings?session=' + pathQuery(selected))).image_max_bytes || 4_000_000;
+      const blob = await fitImage(file, budget);
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',', 2)[1]);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      if (revision !== draftRevision) return;
+      pictures.push({ name: file.name, data, size: blob.size, originalSize: file.size });
+    } else {
       if (file.size > 4_000_000) throw Error(file.name + ' exceeds 4 MB');
-      if (file.type.startsWith('image/')) {
-        if (pictures.length >= 8) throw Error('Attach at most eight images');
-        const data = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result).split(',', 2)[1]);
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(file);
-        });
-        if (revision !== draftRevision) return;
-        pictures.push({ name: file.name, data });
-      } else {
-        const value = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
-        if (value.includes('\0') || value.length > 200_000) throw Error('Cannot attach ' + file.name + ' as text');
-        if (revision !== draftRevision) return;
-        const fence = String.fromCharCode(96).repeat(3);
-        task.value += '\n\n' + file.name + '\n' + fence + '\n' + value + '\n' + fence + '\n';
-      }
+      const value = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      if (value.includes('\0') || value.length > 200_000) throw Error('Cannot attach ' + file.name + ' as text');
+      if (revision !== draftRevision) return;
+      const fence = String.fromCharCode(96).repeat(3);
+      task.value += '\n\n' + file.name + '\n' + fence + '\n' + value + '\n' + fence + '\n';
     }
-  } catch (e) { status.textContent = e.message; }
-  finally {
-    pendingFiles -= 1;
-    if (revision === draftRevision) { renderAttachments(); editedDraft(); controls(); }
   }
 }
 $('attachment').onchange = e => { addFiles(Array.from(e.target.files)); e.target.value = ''; };
@@ -896,6 +1021,25 @@ async function saveModelPreference(connection, model, favorite) {
   modelPreferences[connection] = state;
 }
 
+let modelRequest = 0;
+async function refreshModel() {
+  const version = ++modelRequest, id = selected, place = workspace;
+  const picker = $('model-picker');
+  picker.textContent = 'Choose model';
+  try {
+    const data = await api('/api/settings?session=' + pathQuery(id));
+    if (version !== modelRequest || id !== selected || place !== workspace) return;
+    const source = data.connection_name || (id ? 'Session connection' : 'Default connection');
+    if (data.model) picker.textContent = data.model + ' · ' + source;
+  } catch (_) { /* The picker can retry if the session is temporarily unavailable. */ }
+}
+$('model-picker').onclick = () => workbench('models');
+
+function modelMatches(query, model, source) {
+  const text = (model + ' ' + source).toLowerCase();
+  return query.toLowerCase().trim().split(/\s+/).every(word => text.includes(word));
+}
+
 async function setSessionModel(data) {
   const id = selected, place = workspace;
   const result = await sessionAction('model', data);
@@ -904,19 +1048,21 @@ async function setSessionModel(data) {
     activeSessions[id] = { ...activeSessions[id], pending_model: result.model };
     controls();
   }
+  refreshModel();
   status.textContent = (result.pending ? 'Next turn: ' : 'Using ') + result.model;
 }
 async function modelPanel() {
   const place = workspace, id = selected;
-  const [{ connections, active }, settings] = await Promise.all([api('/api/connections'),
+  const [{ connections }, settings] = await Promise.all([api('/api/connections'),
     api('/api/settings?session=' + pathQuery(id))]);
   if (id !== selected || place !== workspace) return;
   const profiles = document.createElement('select');
   profiles.setAttribute('aria-label', 'Model connection');
-  profiles.append(new Option(id ? 'Session connection' : 'Default connection', ''),
+  const source = settings.connection_name || (id ? 'Session connection' : 'Default connection');
+  profiles.append(new Option(source + ' · In use', ''),
     ...connections.map(row => new Option(row.name, row.id)));
-  profiles.value = id ? '' : active || '';
-  const filter = field('Find or enter a model');
+  profiles.value = '';
+  const filter = field('Find a model or connection, or enter a model ID');
   const list = document.createElement('section');
   let extra = [];
   const choose = async (model, connection = profiles.value) => {
@@ -926,30 +1072,45 @@ async function modelPanel() {
       if (connection) await api('/api/connections', 'POST', { operation: 'activate', id: connection });
       await api('/api/settings', 'POST', { key: 'model', value: model });
     }
-    await saveModelPreference(connection, model, false);
+    if (place !== workspace || id !== selected) return;
+    if (!id) refreshModel();
+    await saveModelPreference(connection || settings.connection_id || '', model, false);
     if (!id) status.textContent = 'Using ' + model;
-    draw();
+    if (place === workspace && id === selected && panel.contains(profiles)) await modelPanel();
   };
   const draw = () => {
     const connection = profiles.value;
-    const preferences = modelPreferences[connection] || { favorites: [], recent: [] };
-    const profile = connections.find(row => row.id === connection);
-    const seen = new Set();
+    const query = filter.input.value.trim();
     list.replaceChildren();
-    const current = profile?.config?.model || (!connection || connection === active ? settings.model : '');
-    const all = [...(profile?.models || []), ...(current ? [current] : []), ...extra];
-    for (const [title, models] of [['Favorites', preferences.favorites], ['Recent', preferences.recent],
-      ['All models', all]]) {
-      const filtered = [...new Set(models)].filter(model => !seen.has(model)
-        && model.toLowerCase().includes(filter.input.value.toLowerCase())).slice(0, 100);
-      if (!filtered.length) continue;
-      const heading = document.createElement('h3'); heading.textContent = title; list.append(heading);
-      for (const model of filtered) {
-        seen.add(model);
-        const row = document.createElement('div');
-        row.append(button(model, () => choose(model, connection)), button(preferences.favorites.includes(model)
-          ? 'Remove favorite' : 'Star', async () => { await saveModelPreference(connection, model, true); draw(); }));
-        list.append(row);
+    const show = (profile, target, name, models) => {
+      const key = target || settings.connection_id || '';
+      const preferences = modelPreferences[key] || { favorites: [], recent: [] };
+      const seen = new Set();
+      const all = [...(profile?.models || []), ...models];
+      for (const [title, group] of [['Favorites', preferences.favorites], ['Recent', preferences.recent],
+        ['All models', all]]) {
+        const filtered = [...new Set(group)].filter(model => model && !seen.has(model)
+          && modelMatches(query, model, name)).slice(0, 100);
+        if (!filtered.length) continue;
+        const heading = document.createElement('h3'); heading.textContent = title + ' · ' + name; list.append(heading);
+        for (const model of filtered) {
+          seen.add(model);
+          const row = document.createElement('div');
+          row.append(button(model + ' · ' + name, () => choose(model, target)),
+            button(preferences.favorites.includes(model) ? 'Remove favorite' : 'Star', async () => {
+              await saveModelPreference(key, model, true); draw();
+            }));
+          list.append(row);
+        }
+      }
+    };
+    const profile = connections.find(row => row.id === (connection || settings.connection_id));
+    show(profile, connection, connection ? profile.name : source,
+      [connection ? profile.config?.model : settings.model, ...extra]);
+    // Search saved lists without contacting other services. Only an explicit row selection switches accounts.
+    if (!connection && query) {
+      for (const row of connections) {
+        if (row !== profile) show(row, row.id, row.name, [row.config?.model]);
       }
     }
   };
@@ -1033,7 +1194,7 @@ async function settings() {
     matches.replaceChildren(...data.models.map(row => new Option(row.display_name || row.slug, row.slug)));
   }), button('Set model', async () => {
     if (selected) await setSessionModel({ model: model.value });
-    else await set('model', model.value);
+    else { await set('model', model.value); refreshModel(); }
     await settings();
   }));
   panel.append(button('Connections', connectionsPanel), button('Model favorites and recent', modelPanel),
@@ -1090,7 +1251,7 @@ async function connectionsPanel(pick) {
   options.value = JSON.stringify(extra, null, 2);
   options.rows = 8;
   advanced.append(summary, options, pre('model_options: model ID → context_window, max_output_tokens, '
-    + 'reasoning_effort, request_extra, service_tier'));
+    + 'image_max_bytes (1024–4000000), reasoning_effort, request_extra, service_tier'));
   const save = async () => {
     const advancedConfig = JSON.parse(options.value.trim() || '{}');
     if (!advancedConfig || typeof advancedConfig !== 'object' || Array.isArray(advancedConfig)) {
@@ -1101,6 +1262,7 @@ async function connectionsPanel(pick) {
       model: model.input.value.trim() || null };
     const reply = await change('save', { name: name.input.value, config, key: key.input.value || null });
     key.input.value = '';
+    refreshModel();
     await connectionsPanel(reply.id);
   };
   panel.replaceChildren(picker, name.wrap, protocol, auth, endpoint.wrap, model.wrap, key.wrap, advanced,
@@ -1111,7 +1273,9 @@ async function connectionsPanel(pick) {
       const reply = await api('/api/models?live=true&connection=' + pathQuery(picker.value));
       models.value = reply.models.map(row => row.slug).join('\n');
     }),
-    button('Make default', async () => { await change('activate'); await connectionsPanel(picker.value); }),
+    button('Make default', async () => {
+      await change('activate'); refreshModel(); await connectionsPanel(picker.value);
+    }),
     ...(selected ? [button('Use in this session', async () => {
       await setSessionModel({ connection: picker.value });
     })] : []),
@@ -1364,10 +1528,7 @@ async function gitPanel() {
 }
 function previewFile(result, path) {
   if (result.kind === 'image') {
-    const image = document.createElement('img');
-    image.alt = path;
-    image.src = result.url;
-    panel.replaceChildren(image);
+    panel.replaceChildren(...imagePreview(result.url, path));
   } else if (result.kind === 'pdf') {
     panel.replaceChildren(button('Open PDF', () => {
       const bytes = Uint8Array.from(atob(result.data), char => char.charCodeAt(0));
@@ -1692,7 +1853,8 @@ async function workbench(action, path = '') {
       await inbox();
     } else if (action === 'search' || action === 'trash' || action === 'find') {
       await search(action === 'trash');
-    } else if (action === 'settings') await settings();
+    } else if (action === 'models') await modelPanel();
+    else if (action === 'settings') await settings();
     else if (action === 'manage') await manage();
     else if (action === 'workspaces') await workspacePanel();
     else if (action === 'tools') await toolsPanel();
@@ -1731,7 +1893,7 @@ api('/api/settings').then(data => {
   titleEnabled = data.session_titles === 'auto';
 }).catch(() => {});
 document.addEventListener('keydown', e => {
-  if (e.isComposing || e.defaultPrevented) return;
+  if (e.isComposing || e.defaultPrevented || $('image-preview').open) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
     e.preventDefault(); conversationSearch(); return;
   }

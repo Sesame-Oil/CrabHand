@@ -736,13 +736,14 @@ async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Valu
     let branch = git_command(cwd, "git", &["branch", "--show-current"]).await?;
     let branch = branch.trim();
     ensure!(!branch.is_empty(), "switch to a branch first");
+    ensure!(!branch.starts_with('-'), "invalid branch name");
     let remotes = git_command(cwd, "git", &["remote"]).await?;
     let remote = remotes
         .lines()
         .find(|name| *name == "origin")
         .or_else(|| remotes.lines().next())
-        .filter(|name| !name.starts_with('-'))
         .context("add a Git remote first")?;
+    ensure!(!remote.starts_with('-'), "invalid remote name");
     if input.action == "view-pr" {
         let output = git_command(cwd, "gh", &["pr", "view", branch, "--json", "url"]).await?;
         let data: Value = serde_json::from_str(&output)?;
@@ -763,7 +764,7 @@ async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Valu
         .is_ok();
     if input.action == "push" {
         ensure!(input.confirm, "confirm pushing the current branch");
-        let args = ["push", "--set-upstream", remote, branch];
+        let args = ["push", "--set-upstream", "--", remote, branch];
         let output =
             git_command(cwd, "git", if upstream { &["push"][..] } else { &args[..] }).await?;
         return Ok(json!({"status":output}));
@@ -1120,6 +1121,31 @@ pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn branch_actions_check_repository_names_before_push_or_pr_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git_command(root, "git", &["init", "-q"]).await.unwrap();
+        git_command(root, "git", &["config", "remote.-invalid.url", "local"])
+            .await
+            .unwrap();
+        for (branch, reason) in [
+            ("-invalid", "invalid branch name"),
+            ("main", "invalid remote name"),
+        ] {
+            let reference = format!("refs/heads/{branch}");
+            git_command(root, "git", &["symbolic-ref", "HEAD", &reference])
+                .await
+                .unwrap();
+            for action in ["push", "view-pr", "create-pr"] {
+                let input =
+                    serde_json::from_value(json!({"action":action, "confirm":true})).unwrap();
+                let err = git_action(root, root, input).await.unwrap_err();
+                assert_eq!(err.to_string(), reason);
+            }
+        }
+    }
 
     #[test]
     fn github_comparison_uses_only_the_repository_remote() {

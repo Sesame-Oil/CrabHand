@@ -7,6 +7,11 @@ html[data-theme=dark] body{color:#e8e8ec;background:#17181c;color-scheme:dark}
 html[data-theme=dark] pre{background:#22232b;border-color:#40424b}
 html[data-theme=dark] small{color:#b2b2bb}
 article{padding:.35rem .8rem;border-left:2px solid #8688a7;margin-block:.8rem}
+.zoom-image{display:block;max-width:100%;padding:0;border:0;background:none;cursor:zoom-in;margin-block:.5rem}
+#image-preview{max-width:94vw;max-height:92vh;color:inherit;background:inherit;
+  border:1px solid #888;border-radius:.6rem}
+#image-preview::backdrop{background:#000a}
+#image-preview img{display:block;margin:.6rem auto 0;max-width:88vw;max-height:77vh;object-fit:contain}
 article img,#workbench img{display:block;max-width:100%;max-height:30rem;object-fit:contain}
 #events [data-found]{outline:2px solid #8476e8;outline-offset:3px}
 details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse}th,td{border:1px solid #777;padding:.3rem}
@@ -17,7 +22,9 @@ details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse
 <button id="no-project" type="button">No project</button>
 <label>Session <select id="sessions"><option value="">New session</option></select></label></header>
 <p><small>Local agent. Commands run with the current user's permissions, not in a sandbox.</small></p>
-<form id="run"><label for="task">Task</label><textarea id="task" rows="5"></textarea><div class="buttons">
+<form id="run"><div class="buttons"><label for="task">Task</label>
+<button type="button" id="model-picker" title="Switch model">Choose model</button></div>
+<textarea id="task" rows="5"></textarea><div class="buttons">
 <button id="send" type="submit">Run</button><button id="retry" type="button">Retry unfinished turn</button>
 <button id="queue" type="button" hidden>Queue</button>
 <button id="stop" type="button" disabled>Stop</button>
@@ -38,5 +45,6 @@ details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse
 <button id="usage" type="button">Usage</button><button id="preview" type="button">Web preview</button>
 </div><section id="workbench" aria-live="polite" hidden></section>
 <section id="events" aria-live="polite"></section><pre id="live" hidden></pre></main>
+<dialog id="image-preview" aria-label="Image preview"></dialog>
 <script src="/markdown.js" defer></script><script src="/terminal.js" defer></script>
 <script src="/app.js" defer></script></html>

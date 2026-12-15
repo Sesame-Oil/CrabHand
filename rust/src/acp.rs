@@ -5,12 +5,12 @@ use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use freehand_rs::{
     agent::Agent,
+    attachments,
     auth::Store,
     commands,
     config::{self, Config, Settings},
     provider,
     session::{self, Session},
-    wire::MAX_MESSAGE,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -255,7 +255,7 @@ fn prompt(params: &Value) -> RpcResult<Prompt> {
                 let mime = resource["mimeType"].as_str().unwrap_or_default();
                 if image || mime.starts_with("image/") {
                     let actual = provider::image_mime(&data)
-                        .filter(|kind| *kind == mime && data.len() <= 4_000_000)
+                        .filter(|kind| *kind == mime && data.len() <= attachments::INPUT_MAX)
                         .ok_or(RpcError(
                             -32602,
                             "Image format, MIME type or size is unsupported",
@@ -559,6 +559,14 @@ impl Server {
         let wire = self.wire.clone();
         let home = self.home.clone();
         self.turns.spawn(async move {
+            let Ok(images) =
+                attachments::fit(prompt.images, agent.session.config.image_budget()).await
+            else {
+                return (
+                    sid,
+                    Err(RpcError(-32602, "Could not resize image for this model")),
+                );
+            };
             #[cfg(unix)]
             if let Some(broker) = &broker {
                 broker.active(true);
@@ -577,7 +585,7 @@ impl Server {
                 &prompt.text,
             )
             .unwrap_or(prompt.text);
-            let user = provider::user_body(agent.session.config.provider, &text, &prompt.images);
+            let user = provider::user_body(agent.session.config.provider, &text, &images);
             let mut cancelled = false;
             let result = agent
                 .run_item(
@@ -677,7 +685,9 @@ impl Server {
 }
 
 fn input() -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel(8);
+    // One 20 MB original needs about 27 MB in base64. Keep the queued input byte bound unchanged.
+    const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+    let (tx, rx) = mpsc::channel(4);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         loop {
@@ -694,7 +704,7 @@ fn input() -> mpsc::Receiver<io::Result<Vec<u8>>> {
                     if data.len() > MAX_MESSAGE {
                         let _ = tx.blocking_send(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "ACP message exceeds 16 MiB",
+                            "ACP message exceeds 32 MiB",
                         )));
                         break;
                     }
