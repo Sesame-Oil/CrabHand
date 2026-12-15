@@ -1,7 +1,7 @@
 //! Terminal presentation helpers. Keep cell measurement and layout out of input handling so
 //! clipping, responsive footers, and Markdown rows can be tested without opening a terminal.
 
-use super::{clean, truncate, width};
+use super::{Tone, clean, truncate, width};
 use crossterm::style::Color;
 use freehand_rs::{agent::Agent, config::Provider};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -139,8 +139,20 @@ pub fn shortcut_page(columns: usize, height: usize, page: usize) -> (Vec<String>
     (lines, pages)
 }
 
+// Two dots across and four down per cell keep the claw and its looping wrist light at terminal sizes.
+const CLAW: [&str; 6] = [
+    " ⢀⡴⢖⡾⠋ ⣀",
+    "⣰⠋ ⠻⣄  ⣹⢦",
+    "⢿   ⠘⠶⠚⠁⡼",
+    "⠈⠳⣄⡀⢀⣀⡤⠞⠁",
+    "⢀⡤⠖⠋⠙⡆",
+    "⢯⣀⣀⡤⠞⠁",
+];
+pub const BRAND: &str = "CrabHand";
+
 #[derive(Clone, Copy)]
 pub struct Palette {
+    pub claw: [Color; CLAW.len()],
     pub accent: Color,
     pub dim: Color,
     pub rule: Color,
@@ -175,7 +187,27 @@ impl Palette {
                 (38, 38, 43),
             )
         };
+        let claw = if light {
+            [
+                (192, 84, 22),
+                (209, 64, 52),
+                (206, 44, 93),
+                (177, 51, 147),
+                (140, 57, 201),
+                accent,
+            ]
+        } else {
+            [
+                (255, 187, 107),
+                (255, 143, 107),
+                (255, 110, 138),
+                (237, 114, 188),
+                (200, 124, 233),
+                accent,
+            ]
+        };
         Self {
+            claw: claw.map(rgb),
             accent: rgb(accent),
             dim: rgb(dim),
             rule: rgb(rule),
@@ -295,15 +327,7 @@ impl Footer {
         }
     }
 
-    pub fn banner(&self, columns: usize) -> Vec<String> {
-        let mark = [
-            "  ▄▀   ▀▄",
-            " ██▄   ▐█",
-            "▐███▄ ▄██",
-            " ▀██████▀",
-            "   ▀██▀",
-            "    ▝██▄",
-        ];
+    pub(super) fn banner(&self, columns: usize) -> Vec<(String, Tone)> {
         let draw = columns >= 33;
         let room = columns.saturating_sub(if draw { 14 } else { 2 });
         let mut model = self.model.clone();
@@ -313,25 +337,29 @@ impl Footer {
         }
         let lines = [
             String::new(),
-            fit(&format!("CrabHand  v{}", env!("CARGO_PKG_VERSION")), room),
+            fit(&format!("{BRAND}  v{}", env!("CARGO_PKG_VERSION")), room),
             fit("Terminal coding agent", room),
             String::new(),
             fit(&model, room),
             tail(&self.folder, room),
         ];
-        if draw {
-            lines
-                .iter()
-                .zip(mark)
-                .map(|(line, mark)| format!("  {mark:9}   {line}"))
-                .collect()
-        } else {
-            let indent = " ".repeat(columns.min(2));
-            lines[1..]
-                .iter()
-                .map(|line| format!("{indent}{line}"))
-                .collect()
-        }
+        lines
+            .into_iter()
+            .zip(CLAW)
+            .zip(0u8..)
+            .skip(usize::from(!draw))
+            .map(|((line, mark), row)| {
+                let mut text = if draw {
+                    format!("  {mark:9}   ")
+                } else {
+                    " ".repeat(columns.min(2))
+                };
+                // Keep the byte boundary with the row: selection and scrolling need unstyled text.
+                let label = text.len() as u8; // At most nine braille characters and five spaces.
+                text.push_str(&line);
+                (text, Tone::Banner { row, label })
+            })
+            .collect()
     }
 
     pub fn line(&self, columns: usize, hint: &str, flash: bool) -> String {
@@ -540,16 +568,27 @@ mod tests {
         for cols in 0..=100 {
             let lines = footer.banner(cols);
             assert!(
-                lines.iter().all(|line| cells(line) <= cols),
+                lines.iter().all(|(line, _)| cells(line) <= cols),
                 "columns: {cols}"
             );
             assert_eq!(
-                lines.iter().any(|line| line.contains("▀██████▀")),
+                lines.iter().any(|(line, _)| line.contains(CLAW[3])),
                 cols >= 33
             );
-            if cols >= 33 {
-                let (start, _) = lines[1].split_once("CrabHand").unwrap();
-                assert_eq!(cells(start), 14);
+            let wide = cols >= 33;
+            assert_eq!(lines.len(), if wide { 6 } else { 5 });
+            for (line, tone) in lines {
+                let Tone::Banner { row, label } = tone else {
+                    panic!("banner lost its styling");
+                };
+                let (mark, text) = line.split_at(usize::from(label));
+                assert_eq!(cells(mark), if wide { 14 } else { cols.min(2) });
+                if wide {
+                    assert_eq!(mark.trim(), CLAW[usize::from(row)].trim());
+                }
+                if row == 1 && cols >= 11 {
+                    assert!(text.starts_with(BRAND));
+                }
             }
         }
     }

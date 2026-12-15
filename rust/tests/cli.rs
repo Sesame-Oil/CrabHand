@@ -2700,8 +2700,13 @@ cat 'sample image.png'
     }
     let mut rendered = Vec::new();
     let started = screen(&mut master, &mut rendered, b"Ask anything")
-        && screen(&mut master, &mut rendered, "▀██████▀".as_bytes())
-        && screen(&mut master, &mut rendered, b"CrabHand  v");
+        && screen(&mut master, &mut rendered, "⠈⠳⣄⡀⢀⣀⡤⠞⠁".as_bytes())
+        && screen(&mut master, &mut rendered, b"\x1b[1mCrabHand")
+        && screen(
+            &mut master,
+            &mut rendered,
+            concat!("  v", env!("CARGO_PKG_VERSION")).as_bytes(),
+        );
     let shortcuts = started
         && master.write_all(b"?").is_ok()
         && screen(&mut master, &mut rendered, b"search history")

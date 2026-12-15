@@ -607,6 +607,7 @@ struct FileMenu {
 
 #[derive(Clone, Copy)]
 enum Tone {
+    Banner { row: u8, label: u8 },
     Plain,
     User,
     Reply,
@@ -1055,14 +1056,7 @@ impl View {
             rows.reverse();
             return rows;
         }
-        rows.extend(
-            self.banner
-                .banner(width)
-                .into_iter()
-                .rev()
-                .take(remaining)
-                .map(|s| (s, Tone::Info)),
-        );
+        rows.extend(self.banner.banner(width).into_iter().rev().take(remaining));
         rows.reverse();
         rows
     }
@@ -1208,6 +1202,29 @@ impl View {
                 continue;
             }
             match tone {
+                Tone::Banner { row, label } => {
+                    let (mark, line) = text.split_at(usize::from(*label));
+                    let color = self.palette.claw[usize::from(*row)];
+                    queue!(out, SetForegroundColor(color), Print(mark))?;
+                    let detail = match (*row, line.strip_prefix(layout::BRAND)) {
+                        (1, Some(version)) => {
+                            queue!(
+                                out,
+                                ResetColor,
+                                SetAttribute(Attribute::Bold),
+                                Print(layout::BRAND),
+                                SetAttribute(Attribute::Reset)
+                            )?;
+                            version
+                        }
+                        (2, _) => {
+                            queue!(out, SetAttribute(Attribute::Italic))?;
+                            line
+                        }
+                        _ => line,
+                    };
+                    queue!(out, SetForegroundColor(self.palette.dim), Print(detail))?;
+                }
                 Tone::User => queue!(
                     out,
                     SetBackgroundColor(self.palette.band),
@@ -1304,7 +1321,7 @@ fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
         Tone::Reply => (" ├─ ", " │  "),
         Tone::Receipt => (" ╰─ ", "    "),
         Tone::Info => ("   ", "   "),
-        Tone::Plain => ("", ""),
+        Tone::Plain | Tone::Banner { .. } => ("", ""),
     };
     let room = width.saturating_sub(layout::cells(first)).max(1);
     let mut lines = Vec::new();

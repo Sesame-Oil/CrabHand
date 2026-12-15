@@ -110,7 +110,7 @@ impl Pane {
             let gutter = match tone {
                 Tone::User | Tone::Info => 3,
                 Tone::Reply | Tone::Receipt => 4,
-                Tone::Plain => 0,
+                Tone::Plain | Tone::Banner { .. } => 0,
             };
             let part = self.highlight(row, text).and_then(|range| {
                 let prefix = text
