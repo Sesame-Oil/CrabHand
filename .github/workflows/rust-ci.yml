@@ -18,7 +18,13 @@ on:
       - 'src/freehand/web/md.js'
       - 'src/freehand/web/terminal.js'
       - '.github/workflows/rust-ci.yml'
+  workflow_call:
   workflow_dispatch:
+    inputs:
+      build_binaries:
+        description: Upload native binaries as CI artifacts
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -50,10 +56,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo check --locked --all-targets
       - name: Build distributable binary
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.build_binaries
         run: cargo build --release --locked
       - name: Upload native binary
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.build_binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: crabhand-${{ runner.os }}-${{ runner.arch }}

@@ -8,6 +8,10 @@ El ejecutable nativo `crabhand` permite usar el agente desde una terminal o un n
 
 ## Instalación y uso
 
+[Binarios sin Rust para Linux, macOS y Windows](rust/README.md#prebuilt-binaries) · [GitHub Releases][releases]
+
+Para compilar desde el código fuente:
+
 En Linux o macOS, necesitas Rust 1.85 o posterior, un compilador de C y Bash.
 
 ```sh
@@ -28,3 +32,5 @@ Consulta la [guía de Rust](rust/README.md) y la
 
 CrabHand se distribuye bajo la [licencia MIT](LICENSE) y conserva el aviso de copyright original de
 Microsoft Corporation. Consulta los [avisos de terceros](THIRD_PARTY_NOTICES.md) del código y los recursos incluidos.
+
+[releases]: https://github.com/Sesame-Oil/CrabHand/releases

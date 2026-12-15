@@ -64,7 +64,29 @@ API cost savings. [Measurement details (Korean)](rust/PORT-RESULTS.ko.md#세션-
 
 ## Quick start
 
-On Linux or macOS, install Rust 1.85 or later, a C compiler, and Bash. Then build from this repository:
+**Prebuilt CLI (no Rust required).** Once a `crabhand-vX.Y.Z` release is published, download the
+[archive for your platform](https://github.com/Sesame-Oil/CrabHand/releases) or use the installers below.
+Shell tools need Bash, provided by [Git for Windows](https://gitforwindows.org/) on Windows.
+
+Linux and macOS (x86-64 or ARM64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Sesame-Oil/CrabHand/main/install-crabhand.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Windows x64 (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Sesame-Oil/CrabHand/main/install-crabhand.ps1 | iex
+$env:Path = "$env:LOCALAPPDATA\Programs\CrabHand;$env:Path"
+```
+
+These commands execute scripts from `main`. Review the [shell](install-crabhand.sh) or
+[PowerShell](install-crabhand.ps1) script first. They check SHA-256 before extraction. The `PATH` commands only
+apply to the current shell. See the [installation guide](rust/README.md#prebuilt-binaries) for updates and pinning.
+
+**Build from source** if no release is available. On Linux or macOS, install Rust 1.85+, a C compiler and Bash:
 
 ```sh
 git clone https://github.com/Sesame-Oil/CrabHand.git
@@ -72,7 +94,8 @@ cd CrabHand
 cargo install --locked --path rust
 ```
 
-Ensure Cargo's bin directory (normally `$HOME/.cargo/bin`) is on your `PATH`. From a project directory:
+For source installs, add Cargo's bin directory (normally `$HOME/.cargo/bin`) to `PATH`.
+From a project directory:
 
 ```sh
 crabhand login

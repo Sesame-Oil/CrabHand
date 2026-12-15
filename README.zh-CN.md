@@ -8,6 +8,10 @@ CrabHand 是 [Microsoft Freehand](https://github.com/microsoft/FreeHand) 的独�
 
 ## 安装和运行
 
+[Linux、macOS 和 Windows 预编译程序（无需 Rust）](rust/README.md#prebuilt-binaries) · [GitHub Releases][releases]
+
+从源码构建：
+
 在 Linux 或 macOS 上安装 Rust 1.85 或更新版本、C 编译器和 Bash。
 
 ```sh
@@ -27,3 +31,5 @@ cargo install --locked --path rust
 
 CrabHand 采用 [MIT 许可证](LICENSE)，并保留 Microsoft Corporation 的原始版权声明。附带代码和资源的声明见
 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
+[releases]: https://github.com/Sesame-Oil/CrabHand/releases

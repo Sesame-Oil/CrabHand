@@ -65,7 +65,30 @@ macOS arm64에서 합성 데이터로 측정한 릴리스 빌드의 중앙값입
 
 ## 설치 및 실행
 
-Linux 또는 macOS에서 Rust 1.85 이상, C 컴파일러, Bash가 필요합니다.
+**바이너리 설치 (Rust 불필요)**: `crabhand-vX.Y.Z` 릴리스가 공개되면
+[GitHub Releases](https://github.com/Sesame-Oil/CrabHand/releases)에서 운영체제에 맞는 압축 파일을 받거나
+아래 명령으로 설치할 수 있습니다. 셸 명령 실행에는 Bash가 필요하며, Windows에서는
+[Git for Windows](https://gitforwindows.org/)를 설치하세요.
+
+Linux·macOS (x86-64 또는 ARM64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Sesame-Oil/CrabHand/main/install-crabhand.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Windows x64 (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Sesame-Oil/CrabHand/main/install-crabhand.ps1 | iex
+$env:Path = "$env:LOCALAPPDATA\Programs\CrabHand;$env:Path"
+```
+
+위 명령은 `main`의 [셸](install-crabhand.sh) 또는 [PowerShell](install-crabhand.ps1) 스크립트를 바로 실행합니다.
+실행 전에 내용을 확인하세요. 설치 시 압축을 풀기 전에 SHA-256을 검증합니다. 위 `PATH` 변경은 현재 셸에만 적용됩니다.
+[설치 경로·버전 지정과 업데이트](rust/README.md#prebuilt-binaries)
+
+**소스 빌드**: 첫 릴리스 전에는 아래 방법을 사용하세요. Linux·macOS에서 Rust 1.85 이상, C 컴파일러와 Bash가 필요합니다.
 
 ```sh
 git clone https://github.com/Sesame-Oil/CrabHand.git
@@ -73,7 +96,8 @@ cd CrabHand
 cargo install --locked --path rust
 ```
 
-Cargo의 실행 파일 디렉터리(기본값 `$HOME/.cargo/bin`)를 `PATH`에 추가한 뒤, 작업할 프로젝트에서 실행하세요.
+소스 빌드 시 Cargo의 실행 파일 디렉터리(기본값 `$HOME/.cargo/bin`)를 `PATH`에 추가하세요.
+설치가 끝나면 작업할 프로젝트에서 실행하세요.
 
 ```sh
 crabhand login

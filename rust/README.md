@@ -5,6 +5,40 @@ agent harness. The `crabhand` executable runs natively, with separate Python SDK
 providers. Bash commands run with the current user's permissions. Use a container for untrusted work and enable
 `--trust-project` only in a directory whose instructions you intend to share with the model.
 
+## Prebuilt binaries
+
+Use the [quick start](../README.md#quick-start) or download a `crabhand-vX.Y.Z` release from
+[GitHub Releases](https://github.com/Sesame-Oil/CrabHand/releases). These are CLI builds, not desktop installers.
+Use the source build below if there is no matching release. Shell tools need Bash (Git Bash on Windows).
+
+| System | Archive |
+|---|---|
+| Linux x86-64 | `crabhand-linux-x86_64.tar.gz` |
+| Linux ARM64 | `crabhand-linux-aarch64.tar.gz` |
+| macOS Intel | `crabhand-macos-x86_64.tar.gz` |
+| macOS Apple Silicon | `crabhand-macos-aarch64.tar.gz` |
+| Windows x64 | `crabhand-windows-x86_64.zip` |
+
+For manual installation, compare the archive's SHA-256 with its entry in `SHA256SUMS` from the same release.
+Use `sha256sum FILE` on Linux, `shasum -a 256 FILE` on macOS or `Get-FileHash FILE -Algorithm SHA256` on Windows.
+Extract `crabhand` or `crabhand.exe` to a directory on your `PATH`. Checksums detect corrupt downloads; they are
+not independent signatures. These builds are not notarized or signed with a publisher certificate. Linux builds
+use glibc on Ubuntu 24.04, not musl. Older distributions may need the source build.
+
+The scripts install to `$HOME/.local/bin` or `%LOCALAPPDATA%\Programs\CrabHand` without admin privileges.
+Add the directory to your shell profile or Windows user `Path` for future terminals. Run `crabhand --version`
+to check the installation. Close CrabHand and rerun the installer to update. To choose another directory or
+install a specific release instead of GitHub's latest, set these variables before invoking the installer:
+
+```sh
+export CRABHAND_INSTALL_DIR="$HOME/bin" CRABHAND_VERSION=0.1.0
+```
+
+```powershell
+$env:CRABHAND_INSTALL_DIR = "$HOME\bin"
+$env:CRABHAND_VERSION = '0.1.0'
+```
+
 ## Build and run
 
 Rust 1.85 or newer, a C compiler for the TLS dependency, and Bash for model tool calls. From the repository root
@@ -230,6 +264,24 @@ that reports credit details and supports redemption. Credits without a known exp
 The check only runs while a CrabHand interactive terminal or web backend is running. It does not wake a closed
 app or a stopped daemon. If you switch Codex accounts or workspaces, turn the option off and on again to approve
 the new account. Turning it off prevents further requests, but cannot cancel a redemption already submitted.
+
+## Publishing a CLI release
+
+1. Match the Rust package version in `rust/Cargo.toml` and `rust/Cargo.lock`. Use a new `X.Y.Z` version for each
+   release. Python and Electron have their own release cycle.
+2. From **Actions → CrabHand release → Run workflow**, test the intended ref without publishing. The workflow
+   runs Rust CI, builds and tests the five native archives, and uploads the `crabhand-release` artifact with
+   `SHA256SUMS`. The repository needs access to all five GitHub-hosted runner types, including Linux ARM64.
+3. To publish, push an annotated tag named `crabhand-vX.Y.Z` on the tested commit. For example, for version
+   `0.1.0` at the current commit:
+
+   ```sh
+   git tag -a crabhand-v0.1.0 -m 'CrabHand 0.1.0'
+   git push origin crabhand-v0.1.0
+   ```
+
+   This rebuilds from the tag and publishes a public GitHub Release marked **Latest** after all checks pass.
+   Do not use `vX.Y.Z`: that prefix triggers the Python publisher. A manual run never creates a release.
 
 ## Compatibility boundaries
 

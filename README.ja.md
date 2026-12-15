@@ -8,6 +8,10 @@ CrabHand は [Microsoft Freehand](https://github.com/microsoft/FreeHand) を独�
 
 ## インストールと実行
 
+[Rust 不要の Linux・macOS・Windows 用バイナリ](rust/README.md#prebuilt-binaries) · [GitHub Releases][releases]
+
+ソースからビルドする場合：
+
 Linux または macOS で Rust 1.85 以降、C コンパイラー、Bash が必要です。
 
 ```sh
@@ -26,3 +30,5 @@ Cargo のバイナリディレクトリ（通常は `$HOME/.cargo/bin`）を `PA
 
 CrabHand は [MIT ライセンス](LICENSE)で配布され、Microsoft Corporation の元の著作権表示を含みます。
 同梱されるコードと素材の表示は [第三者のライセンス情報](THIRD_PARTY_NOTICES.md)を参照してください。
+
+[releases]: https://github.com/Sesame-Oil/CrabHand/releases

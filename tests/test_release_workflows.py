@@ -225,3 +225,40 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
     assert "npx electron-builder --publish never $extra" in packaging
+
+
+def test_crabhand_publish_requires_tag_checks_and_the_complete_bundle():
+    source = (WORKFLOWS / 'rust-release.yml').read_text()
+    assert "tags: ['crabhand-v*']" in source
+    assert '"$GITHUB_REF_NAME" != "crabhand-v$version"' in job(source, 'version')
+    assert 'uses: ./.github/workflows/rust-ci.yml' in job(source, 'checks')
+    assert 'needs: [checks, package]' in job(source, 'bundle')
+    publish = job(source, 'publish')
+    assert 'needs: bundle' in publish
+    assert "github.event_name == 'push' && github.ref_type == 'tag'" in publish
+    assert 'contents: write' in publish and source.count('contents: write') == 1
+    assert 'actions/checkout' not in publish and '--verify-tag' in publish
+    assert publish.index('sha256sum --check') < publish.index('gh release create')
+
+
+def test_crabhand_packages_require_every_platform_and_hash_exact_bytes(tmp_path, monkeypatch):
+    import hashlib
+    import runpy
+
+    release = runpy.run_path(str(ROOT / '.github/scripts/crabhand_release.py'))
+    workflow = (WORKFLOWS / 'rust-release.yml').read_text()
+    platforms = re.findall(r'(?m)^ +platform: (\S+)$', job(workflow, 'package'))
+    assert sorted(platforms) == sorted(release['PLATFORMS'])
+    monkeypatch.chdir(tmp_path)
+    dist = tmp_path / 'dist'
+    dist.mkdir()
+    expected = []
+    for platform in platforms:
+        with pytest.raises(SystemExit, match='five nonempty'):
+            release['checksums']()
+        name = release['archive'](platform).name
+        data = platform.encode()
+        (dist / name).write_bytes(data)
+        expected.append(f'{hashlib.sha256(data).hexdigest()}  {name}')
+    release['checksums']()
+    assert sorted((dist / 'SHA256SUMS').read_text().splitlines()) == sorted(expected)
