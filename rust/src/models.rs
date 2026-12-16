@@ -167,6 +167,18 @@ static WINDOWS: LazyLock<Value> = LazyLock::new(|| {
         .expect("bundled context windows are valid")
 });
 
+pub fn catalog_window(home: &Path, cfg: &Config) -> Option<usize> {
+    configured_window(&cached(home), cfg)
+}
+
+fn configured_window(cache: &Value, cfg: &Config) -> Option<usize> {
+    // Copilot auto routes dynamically; an unrelated catalog entry called auto is not its limit.
+    if cfg.provider == Provider::Copilot && cfg.model == "auto" {
+        return None;
+    }
+    cached_window(cache, &cfg.model)
+}
+
 pub fn context_window(home: &Path, model: &str) -> Option<usize> {
     cached_window(&cached(home), model)
 }
@@ -200,7 +212,7 @@ pub fn selection(
     // Use one snapshot for both lookups; the next selection will pick up catalog refreshes.
     let cache = cached(home);
     if cfg.context_window.is_none() {
-        cfg.context_window = cached_window(&cache, &cfg.model);
+        cfg.context_window = configured_window(&cache, &cfg);
     }
     if let Some(effort) = effort {
         let levels = known_efforts(&cache, &cfg).unwrap_or_else(|| LEVELS[1..].to_vec());

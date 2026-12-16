@@ -496,7 +496,7 @@ fn find_config(
             let mut cfg = s.config.with_overrides(overrides)?;
             freehand_rs::models::fit_effort(home, &mut cfg);
             if cfg.context_window.is_none() {
-                cfg.context_window = freehand_rs::models::context_window(home, &cfg.model);
+                cfg.context_window = freehand_rs::models::catalog_window(home, &cfg);
             }
             s.switch_config(cfg)?;
         } else {

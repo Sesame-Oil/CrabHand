@@ -295,8 +295,9 @@ impl Footer {
                     .map_or_else(|| path.to_owned(), |unc| format!(r"\\{unc}"))
             },
         );
-        let context = cfg
-            .context_window
+        let context = agent
+            .session
+            .context_window()
             .filter(|&n| n != 0 && agent.session.info.calls != 0)
             .map(|n| {
                 let used = freehand_rs::context::info(&agent.session)["estimated_input_tokens"]

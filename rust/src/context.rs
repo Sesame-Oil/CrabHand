@@ -40,7 +40,8 @@ pub struct CompactionBudget {
 }
 
 impl Compaction {
-    pub(crate) fn limits(&self, config: &crate::config::Config) -> (Option<usize>, usize) {
+    pub(crate) fn limits(&self, session: &Session) -> (Option<usize>, usize) {
+        let config = &session.config;
         let provider = serde_json::to_value(config.provider).unwrap_or_default();
         let key = format!("{}/{}", provider.as_str().unwrap_or_default(), config.model);
         let custom = self.model_overrides.get(&key);
@@ -60,8 +61,8 @@ impl Compaction {
                     .or(self.budgets.threshold_tokens)
             })
             .flatten();
-        let window = config
-            .context_window
+        let window = session
+            .context_window()
             .map(|window| window.saturating_sub(reserve).max(1));
         let limit = match (fixed, window) {
             (Some(fixed), Some(window)) => Some(fixed.min(window)),
@@ -106,7 +107,7 @@ pub fn info(session: &Session) -> Value {
     let items = estimate(&session.items);
     let prompt = session.prompt.len().div_ceil(4);
     json!({"transcript_items":session.items.len(),"estimated_input_tokens":items + prompt,
-        "context_window":session.config.context_window,
+        "context_window":session.context_window(),
         "status":session.info.status,"unfinished":session.info.unfinished})
 }
 

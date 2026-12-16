@@ -568,6 +568,7 @@ impl Agent {
                 event(json!({"type":"text", "text":reply.text}));
                 text = reply.text;
             }
+            let response_start = self.session.items.len();
             self.session.items.extend(reply.items);
             self.session.save()?;
             // Checkpoint preparation may overlap the model call, but Bash must not write before the baseline is
@@ -599,8 +600,9 @@ impl Agent {
             if cfg.runtime.status_line.unwrap_or(true) {
                 let totals = &self.session.info.usage;
                 let elapsed = (now() - self.session.info.created).max(0.0) / 60.0;
-                let context = cfg
-                    .context_window
+                let context = self
+                    .session
+                    .context_window()
                     .map(|window| format!(" / {}", grouped(window as u64)))
                     .unwrap_or_default();
                 let cost = if totals.unpriced_calls == 0 {
@@ -608,10 +610,17 @@ impl Agent {
                 } else {
                     String::new()
                 };
+                let mut occupied = reply.imported_tokens.unwrap_or(used.input_tokens);
+                if cfg.provider == crate::config::Provider::Copilot && !reply.calls.is_empty() {
+                    // Newly produced tool results enter the next disposable SDK session, not this bill.
+                    if let Some(new) = self.session.items.get(response_start..) {
+                        occupied = occupied.saturating_add(context::estimate(new) as u64);
+                    }
+                }
                 let note = format!(
                     "[harness] turn {turn} | context {}{context} tokens | total in {} (cached {}) \
                     out {}{cost} | {elapsed:.1} min elapsed",
-                    grouped(used.input_tokens),
+                    grouped(occupied),
                     grouped(totals.input_tokens),
                     grouped(totals.cached_tokens),
                     grouped(totals.output_tokens)
@@ -723,7 +732,7 @@ impl Agent {
     async fn compact(&mut self, overflow: bool, event: &mut impl FnMut(Value)) -> Result<bool> {
         let cfg = &self.session.config;
         let options = cfg.runtime.compaction.clone().unwrap_or_default();
-        let (limit, keep) = options.limits(cfg);
+        let (limit, keep) = options.limits(&self.session);
         let before = context::estimate(&self.session.items)
             + self.session.prompt.chars().count().div_ceil(4);
         if !overflow && limit.is_none_or(|limit| before <= limit) {
@@ -735,14 +744,16 @@ impl Agent {
         let original = self.session.items.clone();
         let input = context::summary_input(&original[..cut]);
         let items = [provider::user_body(cfg.provider, &input, &[])];
-        let cap = cfg
-            .max_output_tokens
-            .unwrap_or(16_384)
-            .min(cfg.context_window.map_or(u64::MAX, |window| {
-                window.saturating_sub(
-                    context::estimate(&items) + context::SUMMARY_SYSTEM.len().div_ceil(4) + 1_024,
-                ) as u64
-            }));
+        let cap =
+            cfg.max_output_tokens
+                .unwrap_or(16_384)
+                .min(self.session.context_window().map_or(u64::MAX, |window| {
+                    window.saturating_sub(
+                        context::estimate(&items)
+                            + context::SUMMARY_SYSTEM.len().div_ceil(4)
+                            + 1_024,
+                    ) as u64
+                }));
         if cap < 256 {
             event(
                 json!({"type":"compaction_failed","error":"not enough context space to generate a summary"}),
@@ -923,6 +934,9 @@ impl Agent {
             };
             let error = match transport {
                 Ok(reply) => {
+                    if let Some(limit) = reply.prompt_limit {
+                        self.session.record_copilot_window(limit);
+                    }
                     if summary.is_some() {
                         let used = usage::record(&mut self.session, &reply.usage);
                         self.session.trace(

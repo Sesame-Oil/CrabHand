@@ -329,7 +329,7 @@ pub async fn command(
                     freehand_rs::connections::pick(&home, arg, agent.session.config.trusted)?;
                 models::fit_effort(&home, &mut cfg);
                 if cfg.context_window.is_none() {
-                    cfg.context_window = models::context_window(&home, &cfg.model);
+                    cfg.context_window = models::catalog_window(&home, &cfg);
                 }
                 let model = cfg.model.clone();
                 agent.session.switch_config(cfg)?;

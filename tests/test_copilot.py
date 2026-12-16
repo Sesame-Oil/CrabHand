@@ -212,8 +212,16 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
                              "message": "do-not-print"}})
         async def import_history(data):
             imported.append(data)
+        async def attribution(timeout):
+            assert imported and timeout == 1
+            if supports_reasoning is None:
+                raise AttributeError
+            return NS(context_attribution=NS(prompt_token_limit=200000, total_tokens=170000))
         async def send(data):
             assert data.messages == [] and data.max_tool_turns == 1
+            callback[0]({"type": "session.usage_info", "data": {"tokenLimit": 190000}})
+            callback[0]({"type": "session.usage_info", "data": {"tokenLimit": True}})
+            callback[0]({"type": "session.usage_info", "agentId": "other", "data": {"tokenLimit": 1}})
             callback[0]({"type": "assistant.turn_start"})
             callback[0]({"type": "assistant.message", "data": {"content": "", "toolRequests": [
                 {"toolCallId": "c", "name": "bash", "arguments": {"command": "pwd"}}]}})
@@ -240,6 +248,7 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
             created.append(kwargs)
             return NS(session_id="disposable", on=on, abort=abort,
                       rpc=NS(history=NS(import_conversation=import_history), send_messages=send,
+                             metadata=NS(get_context_attribution=attribution),
                              managed_settings=NS(get=policy)))
         request = {"prompt": "unchanged prompt", "model": "test", "effort": "low",
                    "items": [{"role": "user", "content": "hello"}],
@@ -253,6 +262,8 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
                 await invoke()
         else:
             result = await invoke()
+            assert result["_provider_context_window"] == 190000
+            assert result.get("_provider_context_tokens") == (None if supports_reasoning is None else 170000)
             assert result["output"]["tool_calls"][0]["id"] == "c"
         params = created[0]
         assert params.get("inference") == ({"reasoning_effort": "low"} if supports_reasoning else None)

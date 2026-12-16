@@ -105,6 +105,15 @@ pub struct Info {
     pub(crate) context_archives: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copilot_window: Option<CopilotWindow>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CopilotWindow {
+    model: String,
+    connection: Option<String>,
+    limit: usize,
 }
 
 pub struct Session {
@@ -287,7 +296,7 @@ pub fn find(home: &Path, cwd: &Path, id: Option<&str>) -> Result<Info> {
 impl Session {
     pub fn create(home: &Path, cwd: PathBuf, mut config: Config) -> Result<Self> {
         if config.context_window.is_none() {
-            config.context_window = crate::models::context_window(home, &config.model);
+            config.context_window = crate::models::catalog_window(home, &config);
         }
         let id = format!("{}-{}", now() as u64, Uuid::new_v4().simple());
         let dir = root(home).join(&id);
@@ -315,6 +324,7 @@ impl Session {
             archived: false,
             context_archives: Vec::new(),
             transcript_hash: None,
+            copilot_window: None,
         };
         write_json(&dir.join("config.json"), &config)?;
         write_atomic(&dir.join("prompt.md"), prompt.as_bytes())?;
@@ -371,6 +381,33 @@ impl Session {
             transcript_backup,
             _lock: lock,
         })
+    }
+
+    pub(crate) fn record_copilot_window(&mut self, limit: usize) {
+        self.info.copilot_window = Some(CopilotWindow {
+            model: self.config.model.clone(),
+            connection: self.config.connection_id.clone(),
+            limit,
+        });
+    }
+
+    pub fn context_window(&self) -> Option<usize> {
+        // Keep the configured ceiling independent so a later SDK measurement can increase.
+        let cfg = &self.config;
+        if let Some(sample) = self.info.copilot_window.as_ref().filter(|sample| {
+            cfg.provider == Provider::Copilot
+                && cfg.model == sample.model
+                && cfg.connection_id == sample.connection
+                && sample.limit > 0
+        }) {
+            return Some(
+                cfg.context_window
+                    .filter(|n| *n > 0)
+                    .unwrap_or(usize::MAX)
+                    .min(sample.limit),
+            );
+        }
+        cfg.context_window
     }
 
     pub fn save(&mut self) -> Result<()> {

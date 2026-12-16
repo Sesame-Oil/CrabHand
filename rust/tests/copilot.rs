@@ -23,9 +23,15 @@ elif [[ $input == *'"operation":"call"'* ]]; then
   [[ $input == *'"tools":[{"description":'* ]]
   if [[ $input == *'"role":"tool"'* ]]; then
     [[ $input == *'rust-output'* ]]
-    echo '{"result":{"status":"completed","output":{"role":"assistant","content":"offline reply"}}}'
+    [[ $input == *'context 150,'*' / 180,000 tokens | total in 30 '* ]]
+    echo '{"result":{"_provider_context_window":200000,"usage":{"input_tokens":12,
+      "output_tokens":1},"status":"completed","output":{"role":"assistant","content":"offline reply"}}}' | tr -d '\n'
+    echo
   else
-    echo '{"result":{"status":"completed","output":{"role":"assistant","content":"","tool_calls":[{"id":"t1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo rust-output\"}"}}]}}}'
+    printf '%s' '{"result":{"_provider_context_window":180000,"_provider_context_tokens":150000,'
+    printf '%s' '"usage":{"input_tokens":30},"status":"completed","output":{"role":"assistant","content":"",'
+    printf '%s' '"tool_calls":[{"id":"t1","type":"function","function":{"name":"bash",'
+    echo '"arguments":"{\"command\":\"echo rust-output\"}"}}]}}}'
   fi
 else
   exit 10
@@ -63,6 +69,18 @@ fi
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stdout, b"offline reply\n");
+    let home = root.join("home");
+    let info = freehand_rs::session::find(&home, root, None).unwrap();
+    let mut resumed = freehand_rs::session::Session::open(&home, info).unwrap();
+    assert_eq!(resumed.info.usage.input_tokens, 42);
+    assert_eq!(resumed.context_window(), Some(200000));
+    assert_ne!(resumed.config.context_window, Some(200000));
+    resumed.config.context_window = Some(100000);
+    assert_eq!(resumed.context_window(), Some(100000));
+    resumed.config.context_window = None;
+    resumed.config.model = "another".into();
+    assert_eq!(resumed.context_window(), None);
+    drop(resumed);
     let out = cmd(root)
         .args(["--api-base", "https://example.test", "-p", "no"])
         .output()

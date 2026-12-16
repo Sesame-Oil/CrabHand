@@ -1237,7 +1237,7 @@ pub(super) fn selected_config(web: &Web) -> config::Config {
     {
         cfg.set_model(model.into());
         if cfg.context_window.is_none() {
-            cfg.context_window = freehand_rs::models::context_window(&web.home, model);
+            cfg.context_window = freehand_rs::models::catalog_window(&web.home, &cfg);
         }
     }
     let options = cfg.model_options.get(&cfg.model);

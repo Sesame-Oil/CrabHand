@@ -131,6 +131,8 @@ pub struct Reply {
     pub calls: Vec<ToolCall>,
     pub text: String,
     pub usage: Value,
+    pub(crate) prompt_limit: Option<usize>,
+    pub(crate) imported_tokens: Option<u64>,
     pub incomplete: bool,
 }
 
@@ -548,11 +550,19 @@ pub(crate) async fn send_copilot(
     if !reply["output"].is_object() {
         bail!("Copilot returned no assistant message");
     }
-    decode(
+    let mut decoded = decode(
         Provider::OpenaiChat,
         json!({"choices":[{"message":reply["output"],
         "finish_reason":if reply["status"] == "incomplete" { "length" } else { "stop" }}],"usage":reply["usage"]}),
-    )
+    )?;
+    decoded.prompt_limit = reply["_provider_context_window"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .and_then(|n| usize::try_from(n).ok());
+    decoded.imported_tokens = reply["_provider_context_tokens"]
+        .as_u64()
+        .filter(|n| *n > 0);
+    Ok(decoded)
 }
 
 pub(crate) async fn send(
@@ -1132,6 +1142,8 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
         calls: vec![],
         text: String::new(),
         usage: data["usage"].clone(),
+        prompt_limit: None,
+        imported_tokens: None,
         incomplete: false,
     };
     if data["refusal"].is_object()
