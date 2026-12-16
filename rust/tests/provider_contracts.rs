@@ -321,3 +321,20 @@ fn chat_normalizes_edited_content_without_mutating_the_transcript() {
     assert_eq!(parts[4]["type"], "text");
     assert_eq!(user["content"][0]["type"], "input_text");
 }
+
+#[test]
+fn aimlapi_preset_configures_chat_and_its_own_key() {
+    use freehand_rs::{config::Provider, services};
+    assert!(services::names().any(|name| name == "aimlapi"));
+    let preset = services::get("aimlapi")
+        .unwrap()
+        .settings(None, None, None)
+        .unwrap();
+    assert_eq!(preset.provider, Some(Provider::OpenaiChat));
+    assert_eq!(
+        preset.api_base.as_deref(),
+        Some("https://api.aimlapi.com/v1")
+    );
+    assert_eq!(preset.api_key_env.as_deref(), Some("AIMLAPI_API_KEY"));
+    assert_eq!(preset.model.as_deref(), Some("anthropic/claude-opus-5.5"));
+}

@@ -39,6 +39,13 @@ const SERVICES: &[(&str, Provider, &str, &str, &str)] = &[
         "anthropic/claude-opus-5.5",
     ),
     (
+        "aimlapi",
+        OpenaiChat,
+        "AIMLAPI_API_KEY",
+        "https://api.aimlapi.com/v1",
+        "anthropic/claude-opus-5.5",
+    ),
+    (
         "gemini",
         OpenaiChat,
         "GEMINI_API_KEY",
