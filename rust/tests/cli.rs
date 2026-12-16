@@ -1738,6 +1738,12 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
             .iter()
             .any(|row| row["id"] == *second && row["unread"] == true)
     );
+    assert!(
+        view().await["unread_sessions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(second))
+    );
     let mark: Value = send("activity", Some(json!({"session":second})))
         .send()
         .await
@@ -1746,6 +1752,12 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
         .await
         .unwrap();
     assert_eq!(mark["read"], true);
+    assert!(
+        !view().await["unread_sessions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(second))
+    );
     assert!(
         !activity().await["sessions"]
             .as_array()

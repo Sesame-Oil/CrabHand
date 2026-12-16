@@ -20,7 +20,8 @@ details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse
 </style><body><main id="app"><header><h1>Freehand Rust</h1>
 <label>Project <select id="projects"></select></label><button id="open-project" type="button">Open folder</button>
 <button id="no-project" type="button">No project</button>
-<label>Session <select id="sessions"><option value="">New session</option></select></label></header>
+<label>Session <select id="sessions"><option value="">New session</option></select></label>
+<small id="session-activity" role="status" hidden></small></header>
 <p><small>Local agent. Commands run with the current user's permissions, not in a sandbox.</small></p>
 <form id="run"><div class="buttons"><label for="task">Task</label>
 <button type="button" id="model-picker" title="Switch model">Choose model</button></div>

@@ -299,6 +299,8 @@ async function switchSession(id, save = true, place = workspace) {
     if (workspace !== place) {
       workspace = place;
       activeSessions = {};
+      $('session-activity').hidden = true;
+      sessions.title = '';
       after = 0;
       panel.hidden = true;
       sessions.replaceChildren(new Option('New session', ''));
@@ -413,6 +415,26 @@ async function returnQueuedDraft() {
     controls();
   }
 }
+function sessionOptions(unread) {
+  const activity = $('session-activity');
+  const running = Object.keys(activeSessions).length;
+  const summary = [running && `${running} running`, unread.size && `${unread.size} unread`].filter(Boolean).join(' · ');
+  activity.hidden = !summary;
+  if (activity.textContent !== summary) activity.textContent = summary;
+  sessions.title = summary;
+  const options = [new Option('New session', '')];
+  for (const row of rows) {
+    if (row.archived && row.id !== selected) continue;
+    const state = Object.hasOwn(activeSessions, row.id) ? 'Running · ' : unread.has(row.id) ? 'Unread · ' : '';
+    const prefix = state + (row.pinned ? '★ ' : '');
+    const option = new Option(prefix + (row.title || row.id), row.id);
+    if (row.unfinished) option.dataset.pending = 'yes';
+    options.push(option);
+  }
+  sessions.replaceChildren(...options);
+  sessions.value = selected;
+  if (sessions.selectedIndex < 0) sessions.selectedIndex = 0;
+}
 async function poll() {
   const place = workspace;
   try {
@@ -421,17 +443,8 @@ async function poll() {
     document.body.dataset.ready = 'true';
     activeSessions = next.active_sessions || {};
     rows = next.sessions.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-    const options = [new Option('New session', '')];
-    for (const row of rows) {
-      if (row.archived && row.id !== selected) continue;
-      const prefix = Object.hasOwn(activeSessions, row.id) ? 'Running · ' : row.pinned ? '★ ' : '';
-      const option = new Option(prefix + (row.title || row.id), row.id);
-      if (row.unfinished) option.dataset.pending = 'yes';
-      options.push(option);
-    }
-    sessions.replaceChildren(...options);
-    sessions.value = selected;
-    if (sessions.selectedIndex < 0) sessions.selectedIndex = 0;
+    const unread = new Set(next.unread_sessions || []);
+    sessionOptions(unread);
     for (const e of next.events) onEvent(e);
     const queued = (next.queued || []).filter(row => row.session === selected);
     queueList.replaceChildren(...queued.map(row => button('Remove queued: ' + (row.text.slice(0, 48) || 'Image'), async () => {
@@ -449,8 +462,8 @@ async function poll() {
     if (next.returned?.includes(selected)) await returnQueuedDraft();
     else returnTried = null;
     const row = rows.find(row => row.id === selected);
-    if (row && !busy && document.hasFocus() && row.calls && marked.get(row.id) !== row.calls
-        && (['done', 'error', 'context_full'].includes(row.status) || row.status.startsWith('stopped_'))) {
+    if (row && unread.has(row.id) && !busy && !changingSession && document.hasFocus()
+        && marked.get(row.id) !== row.calls) {
       marked.set(row.id, row.calls);
       api('/api/activity', 'POST', { session: row.id }, place)
         .then(refreshInbox).catch(() => marked.delete(row.id));

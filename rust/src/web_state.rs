@@ -400,18 +400,26 @@ fn finished(status: &str) -> bool {
         || status.starts_with("stopped_")
 }
 
+pub(super) fn read_sessions(home: &Path) -> anyhow::Result<Value> {
+    Ok(config::document(home)?
+        .remove(READ_SESSIONS)
+        .unwrap_or_default())
+}
+
+pub(super) fn unread(row: &session::Info, seen: &Value) -> bool {
+    !row.archived && finished(&row.status) && row.calls > 0 && seen[&row.id] != json!(row.calls)
+}
+
 pub(super) async fn activity(State(web): State<Web>, headers: HeaderMap) -> Response {
     if !authorized(&web, &headers) {
         return error(StatusCode::FORBIDDEN, "invalid service token");
     }
     result((|| {
-        let seen = config::document(&web.home)?
-            .remove(READ_SESSIONS)
-            .unwrap_or_default();
+        let seen = read_sessions(&web.home)?;
         let projects = known_projects(&web);
         let sessions = session::list(&web.home, None)?;
         let states = web.projects.lock().unwrap();
-        let mut unread = 0;
+        let mut unread_count = 0;
         let mut items = Vec::new();
         for row in sessions.into_iter().filter(|row| !row.archived) {
             let Some(project) = projects.iter().find(|project| project.path == row.cwd) else {
@@ -420,17 +428,14 @@ pub(super) async fn activity(State(web): State<Web>, headers: HeaderMap) -> Resp
             let running = states
                 .get(&row.cwd)
                 .is_some_and(|state| state.job.lock().unwrap().active.contains_key(&row.id));
-            let unseen = !running
-                && finished(&row.status)
-                && row.calls > 0
-                && seen[&row.id] != json!(row.calls);
-            unread += usize::from(unseen);
+            let unseen = !running && unread(&row, &seen);
+            unread_count += usize::from(unseen);
             if items.len() < 100 {
                 items.push(json!({"id":row.id,"title":row.title,"project":project.name,"workspace":project.path,
                     "updated":row.updated,"status":row.status,"running":running,"unread":unseen}));
             }
         }
-        Ok(json!({"sessions":items,"unread":unread}))
+        Ok(json!({"sessions":items,"unread":unread_count}))
     })())
 }
 

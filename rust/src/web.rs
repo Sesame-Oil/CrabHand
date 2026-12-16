@@ -481,7 +481,16 @@ async fn status(
         Ok(s) => s,
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not list sessions"),
     };
+    let seen = state::read_sessions(&web.home).ok();
     let job = web.job.lock().unwrap();
+    let unread: Vec<_> = sessions
+        .iter()
+        .filter(|row| {
+            !job.active.contains_key(&row.id)
+                && seen.as_ref().is_some_and(|s| state::unread(row, s))
+        })
+        .map(|row| &row.id)
+        .collect();
     let events: Vec<_> = job
         .events
         .iter()
@@ -511,7 +520,7 @@ async fn status(
     let latest = job.latest();
     let returned: Vec<_> = job.returned.keys().collect();
     Json(json!({"busy":job.busy(),"steerable":latest.is_some_and(|(_, running)| running.steer.is_some()),
-        "active_session":latest.map(|(id, _)| id),"active_sessions":active,
+        "active_session":latest.map(|(id, _)| id),"active_sessions":active,"unread_sessions":unread,
         "events":events,"sessions":sessions,"queued":queue,"returned":returned})).into_response()
 }
 

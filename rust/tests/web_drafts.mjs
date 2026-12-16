@@ -158,3 +158,19 @@ test('image copy provides PNG to the clipboard and releases its canvas', async (
   assert.equal(canvas.width, 0);
   assert.equal(run('bar.children[2].textContent'), 'Image copied');
 });
+
+test('closed session picker summarizes activity and the menu keeps pins and pending flags', () => {
+  const { run, sandbox } = browser();
+  sandbox.Option = function (text, value) { Object.assign(this, { text, value, dataset: {} }); };
+  run(`sessions.replaceChildren = (...items) => sessions.options = items;
+    rows = [{id:'first', title:'Work', pinned:true}, {id:'other', unfinished:true}, {id:'old', archived:true}];
+    activeSessions = {first:{}}; sessionOptions(new Set(['other']))`);
+  assert.equal(run(`$('session-activity').textContent`), '1 running · 1 unread');
+  assert.equal(run('sessions.options.length'), 3);
+  assert.equal(run('sessions.options[1].text'), 'Running · ★ Work');
+  assert.equal(run('sessions.options[2].text'), 'Unread · other');
+  assert.equal(run('sessions.options[2].dataset.pending'), 'yes');
+  run(`activeSessions = {}; sessionOptions(new Set())`);
+  assert.equal(run(`$('session-activity').hidden`), true);
+  assert.equal(run('sessions.title'), '');
+});
