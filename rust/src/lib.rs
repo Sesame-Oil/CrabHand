@@ -10,6 +10,7 @@ pub mod connections;
 pub mod context;
 pub mod copilot;
 mod hooks;
+pub mod image_blobs;
 pub mod instructions;
 pub mod mcp;
 pub mod models;

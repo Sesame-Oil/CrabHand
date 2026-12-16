@@ -233,6 +233,16 @@ or override it for a model (1,024–4,000,000 bytes). For example:
 }
 ```
 
+Sent images are stored once per session under `image-blobs/`, keyed by SHA-256. The transcript and request
+traces keep short `freehand-image:` references; keep the folder with the session. `trace --request` expands the
+references and `trace --verify` checks the reconstructed request. A branch copies the images in its retained history.
+Deleting or changing the original does not change earlier turns. Reattach the file to send a newer version.
+
+In an edited transcript, only explicit user image blocks (including nested tool results) import local paths or
+`file:` URLs. Use a regular PNG, JPEG, GIF or WebP in the workspace, session `images/` or temporary directory.
+These files are limited to 20 MB or the smaller configured `image_max_bytes`. Unavailable images are replaced
+individually with text notes. Plain text and tool arguments do not attach files.
+
 ### Next prompt
 
 `/next` asks the current model for an optional follow-up after a completed turn. `/next on` enables automatic

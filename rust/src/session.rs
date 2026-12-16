@@ -411,6 +411,7 @@ impl Session {
     }
 
     pub fn save(&mut self) -> Result<()> {
+        crate::image_blobs::capture(self)?;
         self.info.updated = now();
         let transcript = Transcript { items: &self.items };
         self.info.transcript_hash = Some(fingerprint(transcript.items)?);
@@ -443,6 +444,7 @@ impl Session {
             self.config = config;
             return Ok(());
         }
+        crate::image_blobs::capture(self)?;
         let items = crate::provider::convert(&self.items, self.config.provider, config.provider)?;
         let prompt = self.prompt.replace(
             image_part(self.config.provider),
@@ -496,11 +498,14 @@ impl Session {
     }
 
     pub fn turn_item(&self, turn: usize) -> Result<Value> {
-        self.history_items()?
+        let mut item = self
+            .history_items()?
             .into_iter()
             .filter(crate::context::user_start)
             .nth(turn)
-            .context("choose a conversation turn")
+            .context("choose a conversation turn")?;
+        crate::image_blobs::expand(&self.dir, std::slice::from_mut(&mut item));
+        Ok(item)
     }
 
     pub fn turn_text(item: &Value) -> String {
@@ -621,6 +626,7 @@ impl Session {
                 }
                 copy.info.context_archives = archives;
             }
+            crate::image_blobs::copy(&self.dir, &copy)?;
             crate::snapshots::copy_index(self, &copy, through)?;
             copy.info.status = "idle".into();
             copy.save()
@@ -642,16 +648,29 @@ impl Session {
     }
 
     pub fn request_trace(&self, call: usize, body: &Value, purpose: &str) -> Result<()> {
+        self.trace_body(call, body, purpose, None)
+    }
+
+    pub(crate) fn trace_body(
+        &self,
+        call: usize,
+        body: &Value,
+        purpose: &str,
+        compact: Option<&Value>,
+    ) -> Result<()> {
         #[derive(Serialize)]
         struct Request<'a> {
             body: &'a Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            image_refs: Option<bool>,
             call: usize,
             purpose: &'a str,
             sha256: String,
             r#type: &'static str,
         }
         self.trace(&Request {
-            body,
+            body: compact.unwrap_or(body),
+            image_refs: compact.map(|_| true),
             call,
             purpose,
             sha256: fingerprint(body)?,

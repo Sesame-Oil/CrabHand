@@ -191,7 +191,8 @@ fn anthropic(items: &[Value]) -> Result<Vec<Value>> {
                     let url = image(part)?;
                     if let Some((kind, data)) = url.strip_prefix("data:").and_then(|url| url.split_once(";base64,")) {
                         Some(json!({"type":"image","source":{"type":"base64","media_type":kind,"data":data}}))
-                    } else if url.starts_with("https://") || url.starts_with("http://") {
+                    } else if url.starts_with("https://") || url.starts_with("http://")
+                        || url.starts_with(crate::image_blobs::PREFIX) {
                         Some(json!({"type":"image","source":{"type":"url","url":url}}))
                     } else { None }
                 }).collect();

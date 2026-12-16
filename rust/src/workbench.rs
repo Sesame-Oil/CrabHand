@@ -1038,11 +1038,15 @@ pub fn history(home: &Path, cwd: &Path, id: &str) -> Result<Value> {
         "session is not in this workspace"
     );
     let dir = home.join("rust-sessions").join(id);
-    let items =
+    let mut items =
         freehand_rs::context::history(&dir, &selected, freehand_rs::session::read_items(&dir)?)?;
     let mut messages = Vec::new();
     let mut available = 16_000_000;
-    for item in items.iter().rev().take(120).rev() {
+    let start = items.len().saturating_sub(120);
+    for mut item in items.drain(start..) {
+        if available > 0 {
+            freehand_rs::image_blobs::expand(&dir, std::slice::from_mut(&mut item));
+        }
         let role = item["role"]
             .as_str()
             .unwrap_or(if item["type"] == "function_call_output" {

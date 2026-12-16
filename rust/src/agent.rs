@@ -656,6 +656,9 @@ impl Agent {
 
     fn observe_edit(&mut self, when: &str, event: &mut impl FnMut(Value)) -> Result<()> {
         if let Some((before, after)) = self.session.reload_with_counts()? {
+            if crate::image_blobs::capture(&mut self.session)? {
+                self.session.save()?;
+            }
             event(json!({"type":"context_edit","before":before,"after":after,"when":when}));
         }
         Ok(())
@@ -881,7 +884,8 @@ impl Agent {
                     fields.remove("stream_options");
                 }
             }
-            self.session.request_trace(
+            let compact = crate::image_blobs::prepare_request(&self.session.dir, &mut body);
+            self.session.trace_body(
                 turn,
                 &body,
                 if summary.is_some() {
@@ -889,6 +893,7 @@ impl Agent {
                 } else {
                     "turn"
                 },
+                compact.as_ref(),
             )?;
             if summary.is_none() {
                 event(json!({"type":"model_call", "turn":turn}));

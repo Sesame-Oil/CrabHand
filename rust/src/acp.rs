@@ -514,7 +514,8 @@ impl Server {
                 .map(std::sync::Arc::new)
         };
         if load {
-            let history = session.history_items().map_err(|_| INTERNAL)?;
+            let mut history = session.history_items().map_err(|_| INTERNAL)?;
+            freehand_rs::image_blobs::expand(&session.dir, &mut history);
             timeout(Duration::from_secs(5), self.wire.replay(&sid, &history))
                 .await
                 .map_err(|_| INTERNAL)?

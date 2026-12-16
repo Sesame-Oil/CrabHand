@@ -1267,6 +1267,45 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let dir = temp.path().join("home/rust-sessions").join(sid);
+    for file in [
+        "transcript.json",
+        "transcript.last_good.json",
+        "trace.jsonl",
+    ] {
+        let stored = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(
+            !stored.contains("iVBORw0KGgo=") && stored.contains("freehand-image:"),
+            "{file}"
+        );
+    }
+    let trace = |args: &[&str]| {
+        cmd(temp.path())
+            .arg("trace")
+            .args(args)
+            .arg(sid)
+            .output()
+            .unwrap()
+    };
+    assert!(trace(&["--verify"]).status.success());
+    let request: Value = serde_json::from_slice(&trace(&["--request", "2"]).stdout).unwrap();
+    assert_eq!(
+        request["input"][0]["content"][1]["image_url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+    let history: Value = http
+        .get(format!("{url}api/history?session={sid}"))
+        .header("x-freehand-token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        history["messages"][0]["images"][0],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
     let files = format!("{url}api/workbench/files");
     assert_eq!(http.get(&files).send().await.unwrap().status(), 403);
     let listing: Value = http

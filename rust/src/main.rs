@@ -1189,7 +1189,13 @@ async fn run(args: Args) -> Result<ExitCode> {
             output,
         }) => {
             let s = session::find(&home, &cwd, id.as_deref())?;
-            let file = home.join("rust-sessions").join(s.id).join("trace.jsonl");
+            let dir = home.join("rust-sessions").join(s.id);
+            let file = dir.join("trace.jsonl");
+            let restore = |row: &mut Value| {
+                if row["image_refs"] == true {
+                    freehand_rs::image_blobs::expand_request(&dir, &mut row["body"]);
+                }
+            };
             if let Some(number) = request {
                 let mut selected = None;
                 // Still validate the rest of the file before emitting anything.
@@ -1199,7 +1205,8 @@ async fn run(args: Args) -> Result<ExitCode> {
                     }
                     Ok(())
                 })?;
-                let row = selected.context("no such request")?;
+                let mut row = selected.context("no such request")?;
+                restore(&mut row);
                 emit_output(
                     output.as_deref(),
                     &(serde_json::to_string_pretty(&row["body"])? + "\n"),
@@ -1207,7 +1214,8 @@ async fn run(args: Args) -> Result<ExitCode> {
             } else if verify {
                 let mut verified = 0;
                 let mut legacy = 0;
-                visit_requests(&file, |number, row| {
+                visit_requests(&file, |number, mut row| {
+                    restore(&mut row);
                     if let Some(hash) = row["sha256"].as_str() {
                         anyhow::ensure!(
                             session::fingerprint(&row["body"])? == hash,
