@@ -291,6 +291,12 @@ impl Http {
             .map_err(|e| e.without_url())
             .context("could not reach the MCP server")?;
         ensure!(
+            !response.status().is_redirection(),
+            "MCP server redirected (HTTP {}); redirects are not followed because headers belong to the \
+             configured address only. Check the complete endpoint with the service provider.",
+            response.status()
+        );
+        ensure!(
             response.status().is_success(),
             "MCP server answered HTTP {}",
             response.status()

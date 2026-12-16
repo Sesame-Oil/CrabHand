@@ -304,3 +304,58 @@ fn persistent_stdio_keeps_state_after_tool_errors_and_restarts_after_idle_exit()
     assert_ne!(new_pid, pid);
     assert_eq!(seq, 2);
 }
+
+#[tokio::test]
+async fn http_redirects_never_replay_configured_headers() {
+    use axum::{
+        Router,
+        http::StatusCode,
+        routing::{any, post},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let target = hits.clone();
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post(|| async { (StatusCode::TEMPORARY_REDIRECT, [("location", "/other")]) }),
+        )
+        .route(
+            "/other",
+            any(move || async move {
+                target.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let out = tokio::task::spawn_blocking(move || {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            cmd(root.path())
+                .args(["add", "local", "--url", &url, "--header", "x-label=demo"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        cmd(root.path())
+            .args(["tools", "local", "--timeout", "5"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("307") && error.contains("redirects are not followed"),
+        "{error}"
+    );
+    assert!(!error.contains("/other"));
+}
