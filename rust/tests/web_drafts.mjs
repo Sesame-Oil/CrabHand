@@ -174,3 +174,42 @@ test('closed session picker summarizes activity and the menu keeps pins and pend
   assert.equal(run(`$('session-activity').hidden`), true);
   assert.equal(run('sessions.title'), '');
 });
+
+function messageBrowser() {
+  const { run, sandbox } = browser();
+  sandbox.document.createElement = tag => ({
+    tag, children: [], setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    get childElementCount() { return this.children.length; },
+  });
+  return { run, sandbox };
+}
+
+test('history groups images and expandable text files above the message without interpreting markup', () => {
+  const { run, sandbox } = messageBrowser();
+  sandbox.text = 'Review\n\na.txt\n```\n<tag>\n```\n\n\nb.rs\n```\nmain()\n```';
+  const item = run(`sentMessage({text, images:[pictureUrl('iVBORw0KGgo=')]})`);
+  assert.equal(item.children[1].className, 'sent-attachments');
+  const [photo, first, second] = item.children[1].children;
+  assert.equal(photo.children[0].className, 'zoom-image');
+  assert.equal(first.children[0].textContent, 'a.txt');
+  assert.equal(first.children[1].textContent, '<tag>');
+  assert.equal(second.children[0].textContent, 'b.rs');
+  assert.equal(item.children[2].textContent, 'Review');
+  sandbox.plain = 'Code example:\n```js\nlet a;\n```\n\nunfinished.txt\n```\npart';
+  assert.equal(run('splitSentFiles(plain).text'), sandbox.plain);
+});
+
+test('live images load in order without an empty bubble, even if a preview fails', async () => {
+  const { run, sandbox } = messageBrowser();
+  sandbox.api = async url => {
+    if (url === '/api/history/image?session=first&key=ok') return { data: 'iVBORw0KGgo=' };
+    throw Error('unavailable');
+  };
+  const item = run(`sentMessage({session:'first', text:'', image_keys:['bad','ok']})`);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(item.children.length, 2);
+  assert.equal(item.children[1].children[0].textContent, 'Image unavailable');
+  assert.equal(item.children[1].children[1].children[0].className, 'zoom-image');
+});

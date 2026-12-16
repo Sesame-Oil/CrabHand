@@ -233,6 +233,7 @@ pub async fn serve(
         .route("/api/workbench/file-action", post(file_action))
         .route("/api/workbench/git", get(git).post(git_action))
         .route("/api/history", get(history))
+        .route("/api/history/image", get(sent_image))
         .route("/api/events", get(state::events))
         .route("/api/sessions", post(state::session_action))
         .route("/api/search", get(state::search))
@@ -682,12 +683,9 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             stop: Some(stop),
         },
     );
-    let user_text = if input.retry {
-        "(retry unfinished turn)"
-    } else {
-        text.trim()
-    };
-    job.push(&id, json!({"type":"user","text":user_text}));
+    if input.retry {
+        job.push(&id, json!({"type":"user","text":"(retry unfinished turn)"}));
+    }
     let shared = web.job.clone();
     let running = id.clone();
     tokio::spawn(async move {
@@ -706,10 +704,14 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                     let images =
                         freehand_rs::attachments::fit(std::mem::take(images), cfg.image_budget())
                             .await?;
-                    Some((
-                        text.trim(),
-                        freehand_rs::provider::user_body(cfg.provider, text.trim(), &images),
-                    ))
+                    let text = text.trim();
+                    let (user, keys) =
+                        freehand_rs::image_blobs::web_message(&agent.session, text, &images)?;
+                    shared.lock().unwrap().push(
+                        &running,
+                        json!({"type":"user","text":text,"image_keys":keys}),
+                    );
+                    Some((text, user))
                 } else {
                     None
                 };
@@ -764,7 +766,6 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                         &message.text,
                     )
                     .unwrap_or(message.text);
-                    job.push(&running, json!({"type":"user","text":text}));
                     next = Some((text, message.images));
                     continue;
                 }
@@ -913,6 +914,25 @@ async fn git_action(
         );
     };
     panel_response(crate::workbench::git_action(&web.cwd, &web.home, input).await)
+}
+
+#[derive(Deserialize)]
+struct SentImage {
+    session: String,
+    key: String,
+}
+
+async fn sent_image(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Query(query): Query<SentImage>,
+) -> Response {
+    workbench_json(&web, &headers, || {
+        let selected = state::find(&web, &query.session)?;
+        let dir = web.home.join("rust-sessions").join(selected.id);
+        let bytes = freehand_rs::image_blobs::load(&dir, &query.key)?;
+        Ok(json!({"data":STANDARD.encode(bytes)}))
+    })
 }
 
 async fn history(

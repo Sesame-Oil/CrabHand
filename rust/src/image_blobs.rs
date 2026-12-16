@@ -80,7 +80,7 @@ fn blob_path(dir: &Path, key: &str) -> Result<PathBuf> {
     Ok(folder.join(key))
 }
 
-fn load(dir: &Path, key: &str) -> Result<Vec<u8>> {
+pub fn load(dir: &Path, key: &str) -> Result<Vec<u8>> {
     let data = read(&blob_path(dir, key)?, INPUT_MAX)?;
     ensure!(
         format!("{:x}", Sha256::digest(&data)) == key,
@@ -102,6 +102,32 @@ fn store(dir: &Path, data: &[u8]) -> Result<String> {
         session::write_atomic(&target, data)?;
     }
     Ok(format!("{PREFIX}{key}"))
+}
+
+/// Web uploads already have decoded, fitted bytes. Keep the live event queue free of base64 copies.
+pub fn web_message(
+    session: &session::Session,
+    text: &str,
+    images: &[crate::attachments::Picture],
+) -> Result<(Value, Vec<String>)> {
+    let provider = session.config.provider;
+    let mut item = crate::provider::user_body(provider, text, &[]);
+    if images.is_empty() {
+        return Ok((item, Vec::new()));
+    }
+    if item["content"].is_string() {
+        item["content"] = json!([{"type":"text","text":text}]);
+    }
+    let content = item["content"]
+        .as_array_mut()
+        .context("expected user content")?;
+    let mut keys = Vec::new();
+    for (_, data) in images {
+        let reference = store(&session.dir, data)?;
+        keys.push(reference[PREFIX.len()..].to_owned());
+        content.push(image(provider, &Value::Null, reference));
+    }
+    Ok((item, keys))
 }
 
 fn visit(items: &mut [Value], mut f: impl FnMut(&mut Value)) {

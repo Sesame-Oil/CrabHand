@@ -40,7 +40,7 @@ fn result(value: anyhow::Result<Value>) -> Response {
     }
 }
 
-fn find(web: &Web, id: &str) -> anyhow::Result<session::Info> {
+pub(super) fn find(web: &Web, id: &str) -> anyhow::Result<session::Info> {
     let entry = session::find(&web.home, &web.cwd, Some(id))?;
     anyhow::ensure!(
         entry.id == id && entry.cwd == web.cwd,

@@ -7,6 +7,12 @@ html[data-theme=dark] body{color:#e8e8ec;background:#17181c;color-scheme:dark}
 html[data-theme=dark] pre{background:#22232b;border-color:#40424b}
 html[data-theme=dark] small{color:#b2b2bb}
 article{padding:.35rem .8rem;border-left:2px solid #8688a7;margin-block:.8rem}
+.sent-attachments{display:flex;align-items:flex-start;gap:.8rem;flex-wrap:wrap;margin:.6rem 0}
+.sent-attachments>div{max-width:min(100%,16rem)}
+.sent-attachments details{margin:0;max-width:100%;padding:.5rem;border:1px solid #8886;border-radius:.5rem}
+.sent-attachments summary{cursor:pointer;overflow-wrap:anywhere}
+.sent-attachments pre{max-height:16rem;overflow:auto}
+.sent-attachments .zoom-image img{max-height:12rem}
 .zoom-image{display:block;max-width:100%;padding:0;border:0;background:none;cursor:zoom-in;margin-block:.5rem}
 #image-preview{max-width:94vw;max-height:92vh;color:inherit;background:inherit;
   border:1px solid #888;border-radius:.6rem}

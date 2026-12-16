@@ -1262,6 +1262,27 @@ async fn browser_api_denies_missing_key_and_runs_a_task() {
                     .iter()
                     .any(|e| e["text"] == "web worked")
             );
+            let event = status["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["type"] == "user")
+                .unwrap();
+            let key = event["image_keys"][0].as_str().unwrap();
+            assert_eq!(key.len(), 64);
+            assert!(!event.to_string().contains("iVBOR"));
+            let preview = format!("{url}api/history/image?session={sid}&key={key}");
+            assert_eq!(http.get(&preview).send().await.unwrap().status(), 403);
+            let picture: Value = http
+                .get(&preview)
+                .header("x-freehand-token", token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(picture["data"], "iVBORw0KGgo=");
             break;
         }
         assert!(Instant::now() < until);

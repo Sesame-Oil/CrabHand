@@ -90,7 +90,10 @@ function render(text) {
   return item;
 }
 function add(text, formatted = false) {
-  log.append(formatted ? render(text) : pre(text));
+  appendEntry(formatted ? render(text) : pre(text));
+}
+function appendEntry(entry) {
+  log.append(entry);
   if (log.childElementCount > 256) log.firstElementChild.remove();
 }
 function draftLocked() {
@@ -265,17 +268,57 @@ function imagePreview(url, name) {
   zoom.append(photo);
   return [zoom, imageActions(photo, url, name)];
 }
+// Text uploads already travel as filename + fenced text. Leave ordinary Markdown and incomplete fences intact.
+function splitSentFiles(text) {
+  const files = [];
+  const pattern = /(^|\n\n)([^\n/\\`]{1,255})\n```\n([\s\S]*?)\n```(?=\n|$)/g;
+  const body = text.replace(pattern, (whole, gap, name, content) => {
+    if (!/\.[^\s.]+$/.test(name) && !/^[\w-]+$/.test(name)) return whole;
+    files.push({ name, content });
+    return gap;
+  });
+  return { text: files.length ? body.trim() : text, files };
+}
+function sentMessage(message) {
+  const item = document.createElement('article');
+  const label = document.createElement('strong');
+  label.textContent = 'You';
+  item.append(label);
+  const { text, files } = splitSentFiles(message.text || '');
+  const group = document.createElement('div');
+  group.className = 'sent-attachments';
+  for (const url of message.images || []) {
+    const card = document.createElement('div');
+    card.append(...imagePreview(url));
+    group.append(card);
+  }
+  for (const key of message.image_keys || []) {
+    const card = document.createElement('div');
+    card.textContent = 'Loading image…';
+    group.append(card);
+    api('/api/history/image?session=' + pathQuery(message.session) + '&key=' + pathQuery(key))
+      .then(file => card.replaceChildren(...imagePreview(pictureUrl(file.data))))
+      .catch(() => { card.textContent = 'Image unavailable'; });
+  }
+  for (const file of files) {
+    const card = document.createElement('details');
+    const title = document.createElement('summary');
+    title.textContent = file.name;
+    card.append(title, pre(file.content));
+    group.append(card);
+  }
+  if (group.childElementCount) item.append(group);
+  if (text) item.append(pre(text));
+  return item;
+}
 function renderHistory(messages, target) {
   target.replaceChildren(...messages.map(message => {
-    const item = message.role === 'assistant' ? render(message.text) : document.createElement('article');
-    if (message.role !== 'assistant') {
-      const label = document.createElement('strong');
-      label.textContent = message.role === 'user' ? 'You' : 'Bash';
-      item.append(label, pre(message.text));
-    }
-    for (const url of message.images || []) {
-      item.append(...imagePreview(url));
-    }
+    if (message.role === 'user') return sentMessage(message);
+    if (message.role === 'assistant') return render(message.text);
+    const item = document.createElement('article');
+    const label = document.createElement('strong');
+    label.textContent = 'Bash';
+    item.append(label, pre(message.text));
     return item;
   }));
 }
@@ -364,7 +407,7 @@ function onEvent(e) {
     }
     if (reasoningBlock.textContent.length < 64000) reasoningBlock.append(e.text);
   }
-  if (e.type === 'user') add('You: ' + e.text);
+  if (e.type === 'user') appendEntry(sentMessage(e));
   if (e.type === 'text_delta') {
     live.hidden = false;
     if (live.textContent.length < 64000) live.append(e.text);
@@ -418,7 +461,8 @@ async function returnQueuedDraft() {
 function sessionOptions(unread) {
   const activity = $('session-activity');
   const running = Object.keys(activeSessions).length;
-  const summary = [running && `${running} running`, unread.size && `${unread.size} unread`].filter(Boolean).join(' · ');
+  const counts = [running && `${running} running`, unread.size && `${unread.size} unread`];
+  const summary = counts.filter(Boolean).join(' · ');
   activity.hidden = !summary;
   if (activity.textContent !== summary) activity.textContent = summary;
   sessions.title = summary;
