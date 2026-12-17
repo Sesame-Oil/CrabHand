@@ -45,6 +45,7 @@ use layout::{Footer, Palette, fit};
 use model_cache::ModelCache;
 
 const SCROLLBACK_ROWS: usize = 5000;
+const MESSAGE_CHARS: usize = 16_000;
 const EDITOR_BYTES: usize = 16 * 1024 * 1024;
 
 struct Screen(io::Stdout, bool);
@@ -507,15 +508,11 @@ impl Picker {
                 if let Some((at, _)) = line {
                     let columns = terminal::size()
                         .map_or(80, |(cols, _)| usize::from(cols.saturating_sub(1)).max(5));
-                    let live = view.live_text().map_or(0, |text| wrap(text, columns).len());
-                    view.scroll = live
-                        + view
-                            .lines
-                            .iter()
-                            .rev()
-                            .take(at)
-                            .map(|line| wrap(&line.display(view.output_expanded), columns).len())
-                            .sum::<usize>();
+                    view.scroll = view
+                        .entries(columns)
+                        .take(at + usize::from(view.live_text().is_some()))
+                        .map(|(text, tone)| gutter(&text, tone, columns, usize::MAX).len())
+                        .sum();
                 }
                 (
                     "Find conversation",
@@ -632,6 +629,7 @@ enum Tone {
 
 enum Scrollback {
     Text(String, Tone),
+    Reply(layout::Markdown),
     Command {
         summary: String,
         output: String,
@@ -663,6 +661,7 @@ impl Scrollback {
     fn display(&self, output_expanded: bool) -> Cow<'_, str> {
         match self {
             Self::Text(text, _) => Cow::Borrowed(text),
+            Self::Reply(reply) => Cow::Borrowed(reply.plain()),
             Self::Command { summary, .. } if !output_expanded => Cow::Borrowed(summary),
             Self::Command {
                 output, full_log, ..
@@ -799,7 +798,7 @@ impl View {
         self.dirty = true;
     }
     fn styled(&mut self, text: &str, tone: Tone) {
-        let limited: String = text.chars().take(16_000).collect();
+        let limited: String = text.chars().take(MESSAGE_CHARS).collect();
         self.push(Scrollback::Text(clean(&limited), tone));
     }
     fn add(&mut self, text: &str) {
@@ -831,7 +830,7 @@ impl View {
     }
     fn reply(&mut self, text: &str) {
         if !text.trim().is_empty() {
-            self.styled(&layout::markdown(text), Tone::Reply);
+            self.push(Scrollback::Reply(layout::markdown(text)));
         }
     }
     fn start_turn(&mut self) {
@@ -1037,24 +1036,28 @@ impl View {
             .collect()
     }
 
+    fn entries(&self, width: usize) -> impl Iterator<Item = (Cow<'_, str>, Tone)> {
+        let room = width.saturating_sub(layout::cells(prefixes(Tone::Reply).0));
+        let live = self.live_text().map(|text| {
+            if self.tool_live.is_some() {
+                (Cow::Borrowed(text), Tone::Info)
+            } else if !self.summary.is_empty() {
+                (Cow::Borrowed(text), Tone::Reply)
+            } else {
+                (layout::streaming(text, room), Tone::Reply)
+            }
+        });
+        live.into_iter()
+            .chain(self.lines.iter().rev().map(move |line| match line {
+                Scrollback::Reply(reply) => (reply.render(room), Tone::Reply),
+                Scrollback::Text(text, tone) => (Cow::Borrowed(text.as_str()), *tone),
+                Scrollback::Command { .. } => (line.display(self.output_expanded), Tone::Info),
+            }))
+    }
+
     fn scroll_rows(&self, width: usize, limit: usize) -> Vec<(String, Tone)> {
         let mut rows = Vec::new();
-        let live = self.live_text().map(|text| {
-            let tone = if self.tool_live.is_some() {
-                Tone::Info
-            } else {
-                Tone::Reply
-            };
-            (Cow::Borrowed(text), tone)
-        });
-        let entries = live.into_iter().chain(self.lines.iter().rev().map(|line| {
-            let tone = match line {
-                Scrollback::Text(_, tone) => *tone,
-                _ => Tone::Info,
-            };
-            (line.display(self.output_expanded), tone)
-        }));
-        for (text, tone) in entries {
+        for (text, tone) in self.entries(width) {
             let remaining = limit.saturating_sub(rows.len());
             rows.extend(
                 gutter(&text, tone, width, remaining)
@@ -1330,14 +1333,18 @@ fn paint(out: &mut io::Stdout, row: usize, color: Color, text: &str, cols: usize
     Ok(())
 }
 
-fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
-    let (first, rest) = match tone {
+fn prefixes(tone: Tone) -> (&'static str, &'static str) {
+    match tone {
         Tone::User => (" › ", "   "),
         Tone::Reply => (" ├─ ", " │  "),
         Tone::Receipt => (" ╰─ ", "    "),
         Tone::Info => ("   ", "   "),
         Tone::Plain | Tone::Banner { .. } => ("", ""),
-    };
+    }
+}
+
+fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
+    let (first, rest) = prefixes(tone);
     let room = width.saturating_sub(layout::cells(first)).max(1);
     let mut lines = Vec::new();
     let mut parts = text.rsplit('\n');
@@ -2610,6 +2617,43 @@ mod tests {
         assert!(view.images.is_empty() && view.cleared_draft.is_none());
         assert!(view.history_draft.is_empty());
         assert_eq!(view.history_at, 0);
+    }
+
+    #[test]
+    fn reply_tables_align_by_terminal_cells_and_reflow_on_resize() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let mut view = View::new(&agent);
+        let table = "| 항목 | 수 |\n| --- | ---: |\n| **테스트** | `12` |\n| A | 3 |";
+        let replies = |view: &View, width| {
+            view.scroll_rows(width, 100)
+                .into_iter()
+                .filter_map(|(line, tone)| matches!(tone, Tone::Reply).then_some(line))
+                .collect::<Vec<_>>()
+        };
+        view.on_event(serde_json::json!({"type":"text_delta", "text":table}));
+        let streaming = replies(&view, 80);
+        view.on_event(serde_json::json!({"type":"text", "text":table}));
+        assert_eq!(streaming, replies(&view, 80));
+        assert_eq!(
+            replies(&view, 80),
+            [
+                " ├─ 항목   │ 수",
+                " │  ───────┼───",
+                " │  테스트 │ 12",
+                " │  A      │  3"
+            ]
+        );
+        assert_eq!(
+            replies(&view, 13),
+            [
+                " ├─ 항목 │ 수",
+                " │  ─────┼───",
+                " │  테스 │ 12",
+                " │  트   │",
+                " │  A    │  3"
+            ]
+        );
     }
 
     #[test]

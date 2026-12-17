@@ -1,11 +1,11 @@
 //! Terminal presentation helpers. Keep cell measurement and layout out of input handling so
 //! clipping, responsive footers, and Markdown rows can be tested without opening a terminal.
 
-use super::{Tone, clean, truncate, width};
+use super::{Tone, clean, truncate, width, wrap};
 use crossterm::style::Color;
 use freehand_rs::{agent::Agent, config::Provider};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::{env, path::PathBuf};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::{borrow::Cow, env, ops::Range, path::PathBuf};
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
@@ -428,14 +428,130 @@ pub fn duration(seconds: u64) -> String {
     }
 }
 
-pub fn markdown(source: &str) -> String {
+// Keep cell offsets in the searchable, unpadded reply so resizing needs no Markdown reparse.
+struct Table {
+    range: Range<usize>,
+    align: Vec<Alignment>,
+    cells: Vec<Range<usize>>,
+    prefix: String,
+}
+
+impl Table {
+    fn column_widths(&self, text: &str, columns: usize) -> Option<(Vec<usize>, bool)> {
+        let count = self.align.len();
+        let room = columns.saturating_sub(cells(&self.prefix));
+        let mut widths = vec![1; count];
+        for (i, range) in self.cells.iter().enumerate() {
+            widths[i % count] = widths[i % count].max(cells(&text[range.clone()]));
+        }
+        // Reserve two cells for wide characters. Drop the padding before giving up the grid.
+        let minimum: usize = widths.iter().map(|w| (*w).min(2)).sum();
+        let padded = room >= minimum + 3 * (count - 1);
+        let gap = if padded { 3 } else { 1 };
+        let mut space = room.saturating_sub(gap * (count - 1));
+        if space < minimum {
+            return None;
+        }
+        // Short columns keep their natural width; long columns share the remaining space.
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| widths[i]);
+        for (n, i) in order.into_iter().enumerate() {
+            widths[i] = widths[i].min(space / (count - n));
+            space -= widths[i];
+        }
+        Some((widths, padded))
+    }
+
+    fn render(&self, text: &str, columns: usize, out: &mut String) {
+        let Some((widths, padded)) = self.column_widths(text, columns) else {
+            // Even a compact grid would lose wide characters. Let the transcript wrap the text.
+            out.push_str(&text[self.range.clone()]);
+            return;
+        };
+        let gap = if padded { " │ " } else { "│" };
+        for (r, row) in self.cells.chunks(widths.len()).enumerate() {
+            let lines: Vec<_> = row
+                .iter()
+                .zip(&widths)
+                .map(|(range, &w)| wrap(&text[range.clone()], w))
+                .collect();
+            let height = lines.iter().map(Vec::len).max().unwrap_or(1);
+            for y in 0..height {
+                let mut line = self.prefix.clone();
+                for (i, parts) in lines.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str(gap);
+                    }
+                    let part = parts.get(y).map_or("", String::as_str);
+                    let pad = widths[i] - cells(part);
+                    let left = match self.align[i] {
+                        Alignment::Right => pad,
+                        Alignment::Center => pad / 2,
+                        _ => 0,
+                    };
+                    line.extend(std::iter::repeat_n(' ', left));
+                    line.push_str(part);
+                    line.extend(std::iter::repeat_n(' ', pad - left));
+                }
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+            if r == 0 {
+                out.push_str(&self.prefix);
+                let rule: Vec<_> = widths.iter().map(|&w| "─".repeat(w)).collect();
+                out.push_str(&rule.join(if padded { "─┼─" } else { "┼" }));
+                out.push('\n');
+            }
+        }
+    }
+}
+
+pub struct Markdown {
+    text: String,
+    tables: Vec<Table>,
+}
+
+impl Markdown {
+    pub fn plain(&self) -> &str {
+        self.text.trim_matches('\n')
+    }
+
+    pub fn render(&self, columns: usize) -> Cow<'_, str> {
+        if self.tables.is_empty() {
+            return Cow::Borrowed(self.plain());
+        }
+        let mut out = String::new();
+        let mut pos = 0;
+        for table in &self.tables {
+            out.push_str(&self.text[pos..table.range.start]);
+            table.render(&self.text, columns, &mut out);
+            pos = table.range.end;
+        }
+        out.push_str(&self.text[pos..]);
+        Cow::Owned(out.trim_matches('\n').to_owned())
+    }
+}
+
+pub fn streaming(text: &str, columns: usize) -> Cow<'_, str> {
+    // Leave unfinished Markdown alone until the parser recognizes a table delimiter row.
+    if text.contains('|') && text.contains('-') {
+        let reply = markdown(text);
+        if !reply.tables.is_empty() {
+            return Cow::Owned(reply.render(columns).into_owned());
+        }
+    }
+    Cow::Borrowed(text)
+}
+
+pub fn markdown(source: &str) -> Markdown {
     let source = clean(source);
     let mut out = String::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut code = false;
     let mut quote = 0usize;
-    let mut in_row = false;
-    let mut cell = false;
+    let mut tables = Vec::new();
+    let mut table = None;
+    let mut cell_start = 0;
     let newline = |s: &mut String| {
         if !s.ends_with('\n') && !s.is_empty() {
             s.push('\n');
@@ -487,28 +603,53 @@ pub fn markdown(source: &str) -> String {
                 newline(&mut out);
                 quote = quote.saturating_sub(1);
             }
-            Event::Start(Tag::TableRow | Tag::TableHead) => {
+            Event::Start(Tag::Table(align)) => {
                 newline(&mut out);
-                in_row = true;
-                cell = false;
+                table = Some(Table {
+                    range: out.len()..out.len(),
+                    align,
+                    cells: Vec::new(),
+                    prefix: "│ ".repeat(quote),
+                });
             }
-            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
-                newline(&mut out);
-                in_row = false;
-            }
-            Event::Start(Tag::TableCell) if in_row => {
-                if cell {
-                    out.push_str(" │ ");
+            Event::Start(Tag::TableRow | Tag::TableHead) => out.push_str(&"│ ".repeat(quote)),
+            Event::Start(Tag::TableCell) => {
+                if let Some(t) = &table {
+                    if t.cells.len() % t.align.len() != 0 {
+                        out.push_str(" │ ");
+                    }
                 }
-                cell = true;
+                cell_start = out.len();
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(t) = &mut table {
+                    t.cells.push(cell_start..out.len());
+                }
+            }
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => out.push('\n'),
+            Event::End(TagEnd::Table) => {
+                if let Some(mut t) = table.take() {
+                    t.range.end = out.len();
+                    tables.push(t);
+                }
             }
             Event::End(TagEnd::Paragraph) => {
                 newline(&mut out);
-                if lists.is_empty() && !in_row {
+                if lists.is_empty() {
                     out.push('\n');
                 }
             }
+            Event::InlineHtml(s)
+                if table.is_some()
+                    && ["<br>", "<br/>", "<br />"]
+                        .iter()
+                        .any(|tag| s.eq_ignore_ascii_case(tag)) =>
+            {
+                out.push('\n')
+            }
             Event::Text(s) | Event::Code(s) | Event::Html(s) | Event::InlineHtml(s) => {
+                // Character references can decode to controls after cleaning the source.
+                let s = clean(&s);
                 if code {
                     for line in s.lines() {
                         out.push_str("  ");
@@ -516,7 +657,7 @@ pub fn markdown(source: &str) -> String {
                         out.push('\n');
                     }
                 } else {
-                    if quote > 0 && (out.is_empty() || out.ends_with('\n')) {
+                    if quote > 0 && table.is_none() && (out.is_empty() || out.ends_with('\n')) {
                         out.push_str(&"│ ".repeat(quote));
                     }
                     out.push_str(&s);
@@ -532,7 +673,12 @@ pub fn markdown(source: &str) -> String {
             _ => (),
         }
     }
-    clean(out.trim_matches('\n'))
+    if let Some((end, _)) = out.char_indices().nth(super::MESSAGE_CHARS) {
+        out.truncate(end);
+        out.shrink_to_fit();
+        tables.retain(|t| t.range.end <= end);
+    }
+    Markdown { text: out, tables }
 }
 
 #[cfg(test)]
@@ -618,10 +764,50 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_keep_empty_values_escaped_pipes_and_explicit_breaks() {
+        let reply = markdown("A | 한글 | C\n---|:---:|---\n| | x | a\\|b\n1 | 가<br>나 | 3");
+        assert_eq!(
+            reply.render(80),
+            concat!(
+                "A │ 한글 │ C\n",
+                "──┼──────┼────\n",
+                "  │  x   │ a|b\n",
+                "1 │  가  │ 3\n",
+                "  │  나  │"
+            )
+        );
+        for width in 7..=40 {
+            let display = reply.render(width);
+            assert!(
+                display.lines().all(|line| cells(line) <= width),
+                "{width}: {display}"
+            );
+            assert!(display.contains('한') && display.contains('가') && display.contains('나'));
+        }
+    }
+
+    #[test]
+    fn table_layout_is_local_to_each_table_and_skips_fenced_code() {
+        let code = "```\nA|B\n---|---\n1|2\n```";
+        assert_eq!(streaming(code, 80), code);
+        let source = format!("{code}\n\nA|B\n---|---\nlong|2\n\n> C|D\n> ---|---\n> 3|4");
+        let reply = markdown(&source);
+        assert_eq!(
+            reply.render(80),
+            concat!(
+                "  A|B\n  ---|---\n  1|2\n",
+                "A    │ B\n─────┼──\nlong │ 2\n",
+                "│ C │ D\n│ ──┼──\n│ 3 │ 4"
+            )
+        );
+    }
+
+    #[test]
     fn markdown_keeps_text_and_formats_blocks_without_raw_markers() {
         let draft =
             "## 결과\n\n**한글** and `inline`\n\n- first\n- second\n\n```rs\nlet x = 1;\n```";
-        let display = markdown(draft);
+        let reply = markdown(draft);
+        let display = reply.render(80);
         assert!(display.contains("결과\n\n한글 and inline"));
         assert!(display.contains("• first\n• second"));
         assert!(display.contains("  let x = 1;"));
