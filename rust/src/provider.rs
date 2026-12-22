@@ -744,6 +744,7 @@ impl Sse {
 #[derive(Default)]
 struct Assembly {
     output: BTreeMap<u64, Value>,
+    unindexed: Vec<(u64, Value)>,
     tool_json: BTreeMap<u64, String>,
     message: Value,
     usage: Value,
@@ -862,7 +863,14 @@ impl Assembly {
         match provider {
             Provider::OpenaiResponses => match kind {
                 "response.output_item.done" => {
-                    self.output.insert(idx, event["item"].clone());
+                    let item = event["item"].clone();
+                    if let Some(index) = event["output_index"].as_u64() {
+                        self.output.insert(index, item);
+                    } else {
+                        // An arrival position is not an identity a replay can overwrite.
+                        let position = (self.output.len() + self.unindexed.len()) as u64;
+                        self.unindexed.push((position, item));
+                    }
                 }
                 "response.completed" | "response.incomplete" => {
                     self.response = Some(event["response"].clone());
@@ -982,7 +990,13 @@ impl Assembly {
         if !self.complete {
             return Err(StreamInterrupted.into());
         }
-        let mut output: Vec<_> = self.output.into_values().collect();
+        let mut output: Vec<_> = if self.unindexed.is_empty() {
+            self.output.into_values().collect()
+        } else {
+            let mut items: Vec<_> = self.output.into_iter().chain(self.unindexed).collect();
+            items.sort_by_key(|(index, _)| *index);
+            items.into_iter().map(|(_, item)| item).collect()
+        };
         Ok(match provider {
             Provider::OpenaiResponses => {
                 let mut response = self
@@ -990,7 +1004,7 @@ impl Assembly {
                     .filter(Value::is_object)
                     .context("missing completed response")?;
                 if !output.is_empty() && array(&response["output"]).is_empty() {
-                    response["output"] = json!(output);
+                    response["output"] = Value::Array(output);
                 }
                 response
             }
@@ -1246,6 +1260,38 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn responses_replaces_only_explicit_indices() {
+        let mut stream = Assembly::default();
+        let provider = Provider::OpenaiResponses;
+        for (index, text) in [
+            (Some(1), "old"),
+            (None, "second"),
+            (Some(0), "first"),
+            (Some(1), "updated"),
+            (None, "last"),
+        ] {
+            let data = json!({"type":"response.output_item.done", "output_index":index, "item":{"text":text}});
+            stream
+                .event(provider, data.to_string().as_bytes(), None, &mut |_| {})
+                .unwrap();
+        }
+        stream
+            .event(
+                provider,
+                br#"{"type":"response.completed","response":{}}"#,
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+        let reply = stream.finish(provider).unwrap();
+        let texts: Vec<_> = array(&reply["output"])
+            .iter()
+            .map(|i| i["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["first", "updated", "second", "last"]);
+    }
 
     fn assemble_chat(input: &[u8], chunk_size: usize) -> Value {
         let mut sse = Sse::default();

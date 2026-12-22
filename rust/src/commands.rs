@@ -349,3 +349,96 @@ pub fn expand(home: &Path, cwd: &Path, project: bool, text: &str) -> Option<Stri
     };
     (!expanded.trim().is_empty()).then(|| expanded.trim().to_owned())
 }
+
+impl Slash {
+    pub fn is_skill(&self) -> bool {
+        matches!(self.body, Body::Skill(_))
+    }
+}
+
+// Completion and submission must agree even for an unfinished code example.
+pub fn inline_skills(text: &str) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut ticks = 0;
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        if let Some((marker, width)) = fence {
+            if trimmed.len() >= width && trimmed.chars().all(|c| c == marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
+            let width = trimmed.chars().take_while(|c| *c == marker).count();
+            if width >= 3 {
+                fence = Some((marker, width));
+                ticks = 0;
+                continue;
+            }
+        }
+        let mut chars = line.char_indices().peekable();
+        let mut boundary = true;
+        while let Some((i, c)) = chars.next() {
+            if c == '`' {
+                let mut width = 1;
+                while chars.next_if(|(_, ch)| *ch == '`').is_some() {
+                    width += 1;
+                }
+                if ticks == 0 {
+                    ticks = width;
+                } else if width == ticks {
+                    ticks = 0;
+                }
+            } else if c == '/' && ticks == 0 && boundary {
+                let word = line[i + 1..]
+                    .split(|ch: char| !ch.is_alphanumeric() && !"_-./".contains(ch))
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if valid(&word) && !names.contains(&word) {
+                    names.push(word);
+                }
+            }
+            boundary = c.is_whitespace();
+        }
+    }
+    (names, fence.is_none() && ticks == 0)
+}
+
+pub fn expand_prompt(home: &Path, cwd: &Path, project: bool, text: &str) -> Option<String> {
+    if !text.contains('/') {
+        return None;
+    }
+    let mut names = inline_skills(text).0;
+    let mut prompt = text.to_owned();
+    if text.starts_with('/') {
+        let head = text
+            .split_whitespace()
+            .next()?
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        prompt = expand(home, cwd, project, text)?;
+        names.retain(|name| name != &head);
+        if names.is_empty() {
+            return Some(prompt);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let commands = available(home, cwd, project);
+    for name in names {
+        if let Some(Slash {
+            body: Body::Skill(path),
+            ..
+        }) = commands.get(&name)
+        {
+            prompt.push_str(&format!(
+                "\n\nUse the `{name}` skill: read {} first and follow it.",
+                path.display()
+            ));
+        }
+    }
+    (prompt != text).then_some(prompt)
+}

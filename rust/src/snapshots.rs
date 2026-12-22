@@ -671,12 +671,12 @@ pub struct PathPreview {
 }
 
 pub async fn preview_restore(session: &Session, id: &str) -> Result<Vec<PathPreview>> {
+    let store = Store::open(session)?;
     let entries = list(session)?;
     let at = entries
         .iter()
         .position(|entry| entry.id == id)
         .context("no matching turn snapshot")?;
-    let store = Store::open(session)?;
     store.initialize().await?;
     let current = store.capture().await?;
     let by_turn = {
@@ -756,6 +756,7 @@ pub async fn restore_selected(
         "forced paths must also be selected"
     );
     let force_any = force || !force_paths.is_empty();
+    let store = Store::open(session)?;
     let mut entries = list(session)?;
     let at = match id {
         Some(id) => entries.iter().position(|entry| entry.id == id),
@@ -764,7 +765,6 @@ pub async fn restore_selected(
     .context("no matching turn snapshot")?;
     let id = entries[at].id.clone();
     let previous_index = fs::read(index(session))?;
-    let store = Store::open(session)?;
     store.initialize().await?;
     // Base the reverse patches on the current workspace so unrelated later edits can survive.
     let current = store.capture().await?;
@@ -849,33 +849,43 @@ pub async fn restore_selected(
     if only.is_empty() {
         entries.truncate(at);
     }
+    if let Some(files) = &recovery
+        && force_any
+    {
+        entries.push(files.clone());
+    }
+    // Hash exactly what we persist. Parsing and reserializing a fractional timestamp
+    // can change its last digit even when no checkpoint has been recorded.
+    let retained = serde_json::to_vec_pretty(&entries)?;
     if let Some(files) = recovery {
-        if force_any {
-            entries.push(files.clone());
-        }
         session::write_json(
             &backup_path(session),
             &RestoreBackup {
                 files,
                 previous_index: serde_json::from_slice(&previous_index)?,
-                retained_index: format!("{:x}", Sha256::digest(serde_json::to_vec(&entries)?)),
+                retained_index: format!("bytes:{:x}", Sha256::digest(&retained)),
             },
         )?;
     }
-    session::write_json(&index(session), &entries)?;
+    session::write_atomic(&index(session), &retained)?;
     let _ = fs::remove_file(session.dir.join("force-recovery.json"));
     Ok(id)
 }
 
 pub async fn put_back(session: &Session) -> Result<()> {
+    let store = Store::open(session)?;
     let backup: RestoreBackup =
         serde_json::from_slice(&fs::read(backup_path(session))?).context("read file recovery")?;
-    let signature = format!("{:x}", Sha256::digest(serde_json::to_vec(&list(session)?)?));
+    let signature = if backup.retained_index.starts_with("bytes:") {
+        format!("bytes:{:x}", Sha256::digest(fs::read(index(session))?))
+    } else {
+        // Recovery records from earlier versions hashed compact JSON instead.
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&list(session)?)?))
+    };
     ensure!(
         signature == backup.retained_index,
         "new snapshots were recorded after the rewind"
     );
-    let store = Store::open(session)?;
     let files = backup.files;
     let paths = store.changed(&files.after.tree, &files.before.tree).await?;
     store.check_paths(&paths)?;

@@ -855,3 +855,36 @@ fn measure_catalog_selection() {
     samples.sort_unstable();
     println!("selection: {} μs", samples[5]);
 }
+
+#[tokio::test]
+async fn browser_browse_and_manual_unread_round_trip() {
+    use freehand_rs::{config::Config, session::Session};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = Config::new(Default::default(), Default::default(), false).unwrap();
+    let mut session = Session::create(
+        &root.path().join("home"),
+        root.path().canonicalize().unwrap(),
+        cfg,
+    )
+    .unwrap();
+    session.info.calls = 1;
+    session.info.status = "done".into();
+    session.save().unwrap();
+    let web = Web::start(root.path());
+    let hits = reply(web.get("api/search?browse=true"), 200).await;
+    assert_eq!(hits["hits"][0]["id"], session.info.id);
+    assert_eq!(
+        reply(web.get("api/search?browse=true&offset=1"), 200).await["hits"],
+        json!([])
+    );
+    for unread in [false, true] {
+        let request = web
+            .http
+            .post(format!("{}api/activity", web.url))
+            .json(&json!({"session":session.info.id,"unread":unread}));
+        assert_eq!(reply(request, 200).await["read"], !unread);
+        let activity = reply(web.get("api/activity"), 200).await;
+        assert_eq!(activity["running"], 0);
+        assert_eq!(activity["sessions"][0]["unread"], unread);
+    }
+}

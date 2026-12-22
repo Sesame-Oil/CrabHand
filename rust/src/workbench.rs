@@ -449,6 +449,7 @@ pub struct GitInput {
     title: Option<String>,
     body: Option<String>,
     staged: Option<bool>,
+    target: Option<String>,
     #[serde(default)]
     untracked: bool,
     url: Option<String>,
@@ -544,7 +545,7 @@ pub async fn git_action(cwd: &Path, home: &Path, input: GitInput) -> Result<Valu
     };
     if matches!(
         input.action.as_str(),
-        "pr" | "create-pr" | "view-pr" | "push"
+        "pr" | "create-pr" | "view-pr" | "push" | "push-target"
     ) {
         return branch_action(cwd, home, &input).await;
     }
@@ -759,14 +760,51 @@ async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Valu
     if input.action == "create-pr" {
         return create_pr(cwd, home, input, branch, remote).await;
     }
-    let upstream = git_command(cwd, "git", &["rev-parse", "--abbrev-ref", "@{upstream}"])
-        .await
-        .is_ok();
-    if input.action == "push" {
-        ensure!(input.confirm, "confirm pushing the current branch");
-        let args = ["push", "--set-upstream", "--", remote, branch];
-        let output =
-            git_command(cwd, "git", if upstream { &["push"][..] } else { &args[..] }).await?;
+    if matches!(input.action.as_str(), "push" | "push-target") {
+        let head = format!("refs/heads/{branch}");
+        let tracked = git_command(
+            cwd,
+            "git",
+            &[
+                "for-each-ref",
+                "--format=%(upstream:remotename) %(upstream:remoteref)",
+                &head,
+            ],
+        )
+        .await?;
+        let tracking = tracked.trim().split_once(' ');
+        let (remote, destination) = tracking.unwrap_or((remote, &head));
+        ensure!(
+            remotes.lines().any(|r| r == remote) && !remote.starts_with('-'),
+            "invalid push remote"
+        );
+        let name = destination
+            .strip_prefix("refs/heads/")
+            .context("upstream must be a branch")?;
+        ensure!(
+            !name.is_empty() && !name.starts_with('-'),
+            "invalid upstream branch"
+        );
+        let urls = git_command(
+            cwd,
+            "git",
+            &["remote", "get-url", "--push", "--all", remote],
+        )
+        .await?;
+        ensure!(
+            urls.lines().count() == 1,
+            "choose a remote with one push URL"
+        );
+        // Bind the confirmation to the effective URL without exposing credentials in the UI.
+        let target = freehand_rs::session::fingerprint(&(&head, remote, destination, urls))?;
+        if input.action == "push-target" {
+            return Ok(json!({"branch":branch,"remote":remote,"destination":name,"target":target}));
+        }
+        ensure!(
+            input.confirm && input.target.as_ref() == Some(&target),
+            "push target changed; confirm again"
+        );
+        let output = push_branch(cwd, remote, &head, destination, tracking.is_none()).await?;
         return Ok(json!({"status":output}));
     }
     let remote_head = format!("refs/remotes/{remote}/HEAD");
@@ -781,6 +819,9 @@ async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Valu
         branch != base,
         "switch to a feature branch to prepare a pull request"
     );
+    let upstream = git_command(cwd, "git", &["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .await
+        .is_ok();
     ensure!(upstream, "push this branch before preparing a pull request");
     let remote_url = git_command(cwd, "git", &["remote", "get-url", remote]).await?;
     let repo = repository_url(remote_url.trim())
@@ -918,13 +959,7 @@ async fn create_pr(
         true
     };
     if ahead {
-        let refspec = format!("{head}:{remote_ref}");
-        let args = if tracking.is_some() {
-            vec!["push", "--", remote, &refspec]
-        } else {
-            vec!["push", "--set-upstream", "--", remote, &refspec]
-        };
-        git_command(cwd, "git", &args).await?;
+        push_branch(cwd, remote, &head, remote_ref, tracking.is_none()).await?;
     }
     if !gh {
         return Ok(compare_page(&repo, &base, remote_branch));
@@ -957,6 +992,30 @@ async fn create_pr(
         })
         .context("GitHub CLI did not return a pull request URL")?;
     Ok(json!({"url":url,"created":true}))
+}
+
+async fn push_branch(
+    cwd: &Path,
+    remote: &str,
+    head: &str,
+    destination: &str,
+    track: bool,
+) -> Result<String> {
+    let refspec = format!("{head}:{destination}");
+    let mirror = format!("remote.{remote}.mirror=false");
+    let mut args = vec![
+        "-c",
+        &mirror,
+        "push",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        "--receive-pack=git-receive-pack",
+    ];
+    if track {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", remote, &refspec]);
+    git_command(cwd, "git", &args).await
 }
 
 async fn git_command(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
@@ -1149,6 +1208,56 @@ mod tests {
                 assert_eq!(err.to_string(), reason);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn push_confirms_one_branch_and_rejects_a_changed_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["init", "--bare", "other.git"],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "test",
+            ],
+            vec!["branch", "extra"],
+            vec!["remote", "add", "origin", "other.git"],
+            vec!["config", "remote.origin.push", "refs/heads/*:refs/heads/*"],
+        ] {
+            git_command(cwd, "git", &args).await.unwrap();
+        }
+        let call = |input| git_action(cwd, cwd, serde_json::from_value(input).unwrap());
+        let plan = call(json!({"action":"push-target"})).await.unwrap();
+        let push = json!({"action":"push","confirm":true,"target":plan["target"]});
+        call(push.clone()).await.unwrap();
+        let refs = git_command(cwd, "git", &["ls-remote", "--heads", "origin"])
+            .await
+            .unwrap();
+        assert_eq!(refs.lines().count(), 1);
+        assert!(refs.contains("refs/heads/main"));
+        git_command(
+            cwd,
+            "git",
+            &["remote", "set-url", "origin", "elsewhere.git"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            call(push)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("target changed")
+        );
     }
 
     #[test]

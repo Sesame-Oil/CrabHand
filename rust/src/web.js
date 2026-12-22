@@ -348,6 +348,7 @@ async function switchSession(id, save = true, place = workspace) {
       panel.hidden = true;
       sessions.replaceChildren(new Option('New session', ''));
     }
+    if (selected !== id) marked.delete(selected);
     selected = id;
     refreshModel();
     waitUntil = 0;
@@ -749,23 +750,47 @@ async function snapshots(restore) {
 $('diff').onclick = () => snapshots(false);
 $('undo').onclick = () => snapshots(true);
 async function search(trash) {
+  const browser = $('browser');
+  const host = trash ? panel : browser;
+  if (!trash) { panel.hidden = true; browser.hidden = false; }
   const input = document.createElement('input');
   input.type = 'search';
-  input.placeholder = trash ? 'Find deleted sessions' : 'Search conversations';
-  const results = document.createElement('ul');
-  panel.replaceChildren(input, results);
+  input.placeholder = trash ? 'Find deleted sessions' : 'Projects, sessions and conversations';
+  input.setAttribute('aria-label', input.placeholder);
+  const results = document.createElement('section');
+  host.replaceChildren(button('Close', () => { host.hidden = true; }), input, results);
+  const catalog = trash ? null : await projects();
   let changes = 0;
-  const update = async () => {
+  const update = async (offset = 0) => {
     const revision = ++changes;
-    const data = await api('/api/search?trash=' + trash + '&q=' + pathQuery(input.value));
-    if (revision !== changes) return;
-    results.replaceChildren(...data.hits.map(row => {
+    const query = input.value.trim();
+    const data = await api(`/api/search?trash=${trash}&browse=true&offset=${offset}&q=` + pathQuery(query));
+    if (revision !== changes || !input.isConnected) return;
+    const groups = new Map();
+    results.replaceChildren();
+    function group(path, name) {
+      if (groups.has(path)) return groups.get(path);
+      const list = document.createElement('ul');
+      if (trash) results.append(list);
+      else {
+        const details = document.createElement('details');
+        const heading = document.createElement('summary');
+        heading.textContent = name;
+        details.open = Boolean(query) || path === workspace;
+        details.append(heading, button('Open project', () => openWorkspace(path)), list);
+        results.append(details);
+      }
+      groups.set(path, list);
+      return list;
+    }
+    for (const row of data.hits) {
       const item = document.createElement('li');
-      item.append(button(row.title || row.id, async () => {
+      const label = (row.pinned ? '★ ' : '') + (row.title || row.id) + (row.archived ? ' (archived)' : '');
+      item.append(button(label, async () => {
         if (trash) await sessionAction('restore', { session: row.id });
         else if (row.workspace !== workspace) await openWorkspace(row.workspace);
         if (workspace === row.workspace) await switchSession(row.id);
-      }), ' · ' + row.project);
+      }));
       if (trash) item.append(button('Permanently delete…', async () => {
         const title = window.prompt('Type the session ID to permanently delete: ' + row.id);
         if (title === null) return;
@@ -773,12 +798,21 @@ async function search(trash) {
         await update();
       }));
       if (row.snippet) item.append(' ' + row.snippet);
-      return item;
-    }));
+      group(row.workspace, row.project).append(item);
+    }
+    if (catalog && !offset) for (const project of catalog.projects) {
+      const name = project.name || project.path;
+      if (name.toLowerCase().includes(query.toLowerCase())) {
+        group(project.path === catalog.cwd ? '' : project.path, name);
+      }
+    }
+    if (!groups.size) results.append('No matches');
+    if (offset) results.append(button('Previous', () => update(Math.max(0, offset - 40))));
+    if (data.more) results.append(button('Next', () => update(offset + data.hits.length)));
   };
   input.oninput = () => update().catch(e => { status.textContent = e.message; });
-  await update();
   input.focus();
+  await update();
 }
 async function manage() {
   if (!selected) { display('Choose a saved session first.'); return; }
@@ -1557,7 +1591,12 @@ async function gitPanel() {
     withValue('Create branch', 'branch', 'name', 'New branch'),
     withValue('Merge branch', 'merge', 'name', 'Branch to merge'),
     withValue('Delete merged branch', 'delete-branch', 'name', 'Merged branch to delete'),
-    button('Push', () => { if (window.confirm('Push the current branch?')) return git('push', { confirm: true }); }),
+    button('Push', async () => {
+      const plan = await api(endpoint, 'POST', { action: 'push-target' }, place);
+      if (workspace === place && window.confirm(`Push ${plan.branch} to ${plan.remote}/${plan.destination}?`)) {
+        return git('push', { confirm: true, target: plan.target });
+      }
+    }),
     button('Create pull request…', prForm),
     button('Prepare pull request', () => pullRequest('pr')),
     button('View pull request', () => pullRequest('view-pr')),
@@ -1676,7 +1715,8 @@ async function usage() {
 }
 async function refreshInbox() {
   const data = await api('/api/activity', 'GET', undefined, '');
-  $('tasks').textContent = data.unread ? 'Inbox (' + data.unread + ')' : 'Inbox';
+  const counts = [data.running && `${data.running} running`, data.unread && `${data.unread} unread`];
+  $('tasks').textContent = ['Inbox', ...counts.filter(Boolean)].join(' · ');
   return data;
 }
 async function inbox() {
@@ -1689,6 +1729,12 @@ async function inbox() {
       await openWorkspace(row.workspace === catalog.cwd ? '' : row.workspace);
       await switchSession(row.id);
     }), ` ${row.project} · ${state}`);
+    if (row.can_mark) item.append(button(row.unread ? 'Mark read' : 'Mark unread', async () => {
+      const place = row.workspace === catalog.cwd ? '' : row.workspace;
+      await api('/api/activity', 'POST', { session: row.id, unread: !row.unread }, place);
+      if (place === workspace && selected === row.id) marked.set(row.id, row.calls);
+      await inbox();
+    }));
     list.append(item);
   }
   panel.replaceChildren(button('Refresh', inbox));

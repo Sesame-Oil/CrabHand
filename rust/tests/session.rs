@@ -204,3 +204,50 @@ fn trace_cli_counts_only_requests_and_checks_trailing_records() {
     assert!(!damaged.status.success());
     assert!(damaged.stdout.is_empty());
 }
+
+#[test]
+fn missing_counters_recover_output_numbers_and_keep_spending_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let s = new_session(home);
+    let dir = s.dir.clone();
+    let mut raw = serde_json::to_value(&s.info).unwrap();
+    raw.as_object_mut().unwrap().remove("calls");
+    raw.as_object_mut().unwrap().remove("usage");
+    s.request_trace(8, &json!({}), "turn").unwrap();
+    drop(s);
+    fs::create_dir_all(dir.join("outputs")).unwrap();
+    fs::write(dir.join("outputs/6-1.txt"), "original").unwrap();
+    session::write_json(&dir.join("session.json"), &raw).unwrap();
+    let s = Session::open(home, session::find(home, home, None).unwrap()).unwrap();
+    assert_eq!(s.info.calls, 8);
+    assert!(s.info.usage.unpriced_calls > 0);
+    drop(s);
+    fs::write(dir.join("outputs/11-2.txt"), "later").unwrap();
+    let s = Session::open(home, session::find(home, home, None).unwrap()).unwrap();
+    assert_eq!(s.info.calls, 11);
+}
+
+#[test]
+fn broken_transcript_reopens_from_valid_backup_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let s = new_session(home);
+    let dir = s.dir.clone();
+    drop(s);
+    fs::write(dir.join("transcript.json"), "{").unwrap();
+    let backup = dir.join("transcript.last_good.json");
+    session::write_json(&backup, &json!([1])).unwrap();
+    let open = || Session::open(home, session::find(home, home, None).unwrap());
+    assert!(open().is_err());
+    let items = vec![json!({"role":"user", "content":"saved"})];
+    session::write_json(&backup, &items).unwrap();
+    let mut recovered = open().unwrap();
+    recovered.reload_items().unwrap();
+    assert_eq!(recovered.items, items);
+    assert!(fs::read_dir(dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("transcript.damaged-")
+    }));
+}

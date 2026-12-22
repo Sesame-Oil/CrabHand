@@ -177,6 +177,9 @@ pub struct RetrySettings {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
+    pub cache_keepalive_s: Option<u64>,
+    pub cache_keepalive_max: Option<u64>,
+    pub instruction_fallbacks: Option<Vec<String>>,
     pub progress_updates: Option<bool>,
     pub status_line: Option<bool>,
     pub max_cost_usd: Option<f64>,
@@ -441,6 +444,25 @@ impl Config {
             .is_some_and(|x| !x.is_finite() || x < 0.0)
         {
             bail!("max_cost_usd must be non-negative and finite");
+        }
+        if self
+            .runtime
+            .cache_keepalive_s
+            .is_some_and(|seconds| seconds >= 300)
+        {
+            bail!("cache_keepalive_s must be less than 300 seconds");
+        }
+        if let Some(names) = &self.runtime.instruction_fallbacks {
+            for name in names {
+                if name.trim().is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains(['/', '\\', ':'])
+                    || name.chars().any(char::is_control)
+                {
+                    bail!("instruction_fallbacks must contain plain filenames");
+                }
+            }
         }
         Ok(())
     }

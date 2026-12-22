@@ -82,7 +82,7 @@ fn cached_rate<'a>(cache: &'a Value, model: &str, base: &str) -> Option<&'a Valu
         })
 }
 
-fn rate_cost(rate: &Value, usage: &Total) -> f64 {
+pub(crate) fn rate_cost(rate: &Value, usage: &Total) -> f64 {
     let input = rate["input"].as_f64().unwrap_or_default();
     let regular = usage
         .input_tokens
@@ -127,8 +127,7 @@ impl ReportPrices {
     }
 }
 
-pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
-    let mut current = from_wire(raw);
+pub(crate) fn price(session: &Session, input_tokens: u64) -> Option<Value> {
     let model = &session.config.model;
     let base = base_model(model);
     let price = session
@@ -141,19 +140,18 @@ pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
             let cache: Value =
                 serde_json::from_slice(&fs::read(session.home().join("models.json")).ok()?).ok()?;
             cached_rate(&cache, model, &base).cloned()
-        });
-    let cost = price
-        .as_ref()
-        .map(|price| {
-            let rate = if price["long"].is_object()
-                && current.input_tokens > price["long_above"].as_u64().unwrap_or(272_000)
-            {
-                &price["long"]
-            } else {
-                price
-            };
-            rate_cost(rate, &current)
-        })
+        })?;
+    if price["long"].is_object() && input_tokens > price["long_above"].as_u64().unwrap_or(272_000) {
+        Some(price["long"].clone())
+    } else {
+        Some(price)
+    }
+}
+
+pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
+    let mut current = from_wire(raw);
+    let cost = price(session, current.input_tokens)
+        .map(|rate| rate_cost(&rate, &current))
         .or_else(|| raw["cost_usd"].as_f64().or_else(|| raw["cost"].as_f64()));
     current.cost_usd = cost.unwrap_or_default();
     current.unpriced_calls = u64::from(cost.is_none());

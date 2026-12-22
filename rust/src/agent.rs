@@ -1,6 +1,7 @@
 //! Turn orchestration shared by all front ends. Persistence, provider retries, and tool execution
 //! are separate checkpoints to keep a retry from replaying effects that have already happened.
 
+mod keepalive;
 pub use crate::tool::UserShell;
 use crate::{
     auth::{Kind, Store},
@@ -11,6 +12,7 @@ use crate::{
     tool, usage,
 };
 use anyhow::{Context, Result, bail};
+use keepalive::Keepalive;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
@@ -150,6 +152,15 @@ struct TurnSnapshot {
 }
 
 impl TurnSnapshot {
+    async fn end_turn(&mut self) {
+        // Bash already awaited its baseline before writing. With no Bash there is no
+        // file delta to journal. Join cancellation before releasing the turn lease.
+        if let Some(task) = self.ready.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     async fn wait(&mut self, event: &mut impl FnMut(Value)) {
         if let Some(ready) = &mut self.ready {
             match ready.await {
@@ -321,6 +332,7 @@ impl Agent {
                     self.session.home(),
                     &self.session.info.cwd,
                     cfg.trusted,
+                    cfg.runtime.instruction_fallbacks.as_deref(),
                     &self.session.acp_mcp_names,
                 )?;
                 instructions::prepend(&mut user, &context);
@@ -386,8 +398,9 @@ impl Agent {
             }
             event(item);
         };
+        let mut charges = Vec::new();
         let result = tokio::select! {
-            result = self.turn(&mut relay, &mut snapshot, &mut steering) => result,
+            result = self.turn(&mut relay, &mut snapshot, &mut steering, &mut charges) => result,
             interrupted = cancelled => match interrupted {
                 Ok(()) => {
                     stopped = true;
@@ -396,6 +409,7 @@ impl Agent {
                 Err(error) => Err(error),
             },
         };
+        self.record_refreshes(&mut charges)?;
         if stopped && !partial.trim().is_empty() {
             let text = partial.trim();
             let reply = match cfg.provider {
@@ -413,7 +427,7 @@ impl Agent {
             self.session.items.push(reply);
         }
         steering.close();
-        snapshot.wait(&mut event).await;
+        snapshot.end_turn().await;
         if let Some(snapshot) = snapshot.pending.take() {
             match tokio::time::timeout(
                 Duration::from_secs(40),
@@ -477,11 +491,21 @@ impl Agent {
         result
     }
 
+    fn record_refreshes(&mut self, charges: &mut Vec<Value>) -> Result<()> {
+        for raw in charges.drain(..) {
+            let used = usage::record(&mut self.session, &raw);
+            self.session
+                .trace(&json!({"type":"cache_keepalive", "accounting":used,"time":now()}))?;
+        }
+        Ok(())
+    }
+
     async fn turn(
         &mut self,
         event: &mut impl FnMut(Value),
         snapshot: &mut TurnSnapshot,
         steering: &mut Steering,
+        charges: &mut Vec<Value>,
     ) -> Result<String> {
         let cfg = self.session.config.clone();
         let logs = self.session.dir.join("outputs");
@@ -507,29 +531,30 @@ impl Agent {
             }
             self.session.info.calls += 1;
             let turn = self.session.info.calls;
-            let mut reply = match self.model_call(turn, event, steering, None).await {
-                Ok(reply) => reply,
-                Err(error)
-                    if !compacted_for_overflow
-                        && error
-                            .downcast_ref::<ApiError>()
-                            .is_some_and(ApiError::context_full) =>
-                {
-                    if self.compact(true, event).await? {
-                        compacted_for_overflow = true;
-                        continue;
-                    }
-                    return Err(error);
-                }
-                Err(error) => {
-                    if let Some(api) = error.downcast_ref::<ApiError>() {
-                        if self.recover(api, event)? {
+            let (mut reply, mut keepalive) =
+                match self.model_call(turn, event, steering, None).await {
+                    Ok(reply) => reply,
+                    Err(error)
+                        if !compacted_for_overflow
+                            && error
+                                .downcast_ref::<ApiError>()
+                                .is_some_and(ApiError::context_full) =>
+                    {
+                        if self.compact(true, event).await? {
+                            compacted_for_overflow = true;
                             continue;
                         }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                    Err(error) => {
+                        if let Some(api) = error.downcast_ref::<ApiError>() {
+                            if self.recover(api, event)? {
+                                continue;
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
             compacted_for_overflow = false;
             self.session.transcript_backup = None;
             let used = usage::record(&mut self.session, &reply.usage);
@@ -581,10 +606,22 @@ impl Agent {
                 let path = logs.join(format!("{turn}-{}.txt", index + 1));
                 self.session.info.tool_calls += 1;
                 event(json!({"type":"tool_start", "name":call.name, "args":call.args}));
-                let result = tool::run(call, &self.session, &path, |text| {
-                    event(json!({"type":"tool_output","text":text}))
-                })
-                .await;
+                let result = {
+                    let command = tool::run(call, &self.session, &path, |text| {
+                        event(json!({"type":"tool_output","text":text}))
+                    });
+                    if let Some(plan) = keepalive.as_mut() {
+                        tokio::pin!(command);
+                        tokio::select! {
+                            biased;
+                            result = &mut command => result,
+                            _ = plan.refresh(&self.session, &self.http, charges) => command.await,
+                        }
+                    } else {
+                        command.await
+                    }
+                };
+                self.record_refreshes(charges)?;
                 self.observe_edit("mid-turn", event)?;
                 let output = provider::tool_result(cfg.provider, &call.id, &result);
                 if let Some(previous) = &mut self.session.transcript_backup {
@@ -647,8 +684,12 @@ impl Agent {
             .max_cost_usd
             .filter(|cap| *cap > 0.0)
         {
-            if self.session.info.usage.cost_usd >= cap {
-                return Err(CostLimit(cap).into());
+            let used = &self.session.info.usage;
+            if used.unpriced_calls > 0 {
+                return Err(CostLimit::Unknown.into());
+            }
+            if used.cost_usd >= cap {
+                return Err(CostLimit::Reached(cap).into());
             }
         }
         Ok(())
@@ -778,7 +819,7 @@ impl Agent {
             .model_call(turn, event, &mut steering, Some((&items, cap)))
             .await;
         let reply = match result {
-            Ok(reply)
+            Ok((reply, _))
                 if reply.calls.is_empty() && !reply.incomplete && !reply.text.trim().is_empty() =>
             {
                 reply
@@ -815,7 +856,7 @@ impl Agent {
         event: &mut impl FnMut(Value),
         steering: &mut Steering,
         summary: Option<(&[Value], u64)>,
-    ) -> Result<Reply> {
+    ) -> Result<(Reply, Option<Keepalive>)> {
         let mut cfg = self.session.config.clone();
         if let Some((_, cap)) = summary {
             cfg.max_output_tokens = Some(cap);
@@ -847,6 +888,7 @@ impl Agent {
         let mut usage_retries = 0;
         let mut initial_auth = None;
         loop {
+            self.check_cost()?;
             steering.save(&mut self.session)?;
             let credential = self.store.credential(&cfg, force_refresh).await?;
             force_refresh = false;
@@ -903,6 +945,7 @@ impl Agent {
                     event(delta_event(delta));
                 }
             };
+            let started = tokio::time::Instant::now();
             let transport = if !steering.http_only && steering.rx.is_some() {
                 match provider::ws::send(&cfg, &credential, &body, steering, &mut relay).await {
                     Err(error)
@@ -950,13 +993,21 @@ impl Agent {
                         )?;
                         self.session.save()?;
                     }
-                    return Ok(reply);
+                    let keepalive = if summary.is_none() && !reply.calls.is_empty() {
+                        Keepalive::new(&self.session, body, credential, started, &reply.usage)
+                    } else {
+                        None
+                    };
+                    return Ok((reply, keepalive));
                 }
                 Err(error) => error,
             };
             self.session
                 .trace(&json!({"type":"error", "call":turn, "message":error.to_string()}))?;
             let api = error.downcast_ref::<ApiError>();
+            if api.is_some_and(|e| e.code() == Some("invalid_prompt")) {
+                return Err(error);
+            }
             if !without_stream_options
                 && body.get("stream_options").is_some()
                 && api.is_some_and(|api| {
@@ -1093,10 +1144,16 @@ impl Agent {
 }
 
 #[derive(Debug)]
-struct CostLimit(f64);
+enum CostLimit {
+    Reached(f64),
+    Unknown,
+}
 impl std::fmt::Display for CostLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "max_cost_usd={} reached", self.0)
+        match self {
+            Self::Reached(cap) => write!(f, "max_cost_usd={cap} reached"),
+            Self::Unknown => f.write_str("cannot enforce max_cost_usd: past spending is unknown"),
+        }
     }
 }
 impl std::error::Error for CostLimit {}
@@ -1121,6 +1178,65 @@ mod tests {
         Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
     };
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn text_only_turn_cancels_unneeded_baseline() {
+        let mut snapshot = TurnSnapshot {
+            ready: Some(tokio::spawn(std::future::pending())),
+            pending: None,
+        };
+        tokio::time::timeout(Duration::from_secs(1), snapshot.end_turn())
+            .await
+            .unwrap();
+        assert!(snapshot.ready.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_cost_and_invalid_prompt_do_not_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(0));
+        let router = Router::new().route("/v1/responses", post(|State(count): State<Arc<Mutex<i32>>>| async move {
+            *count.lock().unwrap() += 1;
+            let failure = json!({"type":"response.failed","response":{"error":{"code":"invalid_prompt"}}});
+            ([("content-type", "text/event-stream")], format!("data: {failure}\n\n"))
+        })).with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = Config::new(
+            Settings {
+                api_base: Some(base),
+                snapshots: Some(false),
+                stream: Some(true),
+                ..Default::default()
+            },
+            Settings::default(),
+            false,
+        )
+        .unwrap();
+        let http = Client::builder().no_proxy().build().unwrap();
+        let session = Session::create(home.path(), home.path().into(), config).unwrap();
+        let mut agent = Agent {
+            session,
+            store: Store::new(home.path(), http.clone()),
+            http,
+        };
+        agent.session.info.usage.unpriced_calls = 1;
+        agent.session.config.runtime.max_cost_usd = Some(1.0);
+        assert!(agent.check_cost().unwrap_err().is::<CostLimit>());
+        agent.session.config.runtime.max_cost_usd = None;
+        let err = agent
+            .model_call(1, &mut |_| {}, &mut Steering::default(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref::<ApiError>().unwrap().code(),
+            Some("invalid_prompt")
+        );
+        assert_eq!(*requests.lock().unwrap(), 1);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn plan_limit_polls_then_waits_for_a_reported_reset_without_rerunning_bash() {

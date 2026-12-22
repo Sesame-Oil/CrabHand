@@ -65,6 +65,7 @@ pub(crate) fn context_block(
     home: &Path,
     cwd: &Path,
     trusted: bool,
+    fallbacks: Option<&[String]>,
     editor_servers: &[String],
 ) -> Result<String> {
     let git_root = commands::git_root(cwd);
@@ -79,8 +80,10 @@ pub(crate) fn context_block(
             .ancestors()
             .take_while(|p| p.starts_with(root))
             .collect();
+        let default = [String::from("CLAUDE.md")];
+        let names = fallbacks.unwrap_or(&default);
         for dir in dirs.into_iter().rev() {
-            for name in ["AGENTS.md", "CLAUDE.md"] {
+            for name in std::iter::once("AGENTS.md").chain(names.iter().map(String::as_str)) {
                 if read_section(&mut parts, "project_instructions", &dir.join(name))? {
                     break;
                 }
@@ -132,4 +135,34 @@ pub fn user_text(text: &str) -> &str {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Settings};
+
+    #[test]
+    fn instruction_files_are_ordered_local_and_trusted() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(cwd.join("CLAUDE.md"), "default-note").unwrap();
+        fs::write(cwd.join("CUSTOM.md"), "custom-note").unwrap();
+        let names = ["CUSTOM.md".into(), "CLAUDE.md".into()];
+        let read = |trusted, fallback: Option<&[String]>| {
+            context_block(temp.path(), &cwd, trusted, fallback, &[]).unwrap()
+        };
+        assert!(read(true, None).contains("default-note"));
+        assert!(!read(true, Some(&[])).contains("default-note"));
+        assert!(read(true, Some(&names)).contains("custom-note"));
+        assert!(!read(false, Some(&names)).contains("custom-note"));
+        fs::write(cwd.join("AGENTS.md"), "primary-note").unwrap();
+        assert!(!read(true, Some(&names)).contains("custom-note"));
+        for invalid in ["", "..", "../other", r"..\other", "C:other"] {
+            let settings: Settings =
+                serde_json::from_value(json!({"instruction_fallbacks":[invalid]})).unwrap();
+            assert!(Config::new(settings, Settings::default(), true).is_err());
+        }
+    }
 }

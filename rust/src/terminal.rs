@@ -346,6 +346,7 @@ enum ResumeEdit {
 
 struct Picker {
     everywhere: bool,
+    choose_model_after: bool,
     edit_session: Option<ResumeEdit>,
     loading: Option<Value>,
     model_source: Option<String>,
@@ -361,6 +362,7 @@ impl Picker {
     fn open(kind: PickerKind, choices: Vec<String>, view: &mut View) -> Self {
         let picker = Self {
             everywhere: false,
+            choose_model_after: false,
             edit_session: None,
             loading: None,
             model_source: None,
@@ -385,11 +387,14 @@ impl Picker {
         }
         match self.kind {
             PickerKind::Model if self.loading.is_some() => "Loading models…",
-            PickerKind::Model => "Switch model · Ctrl+R refresh",
+            PickerKind::Model => "Switch model · Ctrl+R refresh · Ctrl+B connections",
             PickerKind::History => "Search input history",
             PickerKind::Conversation => "Find conversation",
             PickerKind::Select("/resume", _) if self.everywhere => {
                 "All folders · Ctrl+A here · Ctrl+R rename · Ctrl+D delete"
+            }
+            PickerKind::Select(_, _) if self.choose_model_after => {
+                "Switch connection, then choose model"
             }
             PickerKind::Select(_, title) => title,
         }
@@ -686,6 +691,7 @@ struct View {
     footer: Footer,
     palette: Palette,
     commands: Vec<(String, String)>,
+    skill_names: Vec<String>,
     lines: VecDeque<Scrollback>,
     pane: scroll::Pane,
     input: Composer,
@@ -725,6 +731,7 @@ impl View {
                 prefs["theme"].as_str(),
                 std::env::var("COLORFGBG").ok().as_deref(),
             ),
+            skill_names: Vec::new(),
             commands: layout::COMMANDS
                 .iter()
                 .map(|&(_, c, d)| (c.into(), d.into()))
@@ -764,6 +771,9 @@ impl View {
         ) {
             let name = format!("/{name}");
             if !view.commands.iter().any(|(known, _)| *known == name) {
+                if command.is_skill() {
+                    view.skill_names.push(name.clone());
+                }
                 view.commands.push((name, command.description));
             }
         }
@@ -1006,8 +1016,41 @@ impl View {
         self.files = Some(FileMenu { token, choices });
     }
 
+    fn skill_token(&self) -> Option<usize> {
+        let chars = &self.input.chars;
+        let cursor = self.input.cursor;
+        let start = chars[..cursor].iter().rposition(|ch| ch.is_whitespace())? + 1;
+        (chars.get(start) == Some(&'/')
+            && cursor > start
+            && !self.skill_names.is_empty()
+            && chars.get(cursor).is_none_or(|ch| ch.is_whitespace()))
+        .then_some(start)
+    }
+
     fn menu(&self) -> Vec<(&str, &str)> {
-        if self.menu_closed || self.modal.is_some() || self.input.cursor != self.input.chars.len() {
+        if self.menu_closed || self.modal.is_some() {
+            return Vec::new();
+        }
+        if let Some(start) = self.skill_token() {
+            let prefix: String = self.input.chars[..start].iter().collect();
+            let (used, prose) = commands::inline_skills(&prefix);
+            if !prose {
+                return Vec::new();
+            }
+            let word: String = self.input.chars[start..self.input.cursor].iter().collect();
+            let query = word.to_ascii_lowercase();
+            return self
+                .commands
+                .iter()
+                .filter(|(name, _)| {
+                    self.skill_names.contains(name)
+                        && name.starts_with(&query)
+                        && !used.iter().any(|used| used == &name[1..])
+                })
+                .map(|(name, description)| (name.as_str(), description.as_str()))
+                .collect();
+        }
+        if self.input.cursor != self.input.chars.len() {
             return Vec::new();
         }
         if let Some(files) = &self.files {
@@ -1688,7 +1731,7 @@ pub async fn run(
         view.start_turn();
         if let Some(agent) = agent.take() {
             crate::interactive::include_images(&agent.session.info.cwd, &initial, &mut images);
-            let prompt = commands::expand(
+            let prompt = commands::expand_prompt(
                 &home,
                 &agent.session.info.cwd,
                 agent.session.config.trusted,
@@ -1847,7 +1890,8 @@ pub async fn run(
                     let mut images = Vec::new();
                     crate::interactive::include_images(&agent.session.info.cwd, &text, &mut images);
                     let prompt = if text.starts_with(char::is_whitespace) { text } else {
-                        commands::expand(&home, &agent.session.info.cwd, agent.session.config.trusted, text.trim())
+                        commands::expand_prompt(&home, &agent.session.info.cwd,
+                            agent.session.config.trusted, text.trim())
                             .unwrap_or_else(|| text.trim().into())
                     };
                     active = Some(begin(agent, Some(prompt), images, tx.clone()));
@@ -1909,6 +1953,23 @@ pub async fn run(
                 let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                 let alt = modifiers.contains(KeyModifiers::ALT);
                 if let Some(search) = &mut picker {
+                    if matches!(search.kind, PickerKind::Model) && ctrl && code == KeyCode::Char('b') {
+                        let Some(current) = agent.as_ref() else {
+                            view.styled("Switch connections after the turn finishes.", Tone::Info);
+                            continue;
+                        };
+                        match command_picker("/connection", current, &mut cache, &mut view) {
+                            Ok(Some(mut next)) => {
+                                next.draft = std::mem::take(&mut search.draft);
+                                next.choose_model_after = true;
+                                next.update(&mut view);
+                                picker = Some(next);
+                            }
+                            Ok(None) => (),
+                            Err(error) => view.add(&error.to_string()),
+                        }
+                        continue;
+                    }
                     if matches!(search.kind, PickerKind::Model) && ctrl && code == KeyCode::Char('r') {
                         let cfg = active.as_ref().map(|job| &job.config)
                             .unwrap_or_else(|| &agent.as_ref().unwrap().session.config);
@@ -1995,6 +2056,9 @@ pub async fn run(
                                     view.switch_session(current);
                                 }
                                 refresh_view(&mut view, current);
+                                if response.is_ok() && search.choose_model_after {
+                                    picker = Some(cache.picker(&current.session.config, &mut view));
+                                }
                                 let message = response.unwrap_or_else(|error| Some(error.to_string()));
                                 if let Some(message) = message { view.styled(&message, Tone::Info); }
                             }
@@ -2049,7 +2113,8 @@ pub async fn run(
                         KeyCode::Tab | KeyCode::Enter if !ctrl && !alt && !modifiers.contains(KeyModifiers::SHIFT) => {
                             let menu = view.menu();
                             let chosen = menu[view.menu_index.min(menu.len() - 1)].0.to_owned();
-                            if let Some((start, _)) = view.file_token() {
+                            if let Some(start) = view.skill_token()
+                                .or_else(|| view.file_token().map(|(start, _)| start)) {
                                 view.input.remove(start, view.input.cursor);
                                 view.input.insert(chosen.chars().chain([' ']));
                                 view.menu_closed = true;
@@ -2495,7 +2560,8 @@ pub async fn run(
                                 }
                                 let typed = if text.is_empty() { "(see the image)" } else { text };
                                 let expanded = if literal { None } else {
-                                    commands::expand(&home, &current.session.info.cwd, current.session.config.trusted, typed)
+                                    commands::expand_prompt(&home, &current.session.info.cwd,
+                                        current.session.config.trusted, typed)
                                 };
                                 if !literal && expanded.is_none() && slash_name(typed).is_some() {
                                     view.styled(&format!("No command {command}. /help lists them; a space first sends it to the model."), Tone::Info);
@@ -2884,6 +2950,25 @@ mod tests {
         assert_eq!(key, freehand_rs::connections::identity(cfg));
         assert_eq!(choices.unwrap(), ["remote"]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_completion_only_offers_unused_skills_in_prose() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let skill = temp.path().join("skills/recheck");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "Review changes").unwrap();
+        let mut view = View::new(&agent);
+        view.input.set("check /re");
+        assert_eq!(
+            view.menu().iter().map(|row| row.0).collect::<Vec<_>>(),
+            ["/recheck"]
+        );
+        view.input.set("/recheck and /re");
+        assert!(view.menu().is_empty());
+        view.input.set("example `code /re");
+        assert!(view.menu().is_empty());
     }
 
     #[tokio::test]

@@ -2343,7 +2343,8 @@ async fn browser_projects_have_independent_drafts_git_and_terminal_output() {
     assert_eq!(op("remove", folder_id).send().await.unwrap().status(), 200);
     assert!(!folder.exists());
 
-    let command = "echo $((9+7)); exit";
+    // The PTY may echo the command before the first shell prompt appears.
+    let command = "echo; echo $((9+7)); exit";
     assert_eq!(
         send(
             "workbench/scripts",

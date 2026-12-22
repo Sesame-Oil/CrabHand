@@ -7,7 +7,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -87,6 +87,7 @@ pub struct Info {
     pub created: f64,
     pub updated: f64,
     pub status: String,
+    #[serde(default)]
     pub calls: usize,
     #[serde(default)]
     pub tool_calls: usize,
@@ -354,10 +355,20 @@ impl Session {
             Err(error) if error.kind() == ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
-        let info: Info = serde_json::from_slice(&fs::read(dir.join("session.json"))?)?;
+        let raw: Value = serde_json::from_slice(&fs::read(dir.join("session.json"))?)?;
+        let missing_calls = raw.get("calls").is_none();
+        let missing_cost = !raw["usage"]["cost_usd"].is_number();
+        let mut info: Info = serde_json::from_value(raw)?;
         let config = read_config(home, &selected)?;
         let prompt = fs::read_to_string(dir.join("prompt.md"))?;
-        let items = read_items(&dir)?;
+        let items = open_items(&dir)?;
+        if missing_calls {
+            info.calls = recover_calls(&dir)?.max(info.usage.calls.try_into()?);
+        }
+        if missing_cost && (info.calls > 0 || items.iter().any(|item| item["role"] == "assistant"))
+        {
+            info.usage.unpriced_calls = info.usage.unpriced_calls.max(1);
+        }
         let transcript_backup = if let Some(expected) = &info.transcript_hash {
             let actual = fingerprint(&items)?;
             if *expected != actual {
@@ -748,6 +759,71 @@ pub fn purge_trashed(home: &Path, id: &str) -> Result<()> {
     move_locked(&source, &deleting, lock)?;
     fs::remove_dir_all(deleting)?;
     Ok(())
+}
+
+fn recover_calls(dir: &Path) -> Result<usize> {
+    let mut highest = 0;
+    match fs::read_dir(dir.join("outputs")) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry?.file_name();
+                if let Some((turn, index)) = name
+                    .to_string_lossy()
+                    .strip_suffix(".txt")
+                    .and_then(|s| s.split_once('-'))
+                    && index.parse::<usize>().is_ok()
+                    && let Ok(turn) = turn.parse::<usize>()
+                {
+                    highest = highest.max(turn);
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    #[derive(Deserialize)]
+    struct Record {
+        call: usize,
+    }
+    match File::open(dir.join("trace.jsonl")) {
+        Ok(file) => {
+            for line in BufReader::new(file).split(b'\n') {
+                if let Ok(record) = serde_json::from_slice::<Record>(&line?) {
+                    highest = highest.max(record.call);
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    anyhow::ensure!(highest < usize::MAX, "invalid recovered call number");
+    Ok(highest)
+}
+
+fn open_items(dir: &Path) -> Result<Vec<Value>> {
+    let error = match read_items(dir) {
+        Ok(items) => return Ok(items),
+        Err(e) => e,
+    };
+    let backup = fs::read(dir.join("transcript.last_good.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+        .filter(|items| items.iter().all(Value::is_object));
+    let Some(items) = backup else {
+        return Err(error);
+    };
+    // Preserve the broken edit before restoring the file that subsequent reloads read.
+    let path = dir.join("transcript.json");
+    match fs::read(&path) {
+        Ok(raw) => write_atomic(
+            &dir.join(format!("transcript.damaged-{}.json", Uuid::new_v4())),
+            &raw,
+        )?,
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    write_json(&path, &Transcript { items: &items })?;
+    Ok(items)
 }
 
 pub fn read_items(dir: &Path) -> Result<Vec<Value>> {

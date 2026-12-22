@@ -143,6 +143,18 @@ async fn preview_identifies_only_the_conflicting_file_and_fork_keeps_earlier_che
         fs::read_to_string(cwd.join("b")).unwrap(),
         format!("base\n{middle}person keeps\n")
     );
+    let index = ctx.dir.join("snapshots.json");
+    let retained = fs::read(&index).unwrap();
+    fs::write(&index, "[]").unwrap();
+    assert!(
+        snapshots::put_back(&ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("new snapshots")
+    );
+    assert_eq!(fs::read_to_string(cwd.join("a")).unwrap(), "base\n");
+    fs::write(&index, retained).unwrap();
     snapshots::put_back(&ctx).await.unwrap();
     assert_eq!(
         fs::read_to_string(cwd.join("a")).unwrap(),

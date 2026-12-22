@@ -155,7 +155,19 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   A startup `--model` override or a choice on a different connection does not change this default.
   While a switch is pending, Enter queues a follow-up instead of steering the current response.
   Search by model ID and connection name in the web picker or the terminal. The web picker searches other saved
-  lists without querying their providers. The terminal filters the current connection; use `/connection` to switch.
+  lists without querying their providers. In the idle terminal model picker, `Ctrl+B` opens the connection list.
+  Choosing a connection changes the session immediately, then opens its models. Use `/connection` to switch directly.
+- Insert `/skill-name` while composing a terminal prompt. Tab or Enter completes an inline skill without sending.
+  A skill is expanded once per prompt. Examples inside backticks and fenced code are ignored.
+- In trusted projects, `AGENTS.md` takes priority in each directory. Set `instruction_fallbacks` in `config.json`
+  to an ordered list of plain filenames such as `["CLAUDE.md", "CRABHAND.md"]`, or `[]` to disable fallback.
+  The default is `["CLAUDE.md"]`.
+- Anthropic prompt-cache refresh is **off by default**. Set `"cache_keepalive_s": 240` to allow additional billable
+  zero-output requests while a command runs. `cache_keepalive_max` caps refreshes per model response (0 disables).
+  Refreshes stop on a miss or failure and are skipped without known savings or with a positive `max_cost_usd`.
+  A positive cost limit also stops further model calls when prior spending is unknown.
+- In the browser, Search groups sessions by project and includes matching conversation text. Use Inbox to mark
+  finished sessions read or unread. Push confirms the destination remote and branch before sending one branch.
 - OpenAI Responses WebSocket steering in `--steer --tui` and `--steer web`. Text entered during a turn is sent to
   the current response when supported; a message not accepted by the service is sent in a follow-up call.
   The client falls back to HTTP if WebSocket transport is unavailable.

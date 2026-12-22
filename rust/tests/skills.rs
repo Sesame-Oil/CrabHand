@@ -105,3 +105,24 @@ fn commands_do_not_shadow_session_controls_or_drop_the_end_of_a_file() {
     assert_eq!(text.chars().count(), 95004);
     assert!(text.ends_with(" end"));
 }
+
+#[test]
+fn inline_skills_ignore_code_paths_and_duplicate_names() {
+    use freehand_rs::commands::expand_prompt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    for name in ["docs", "test", "other"] {
+        write(home, &format!("skills/{name}/SKILL.md"), "Instructions");
+    }
+    let text = "/docs use /test, /TEST and /docs. ` /other `\n~~~\n/other\n~~~\n/other/path";
+    let prompt = expand_prompt(home, home, false, text).unwrap();
+    assert_eq!(prompt.matches("`test` skill").count(), 1);
+    assert_eq!(prompt.matches("`docs` skill").count(), 1);
+    assert!(!prompt.contains("`other` skill"));
+    assert!(
+        expand_prompt(home, home, false, "check /docs now")
+            .unwrap()
+            .contains("`docs` skill")
+    );
+    assert!(expand_prompt(home, home, false, "example\n```text\n/docs").is_none());
+}

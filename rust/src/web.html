@@ -23,7 +23,12 @@ article img,#workbench img{display:block;max-width:100%;max-height:30rem;object-
 details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse}th,td{border:1px solid #777;padding:.3rem}
 #workbench{border-top:1px solid #777;margin-top:1rem;padding-top:1rem}
 .terminal{background:#16171a;color:#e7e8eb;font:14px/1.4 monospace;height:min(50vh,34rem);overflow:auto;padding:.7rem;white-space:pre}
-</style><body><main id="app"><header><h1>Freehand Rust</h1>
+#browser{overflow-wrap:anywhere;padding:.5rem;max-height:80vh;overflow:auto}
+#browser input{width:100%;box-sizing:border-box;font:inherit}#browser ul{padding-left:1rem}
+#browser summary{cursor:pointer;padding:.5rem 0}#browser button{max-width:100%;white-space:normal}
+@media(min-width:100rem){#browser{position:fixed;left:1rem;top:1rem;width:16rem;max-height:92vh}}
+</style><body><aside id="browser" aria-label="Browse projects and sessions" hidden></aside>
+<main id="app"><header><h1>Freehand Rust</h1>
 <label>Project <select id="projects"></select></label><button id="open-project" type="button">Open folder</button>
 <button id="no-project" type="button">No project</button>
 <label>Session <select id="sessions"><option value="">New session</option></select></label>

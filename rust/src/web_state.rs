@@ -277,6 +277,10 @@ pub(super) async fn session_action(
 #[derive(Deserialize)]
 pub(super) struct Search {
     #[serde(default)]
+    browse: bool,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
     q: String,
     #[serde(default)]
     trash: bool,
@@ -326,7 +330,7 @@ fn excerpt(item: &Value, query: &str) -> Option<String> {
 
 fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
     let q: String = query.q.trim().to_lowercase().chars().take(200).collect();
-    if !query.trash && q.is_empty() {
+    if !query.trash && !query.browse && q.is_empty() {
         return Ok(json!({"hits":[]}));
     }
     let projects = known_projects(web);
@@ -336,6 +340,7 @@ fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
         session::list(&web.home, None)?
     };
     let mut hits = Vec::new();
+    let mut skip = query.offset;
     for row in rows {
         if query.trash && row.cwd != web.cwd {
             continue;
@@ -361,6 +366,10 @@ fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
                 continue;
             }
         }
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         let path = if row.cwd == web.primary_cwd {
             Path::new("")
         } else {
@@ -370,11 +379,13 @@ fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
             json!({"id":row.id,"title":title,"snippet":snippet,"pinned":row.pinned,
             "archived":row.archived,"project":project.name,"workspace":path}),
         );
-        if hits.len() >= 40 {
+        if hits.len() > 40 {
             break;
         }
     }
-    Ok(json!({"hits":hits}))
+    let more = hits.len() > 40;
+    hits.truncate(40);
+    Ok(json!({"hits":hits,"more":more}))
 }
 
 pub(super) async fn search(
@@ -420,6 +431,7 @@ pub(super) async fn activity(State(web): State<Web>, headers: HeaderMap) -> Resp
         let sessions = session::list(&web.home, None)?;
         let states = web.projects.lock().unwrap();
         let mut unread_count = 0;
+        let mut running_count = 0;
         let mut items = Vec::new();
         for row in sessions.into_iter().filter(|row| !row.archived) {
             let Some(project) = projects.iter().find(|project| project.path == row.cwd) else {
@@ -428,20 +440,24 @@ pub(super) async fn activity(State(web): State<Web>, headers: HeaderMap) -> Resp
             let running = states
                 .get(&row.cwd)
                 .is_some_and(|state| state.job.lock().unwrap().active.contains_key(&row.id));
+            running_count += usize::from(running);
             let unseen = !running && unread(&row, &seen);
             unread_count += usize::from(unseen);
             if items.len() < 100 {
                 items.push(json!({"id":row.id,"title":row.title,"project":project.name,"workspace":project.path,
-                    "updated":row.updated,"status":row.status,"running":running,"unread":unseen}));
+                    "updated":row.updated,"status":row.status,"running":running,"unread":unseen,"calls":row.calls,
+                    "can_mark":!running && finished(&row.status) && row.calls > 0}));
             }
         }
-        Ok(json!({"sessions":items,"unread":unread_count}))
+        Ok(json!({"sessions":items,"unread":unread_count,"running":running_count}))
     })())
 }
 
 #[derive(Deserialize)]
 pub(super) struct ReadSession {
     session: String,
+    #[serde(default)]
+    unread: bool,
 }
 
 pub(super) async fn mark_read(
@@ -462,10 +478,14 @@ pub(super) async fn mark_read(
             if !entry.is_object() {
                 *entry = json!({});
             }
-            entry[&input.session] = json!(selected.calls);
+            if input.unread {
+                entry.as_object_mut().unwrap().remove(&input.session);
+            } else {
+                entry[&input.session] = json!(selected.calls);
+            }
             Ok(())
         })?;
-        Ok(json!({"read":true}))
+        Ok(json!({"read":!input.unread}))
     })())
 }
 
