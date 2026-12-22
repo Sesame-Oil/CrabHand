@@ -329,16 +329,10 @@ impl Store {
             }
         }
         if !paths.is_empty() {
-            self.checked(
-                &[
-                    "add",
-                    "--force",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                Some(&paths),
-            )
-            .await?;
+            // ls-files already resolved ignores and enumerated exact paths. Treating them as
+            // pathspecs makes git add match each file against the entire list again.
+            self.checked(&["update-index", "--add", "-z", "--stdin"], Some(&paths))
+                .await?;
         }
         let tree = String::from_utf8(self.checked(&["write-tree"], None).await?)?
             .trim_end()

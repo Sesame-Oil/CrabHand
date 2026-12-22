@@ -149,3 +149,64 @@ async fn preview_identifies_only_the_conflicting_file_and_fork_keeps_earlier_che
         "person overlaps\n"
     );
 }
+
+#[tokio::test]
+#[ignore = "local timing only: run in release mode without other tests"]
+async fn measure_snapshot_capture() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("repo");
+    fs::create_dir(&cwd).unwrap();
+    let ctx = Session::create(
+        &temp.path().join("state"),
+        cwd.clone(),
+        Config::new(Settings::default(), Settings::default(), false).unwrap(),
+    )
+    .unwrap();
+    for dir in 0..100 {
+        let sub = cwd.join(format!("module-{dir}"));
+        fs::create_dir(&sub).unwrap();
+        for file in 0..100 {
+            fs::write(sub.join(format!("file-{file}")), format!("{dir}/{file}\n")).unwrap();
+        }
+    }
+    drop(Pending::start(&ctx, "warmup").await.unwrap());
+    let mut samples = [0; 5];
+    for ms in &mut samples {
+        let start = std::time::Instant::now();
+        drop(Pending::start(&ctx, "measure").await.unwrap());
+        *ms = start.elapsed().as_millis();
+    }
+    samples.sort_unstable();
+    println!("10,000 files: {} ms", samples[2]);
+}
+
+#[tokio::test]
+async fn capture_preserves_literal_paths_symlinks_and_exclusions() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("repo");
+    fs::create_dir(&cwd).unwrap();
+    let ctx = Session::create(
+        &temp.path().join("state"),
+        cwd.clone(),
+        Config::new(Settings::default(), Settings::default(), false).unwrap(),
+    )
+    .unwrap();
+    fs::write(cwd.join(".gitignore"), "ignored\n").unwrap();
+    let pending = Pending::start(&ctx, "literal names").await.unwrap();
+    for name in ["-dash", "a\nb", ":(glob)*", "spaces [1]", "ignored"] {
+        fs::write(cwd.join(name), "text").unwrap();
+    }
+    fs::write(cwd.join("large"), vec![0; 1_048_577]).unwrap();
+    symlink("ignored", cwd.join("link")).unwrap();
+    let id = pending.finish(&ctx).await.unwrap().unwrap();
+    assert_eq!(
+        snapshots::changed_paths(&ctx, &id).await.unwrap(),
+        ["-dash", ":(glob)*", "a\nb", "link", "spaces [1]"]
+    );
+    snapshots::undo(&ctx).await.unwrap();
+    assert!(!cwd.join("link").is_symlink());
+    assert!(!cwd.join("a\nb").exists());
+    assert!(cwd.join("ignored").exists());
+    assert!(cwd.join("large").exists());
+}

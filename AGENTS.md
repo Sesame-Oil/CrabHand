@@ -54,7 +54,8 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 - Lines are at most 120 characters. Comments say why, not what.
 - Never write credentials, tokens or the contents of `~/.freehand/auth.json` to a log, transcript or test fixture.
 - Do not commit temporary debugging or reproduction artifacts (such as local `reproductions/` scripts or screenshots).
-- After implementing a feature and verifying that its tests pass, commit your changes for that feature.
+- By default, make the requested edits and run the relevant tests. Leave changes unstaged and uncommitted.
+- Do not stage or commit changes unless the user explicitly asks you to.
 - Commit only your own changes; leave unrelated or pre-existing changes untouched unless explicitly asked to
   include them.
-- Do not push or tag unless asked.
+- Do not push or tag unless the user explicitly asks for that action.

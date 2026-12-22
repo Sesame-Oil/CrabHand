@@ -1680,7 +1680,9 @@ pub async fn run(
     }
     let mut agent = Some(agent);
     let mut active: Option<Active> = None;
-    let (tx, mut rx) = mpsc::channel(128);
+    const EVENT_BATCH: usize = 128;
+    let (tx, mut rx) = mpsc::channel(EVENT_BATCH);
+    let mut events = Vec::with_capacity(EVENT_BATCH);
     if let Some(initial) = initial {
         view.user(&initial);
         view.start_turn();
@@ -1730,7 +1732,12 @@ pub async fn run(
         }
         view.draw(&mut screen, &queued)?;
         tokio::select! {
-            event = rx.recv() => { if let Some(event) = event { view.on_event(event); } }
+            // Render just once per burst, without waiting for a full batch or starving input.
+            _ = rx.recv_many(&mut events, EVENT_BATCH) => {
+                for event in events.drain(..) {
+                    view.on_event(event);
+                }
+            }
             suggestion = async {
                 match next.as_mut() {
                     Some(task) => task.await,

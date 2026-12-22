@@ -713,13 +713,15 @@ struct Sse {
 impl Sse {
     // Network reads are not SSE event boundaries, so incomplete frames must carry over to the next read.
     fn push(&mut self, bytes: &[u8], mut event: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        // The retained prefix was already scanned and contains no newline.
+        let offset = self.pending.len();
         self.pending.extend_from_slice(bytes);
         let mut start = 0;
-        while let Some(end) = self.pending[start..]
-            .iter()
-            .position(|b| *b == b'\n')
-            .map(|at| at + start)
-        {
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+            let end = offset + i;
             let line = &self.pending[start..end];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() && !self.data.is_empty() {
@@ -751,9 +753,10 @@ struct Assembly {
 
 fn append(target: &mut Value, delta: &Value) {
     if let Some(delta) = delta.as_str() {
-        let mut value = target.as_str().unwrap_or_default().to_owned();
-        value.push_str(delta);
-        *target = json!(value);
+        match target {
+            Value::String(value) => value.push_str(delta),
+            _ => *target = Value::String(delta.to_owned()),
+        }
     }
 }
 
@@ -1238,4 +1241,58 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
         bail!("provider emitted duplicate tool call IDs");
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn assemble_chat(input: &[u8], chunk_size: usize) -> Value {
+        let mut sse = Sse::default();
+        let mut assembly = Assembly::default();
+        for chunk in input.chunks(chunk_size) {
+            sse.push(chunk, |data| {
+                assembly.event(Provider::OpenaiChat, data, None, &mut |_| {})?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assembly.finish(Provider::OpenaiChat).unwrap()
+    }
+
+    #[test]
+    fn chat_stream_handles_fragmented_lines_and_utf8() {
+        let stream = concat!(
+            ": heartbeat\r\n\r\n",
+            "data: {\"choices\":[\r\ndata: {\"delta\":{\"content\":\"안녕\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for size in 1..=stream.len() {
+            let reply = assemble_chat(stream.as_bytes(), size);
+            assert_eq!(reply["choices"][0]["message"]["content"], "안녕!");
+        }
+    }
+
+    #[test]
+    #[ignore = "local timing only: run in release mode without other tests"]
+    fn measure_stream_assembly() {
+        for (count, bytes) in [(4_096, 8), (65_536, 16), (1, 1_048_576)] {
+            let delta = "x".repeat(bytes);
+            let event = json!({"choices":[{"delta":{"content":delta}}]});
+            let input = format!("data: {event}\n\n").repeat(count) + "data: [DONE]\n\n";
+            let mut samples = [0; 5];
+            for us in &mut samples {
+                let start = std::time::Instant::now();
+                let reply = assemble_chat(input.as_bytes(), 1024);
+                *us = start.elapsed().as_micros();
+                assert_eq!(
+                    reply["choices"][0]["message"]["content"],
+                    delta.repeat(count)
+                );
+            }
+            samples.sort_unstable();
+            println!("{count} events x {bytes} bytes: {} us", samples[2]);
+        }
+    }
 }
