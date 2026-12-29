@@ -18,6 +18,14 @@ use std::{
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Sign in to a remote MCP server with OAuth and PKCE.
+    Login {
+        server: String,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Forget the local OAuth grant for an MCP server.
+    Logout { server: String },
     /// List configured MCP servers.
     List,
     /// Add a server: `add NAME -- COMMAND [ARGS...]` or `add NAME --url URL`.
@@ -186,7 +194,7 @@ async fn connect(
         bail!("persistent MCP stdio servers are only supported on Unix");
     }
     Ok(ClientConnection::Direct(
-        Connection::open(http, spec, deadline)
+        mcp::oauth::open(home, server, http, spec, deadline)
             .await
             .with_context(|| format!("connect to MCP server {server:?}"))?,
     ))
@@ -264,6 +272,14 @@ fn text(result: &Value, home: &Path) -> Result<String> {
 
 pub async fn run(home: &Path, http: Client, action: Option<Action>) -> Result<bool> {
     match action.unwrap_or(Action::List) {
+        Action::Login { server, no_browser } => {
+            mcp::oauth::login(home, &server, &spec(home, &server)?, no_browser).await?;
+            println!("Signed in to {server}.");
+        }
+        Action::Logout { server } => {
+            mcp::oauth::logout(home, &server).await?;
+            println!("Forgot the local sign-in for {server}.");
+        }
         Action::List => {
             let servers = mcp::servers(home)?;
             #[cfg(unix)]
@@ -323,6 +339,7 @@ pub async fn run(home: &Path, http: Client, action: Option<Action>) -> Result<bo
             let previous = spec(home, &server)
                 .ok()
                 .filter(|spec| spec.persistent && spec.url.is_none());
+            mcp::oauth::logout(home, &server).await?;
             mcp::edit(home, &server, None)?;
             #[cfg(unix)]
             if let Some(previous) = previous {

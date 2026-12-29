@@ -18,9 +18,11 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use uuid::Uuid;
 
-const MAX_FILE: u64 = 1024 * 1024;
+const MAX_FILE: u64 = 10 * 1024 * 1024;
+const TURN_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_ENTRIES: usize = 100;
 const EXCLUDES: &str = "node_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\n.mypy_cache/\n.pytest_cache/\n\
-    .ruff_cache/\n.tox/\n.DS_Store\n";
+    .ruff_cache/\n.tox/\n.DS_Store\n*.part\n*.crdownload\n*.download\n";
 const ATTRIBUTES: &str = "* -text -filter -eol -crlf -ident -working-tree-encoding !diff\n";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -298,13 +300,72 @@ impl Store {
         Ok(())
     }
 
-    async fn capture(&self) -> Result<Boundary> {
+    async fn inspect(&self, scope: Option<&BTreeSet<String>>) -> Result<Boundary> {
+        let mut budget = u64::MAX;
+        self.capture(&mut budget, scope).await
+    }
+
+    async fn capture(
+        &self,
+        budget: &mut u64,
+        scope: Option<&BTreeSet<String>>,
+    ) -> Result<Boundary> {
+        // Count only new or dirty files against the shared start/end budget. Git still
+        // checks the contents when rebuilding the index (including racy timestamps).
+        let mut clean = BTreeSet::new();
+        if scope.is_none() {
+            let tracked = self.checked(&["ls-files", "--cached", "-z"], None).await?;
+            clean.extend(tracked.split(|b| *b == 0).map(<[u8]>::to_vec));
+            let dirty = self
+                .checked(&["ls-files", "--modified", "-z"], None)
+                .await?;
+            for path in dirty.split(|b| *b == 0) {
+                clean.remove(path);
+            }
+        }
         self.checked(&["read-tree", "--empty"], None).await?;
-        let all = self
-            .checked(&["ls-files", "--others", "--exclude-standard", "-z"], None)
-            .await?;
-        let mut paths = Vec::new();
         let mut skipped = BTreeSet::new();
+        let list = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let all = if let Some(scope) = scope {
+            let mut candidates = Vec::new();
+            for path in scope {
+                if self.check_paths(std::slice::from_ref(path)).is_err() {
+                    skipped.insert(path.clone());
+                    continue;
+                }
+                match git_path(&self.cwd, Path::new(path))?.symlink_metadata() {
+                    Ok(meta) if meta.is_file() || meta.is_symlink() => {
+                        // A present path omitted by Git is ignored, not missing.
+                        skipped.insert(path.clone());
+                        candidates.push(path.as_str());
+                    }
+                    Ok(_) => {
+                        skipped.insert(path.clone());
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let mut all = Vec::new();
+            for chunk in candidates.chunks(100) {
+                all.extend(
+                    self.checked(&[&list[..], &["--"], chunk].concat(), None)
+                        .await?,
+                );
+            }
+            all
+        } else {
+            // A change to .gitignore must not turn pre-existing files into additions.
+            let ignored = self
+                .checked(&[&list[..], &["--ignored", "--directory"]].concat(), None)
+                .await?;
+            for path in std::str::from_utf8(&ignored)?.split_terminator('\0') {
+                skipped.insert(path.trim_end_matches('/').to_owned());
+            }
+            self.checked(&list, None).await?
+        };
+        let mut paths = Vec::new();
+        let mut bytes = 0;
         for raw in all.split(|b| *b == 0).filter(|path| !path.is_empty()) {
             let path = std::str::from_utf8(raw).context("snapshots require UTF-8 file names")?;
             let relative = Path::new(path);
@@ -322,13 +383,26 @@ impl Store {
                 Err(e) => return Err(e.into()),
             };
             if (meta.is_file() && meta.len() <= MAX_FILE) || meta.is_symlink() {
+                if meta.is_file() && !clean.contains(raw) {
+                    bytes += meta.len();
+                    ensure!(
+                        bytes <= *budget,
+                        "file checkpoint exceeds the 100 MiB change limit"
+                    );
+                }
+                skipped.remove(path);
                 paths.extend(raw);
                 paths.push(0);
             } else {
                 skipped.insert(path.trim_end_matches('/').to_owned());
             }
         }
+        *budget -= bytes;
         if !paths.is_empty() {
+            ensure!(
+                fs2::available_space(&self.git_dir)? >= bytes + TURN_BYTES,
+                "not enough disk space for a file checkpoint"
+            );
             // ls-files already resolved ignores and enumerated exact paths. Treating them as
             // pathspecs makes git add match each file against the entire list again.
             self.checked(&["update-index", "--add", "-z", "--stdin"], Some(&paths))
@@ -456,12 +530,109 @@ fn oid(tree: &str) -> bool {
     matches!(tree.len(), 40 | 64) && tree.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Collect only private tree refs. A fork, a trashed session or a put-back record
+/// can still need trees that disappeared from the originating session's index.
+pub async fn collect_unused(home: &Path, cwd: &Path, dry: bool) -> Result<usize> {
+    let parent = home.join("rust-snapshots").join(store_key(cwd));
+    let git_dir = parent.join("git");
+    if !cwd.is_dir()
+        || !git_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !git_dir.join("HEAD").is_file()
+    {
+        return Ok(0);
+    }
+    let lock = session::private_file(&parent.join("snapshot.lock"), false)?;
+    if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+        return Ok(0);
+    }
+    let store = Store {
+        cwd: cwd.to_owned(),
+        git_dir,
+        storage_in_project: None,
+        _lock: lock,
+    };
+    let refs = store
+        .checked(
+            &["for-each-ref", "--format=%(refname)", "refs/freehand/"],
+            None,
+        )
+        .await?;
+    let mut live = BTreeSet::new();
+    let mut retain = |entry: Entry| {
+        live.insert(entry.before.tree);
+        live.insert(entry.after.tree);
+    };
+    let cutoff = session::now() - 30.0 * 86400.0;
+    for (root, rows) in [
+        ("rust-sessions", session::list(home, Some(cwd))?),
+        ("rust-trash", session::trash_list(home)?),
+    ] {
+        for row in rows.into_iter().filter(|row| row.cwd == cwd) {
+            let dir = home.join(root).join(row.id);
+            let index = dir.join("snapshots.json");
+            let backup = dir.join("files-before-rewind.json");
+            let recovery = dir.join("force-recovery.json");
+            if recovery.try_exists()? {
+                retain(serde_json::from_slice(&fs::read(&recovery)?)?);
+            }
+            if backup.try_exists()? {
+                let saved: RestoreBackup = serde_json::from_slice(&fs::read(&backup)?)?;
+                retain(saved.files);
+                saved.previous_index.into_iter().for_each(&mut retain);
+            }
+            if !index.try_exists()? {
+                continue;
+            }
+            let entries: Vec<Entry> = serde_json::from_slice(&fs::read(&index)?)?;
+            if root == "rust-sessions"
+                && row.updated < cutoff
+                && !entries.is_empty()
+                && entries.iter().all(|e| e.time < cutoff)
+                && !backup.try_exists()?
+                && !recovery.try_exists()?
+                && let Ok(_guard) = session::lock(&dir)
+            {
+                let latest: session::Info =
+                    serde_json::from_slice(&fs::read(dir.join("session.json"))?)?;
+                if latest.updated < cutoff {
+                    if !dry {
+                        fs::remove_file(index)?;
+                    }
+                    continue;
+                }
+            }
+            entries.into_iter().for_each(&mut retain);
+        }
+    }
+    let mut deletes = String::new();
+    for name in std::str::from_utf8(&refs)?.lines() {
+        if let Some(tree) = name.strip_prefix("refs/freehand/")
+            && oid(tree)
+            && !live.contains(tree)
+        {
+            deletes.push_str(&format!("delete {name} {tree}\n"));
+        }
+    }
+    if !dry {
+        if !deletes.is_empty() {
+            store
+                .checked(&["update-ref", "--stdin"], Some(deletes.as_bytes()))
+                .await?;
+        }
+        store
+            .checked(&["gc", "--quiet", "--prune=1.day.ago"], None)
+            .await?;
+    }
+    Ok(deletes.lines().count())
+}
+
 pub struct Pending {
     store: Store,
     time: f64,
     label: String,
     turn: Option<usize>,
     before: Boundary,
+    budget: u64,
 }
 
 impl Pending {
@@ -484,13 +655,15 @@ impl Pending {
         let label = label.chars().take(100).collect();
         Ok(async move {
             store.initialize().await?;
-            let before = store.capture().await?;
+            let mut budget = TURN_BYTES;
+            let before = store.capture(&mut budget, None).await?;
             Ok(Self {
                 store,
                 time,
                 label,
                 turn,
                 before,
+                budget,
             })
         })
     }
@@ -504,7 +677,8 @@ impl Pending {
         session: &Session,
         lease: Option<&TurnLease>,
     ) -> Result<Option<String>> {
-        let after = self.store.capture().await?;
+        let mut budget = self.budget;
+        let after = self.store.capture(&mut budget, None).await?;
         if self.before.tree == after.tree {
             return Ok(None);
         }
@@ -522,6 +696,7 @@ impl Pending {
             after,
             restored: BTreeSet::new(),
         });
+        entries.drain(..entries.len().saturating_sub(MAX_ENTRIES));
         session::write_json(&index(session), &entries)?;
         Ok(Some(id))
     }
@@ -602,7 +777,7 @@ pub async fn working_diff(session: &Session, all: bool, path: &Path) -> Result<S
         .filter(|c| matches!(c, Component::Normal(_)))
         .collect();
     let store = Store::open(session)?;
-    let current = store.capture().await?;
+    let current = store.inspect(None).await?;
     let mut paths = store.changed(&entry.before.tree, &current.tree).await?;
     paths.retain(|path| {
         let relative = Path::new(path);
@@ -678,7 +853,6 @@ pub async fn preview_restore(session: &Session, id: &str) -> Result<Vec<PathPrev
         .position(|entry| entry.id == id)
         .context("no matching turn snapshot")?;
     store.initialize().await?;
-    let current = store.capture().await?;
     let by_turn = {
         let mut by_turn = Vec::new();
         for entry in entries[at..].iter().rev() {
@@ -694,6 +868,8 @@ pub async fn preview_restore(session: &Session, id: &str) -> Result<Vec<PathPrev
         by_turn
     };
     let paths: BTreeSet<_> = by_turn.iter().flat_map(|(_, paths)| paths.iter()).collect();
+    let scope = paths.iter().copied().cloned().collect();
+    let current = store.inspect(Some(&scope)).await?;
     let mut result = Vec::new();
     for path in paths {
         let blocked = store.check_paths(std::slice::from_ref(path)).is_err()
@@ -767,11 +943,17 @@ pub async fn restore_selected(
     let previous_index = fs::read(index(session))?;
     store.initialize().await?;
     // Base the reverse patches on the current workspace so unrelated later edits can survive.
-    let current = store.capture().await?;
+    let mut scope = BTreeSet::new();
+    let mut selections = Vec::new();
+    for entry in &entries[at..] {
+        let paths = store.selected(entry, only).await?;
+        scope.extend(paths.iter().cloned());
+        selections.push(paths);
+    }
+    let current = store.inspect(Some(&scope)).await?;
     let mut changed = false;
     // Undo newest changes first in the private index, then apply a single checked patch to the workspace.
-    for entry in entries[at..].iter_mut().rev() {
-        let paths = store.selected(entry, only).await?;
+    for (entry, paths) in entries[at..].iter_mut().zip(selections).rev() {
         if paths.is_empty() {
             continue;
         }
@@ -783,6 +965,27 @@ pub async fn restore_selected(
                 .any(|skip| Path::new(p).starts_with(skip))),
             "a selected path now contains an excluded file or repository"
         );
+        // A deletion cannot be undone on top of a new occupant, even with --force.
+        for chunk in paths.chunks(100) {
+            let args = [
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--diff-filter=A",
+                "--name-only",
+                "-z",
+                &entry.after.tree,
+                "--",
+            ];
+            let names: Vec<_> = chunk.iter().map(String::as_str).collect();
+            ensure!(
+                store
+                    .checked(&[&args[..], &names].concat(), None)
+                    .await?
+                    .is_empty(),
+                "another file now occupies a deleted path"
+            );
+        }
         let (overwrite, preserve): (Vec<_>, Vec<_>) = paths
             .iter()
             .cloned()

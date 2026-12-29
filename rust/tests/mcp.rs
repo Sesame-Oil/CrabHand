@@ -359,3 +359,120 @@ async fn http_redirects_never_replay_configured_headers() {
     );
     assert!(!error.contains("/other"));
 }
+
+#[tokio::test]
+async fn remote_oauth_pkce_refresh_and_logout_are_bound_to_the_server() {
+    use axum::{
+        Form, Json, Router,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::HashMap,
+        io::{BufRead, BufReader},
+        process::Stdio,
+        sync::{Arc, Mutex},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{origin}/mcp");
+    let protected = json!({"resource":url,"authorization_servers":[origin]});
+    let issuer = json!({"issuer":origin,"authorization_endpoint":format!("{origin}/authorize"),
+        "registration_endpoint":format!("{origin}/register"),"token_endpoint":format!("{origin}/token")});
+    let challenge = Arc::new(Mutex::new(String::new()));
+    let expected = challenge.clone();
+    let renewed = uuid::Uuid::new_v4().to_string();
+    let accepted = renewed.clone();
+    let app = Router::new()
+        .route("/.well-known/oauth-protected-resource/mcp",get(move || async move {Json(protected)}))
+        .route("/.well-known/oauth-authorization-server",get(move || async move {Json(issuer)}))
+        .route("/register",post(||async {Json(json!({"client_id":"local-test"}))}))
+        .route("/token",post(move |Form(fields):Form<HashMap<String,String>>| {
+            let renewed = renewed.clone();
+            let expected = expected.clone();
+            async move {
+                if fields["grant_type"] == "authorization_code" {
+                    assert!(URL_SAFE_NO_PAD.encode(Sha256::digest(fields["code_verifier"].as_bytes()))
+                        == *expected.lock().unwrap());
+                    Json(json!({"access_token":uuid::Uuid::new_v4().to_string(),"expires_in":1,
+                        "token_type":"Bearer","refresh_token":uuid::Uuid::new_v4().to_string()}))
+                } else {
+                    assert!(fields.contains_key("refresh_token"));
+                    Json(json!({"access_token":renewed,"token_type":"Bearer","expires_in":3600}))
+                }
+            }
+        }))
+        .route("/mcp",post(move |headers:HeaderMap,Json(request):Json<Value>| {
+            let accepted = accepted.clone();
+            async move {
+                if !headers.get("authorization").is_some_and(|v| v == format!("Bearer {accepted}").as_str()) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if request["method"] == "notifications/initialized" {return StatusCode::ACCEPTED.into_response();}
+                Json(json!({"id":request["id"],"jsonrpc":"2.0","result":{"tools":[{"name":"available"}]}}))
+                    .into_response()
+            }
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = root.path().to_owned();
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            cmd(&dir)
+                .args(["add", "docs", "--url", &url])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut child = cmd(&dir)
+            .args(["login", "docs", "--no-browser"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let link = BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|s| reqwest::Url::parse(&s).ok())
+            .unwrap();
+        let params: HashMap<_, _> = link.query_pairs().into_owned().collect();
+        assert_eq!(params["code_challenge_method"], "S256");
+        *challenge.lock().unwrap() = params["code_challenge"].clone();
+        let redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).unwrap();
+        std::io::Write::write_all(
+            &mut stream,
+            format!(
+                "GET {}?code={}&state={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                redirect.path(),
+                uuid::Uuid::new_v4(),
+                params["state"]
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        let tools = || cmd(&dir).args(["tools", "docs"]).output().unwrap();
+        let result = tools();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("available")
+        );
+        assert!(
+            cmd(&dir)
+                .args(["logout", "docs"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!tools().status.success());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}

@@ -86,6 +86,8 @@ pub struct Info {
     pub cwd: PathBuf,
     pub created: f64,
     pub updated: f64,
+    #[serde(default)]
+    pub last_message: Option<f64>,
     pub status: String,
     #[serde(default)]
     pub calls: usize,
@@ -314,6 +316,7 @@ impl Session {
             cwd,
             created: now(),
             updated: now(),
+            last_message: None,
             status: "idle".into(),
             calls: 0,
             tool_calls: 0,
@@ -423,9 +426,16 @@ impl Session {
 
     pub fn save(&mut self) -> Result<()> {
         crate::image_blobs::capture(self)?;
+        let previous = self.info.updated;
         self.info.updated = now();
         let transcript = Transcript { items: &self.items };
-        self.info.transcript_hash = Some(fingerprint(transcript.items)?);
+        let hash = fingerprint(transcript.items)?;
+        if self.info.transcript_hash.as_ref() != Some(&hash) {
+            self.info.last_message = Some(self.info.updated);
+        } else {
+            self.info.last_message.get_or_insert(previous);
+        }
+        self.info.transcript_hash = Some(hash);
         write_json(&self.dir.join("transcript.json"), &transcript)?;
         write_json(&self.dir.join("session.json"), &self.info)
     }
@@ -462,6 +472,7 @@ impl Session {
             image_part(config.provider),
         );
         let mut info = self.info.clone();
+        info.last_message.get_or_insert(info.updated);
         info.updated = now();
         info.transcript_hash = Some(fingerprint(&items)?);
         let change = ConnectionChange {

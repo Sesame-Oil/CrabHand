@@ -162,7 +162,10 @@ fn context_errors_are_distinguished_from_rate_limits() {
         retry_after: None,
     };
     assert!(err(400, body.clone()).context_full());
-    assert!(err(413, Value::Null).context_full());
+    assert!(!err(413, Value::Null).context_full());
+    assert!(!err(413, json!({"error":{"message":"Payload too large"}})).context_full());
+    assert!(err(413, body.clone()).context_full());
+    assert!(err(413, json!({"error":"Prompt token limit exceeded"})).context_full());
     assert!(!err(429, body).context_full());
     assert!(!err(400, json!({"error":{"message":"Bad model path"}})).context_full());
 }

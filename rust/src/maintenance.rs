@@ -107,7 +107,7 @@ fn was_modified(path: &Path) -> Option<f64> {
         .map(|age| age.as_secs_f64())
 }
 
-pub fn collect_trash(home: &Path, days: f64, dry: bool) -> Result<()> {
+pub async fn collect_trash(home: &Path, days: f64, dry: bool) -> Result<()> {
     ensure!(
         days.is_finite() && days >= 0.0,
         "--days must be non-negative and finite"
@@ -147,6 +147,17 @@ pub fn collect_trash(home: &Path, days: f64, dry: bool) -> Result<()> {
             continue;
         };
         total += collect_path(&outputs, dry)?;
+    }
+    for cwd in active.iter().map(|row| &row.cwd).collect::<HashSet<_>>() {
+        match freehand_rs::snapshots::collect_unused(home, cwd, dry).await {
+            Ok(0) => (),
+            Ok(n) => println!(
+                "{} {n} unused snapshot refs in {}",
+                if dry { "Would remove" } else { "Removed" },
+                cwd.display()
+            ),
+            Err(e) => eprintln!("Snapshot GC in {}: {e}", cwd.display()),
+        }
     }
     let owners = active
         .into_iter()

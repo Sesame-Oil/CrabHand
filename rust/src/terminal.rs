@@ -350,6 +350,7 @@ struct Picker {
     edit_session: Option<ResumeEdit>,
     loading: Option<Value>,
     model_source: Option<String>,
+    prices: Option<freehand_rs::usage::ReportPrices>,
     kind: PickerKind,
     draft: Composer,
     scroll: usize,
@@ -366,6 +367,7 @@ impl Picker {
             edit_session: None,
             loading: None,
             model_source: None,
+            prices: None,
             kind,
             choices,
             draft: std::mem::take(&mut view.input),
@@ -531,9 +533,13 @@ impl Picker {
                     .iter()
                     .map(|&s| {
                         let id = clean(s).replace(char::is_control, " ");
-                        match &self.model_source {
+                        let label = match &self.model_source {
                             Some(source) => format!("{id} · {source}"),
                             None => id,
+                        };
+                        match self.prices.as_ref().and_then(|prices| prices.label(s)) {
+                            Some(price) => format!("{label} · {price}"),
+                            None => label,
                         }
                     })
                     .collect();
@@ -944,6 +950,9 @@ impl View {
                     self.live.push_str(&clean(text));
                 }
                 self.dirty = true;
+            }
+            Some("question") => {
+                self.add("Question pending · F2 to answer or skip");
             }
             Some("model_call") => {
                 self.live.clear();
@@ -1407,7 +1416,45 @@ fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
         .collect()
 }
 
+fn answer_group(
+    group: &Value,
+    questions: &freehand_rs::questions::Questions,
+    steer: &mpsc::Sender<String>,
+) -> Result<bool> {
+    use crate::terminal_auth::{choose, printable};
+    let id = group["request_id"].as_str().unwrap();
+    let mut answers = Vec::new();
+    for q in group["questions"].as_array().unwrap() {
+        let mut options: Vec<_> = q["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let count = options.len();
+        options.extend(["Type another answer", "Skip group"]);
+        let Some(at) = choose(&printable(q["question"].as_str().unwrap()), &options)? else {
+            return Ok(false);
+        };
+        if at == count + 1 {
+            questions.answer(id, None, steer)?;
+            return Ok(true);
+        }
+        if at == count {
+            let Some(answer) = crate::line("Answer: ")? else {
+                return Ok(false);
+            };
+            answers.push(answer);
+        } else {
+            answers.push(options[at].to_owned());
+        }
+    }
+    questions.answer(id, Some(answers), steer)?;
+    Ok(true)
+}
+
 struct Active {
+    questions: Option<freehand_rs::questions::Questions>,
     dir: PathBuf,
     config: Config,
     pending: Option<Config>,
@@ -1474,7 +1521,10 @@ fn begin(
     let dir = agent.session.dir.clone();
     let config = agent.session.config.clone();
     let live_steering = config.can_steer();
-    let (steer, steering) = Steering::interactive(&agent.session.config);
+    let (steer, mut steering) = Steering::interactive(&agent.session.config);
+    let questions = (settings(agent.session.home())["request_user_input"] != false)
+        .then(freehand_rs::questions::Questions::default);
+    steering.questions = questions.clone();
     let shell = UserShell::new(&agent.session);
     let handle = tokio::spawn(async move {
         let result = agent
@@ -1490,6 +1540,7 @@ fn begin(
         (agent, result)
     });
     Active {
+        questions,
         dir,
         config,
         pending: None,
@@ -1938,6 +1989,19 @@ pub async fn run(
                     _ => continue,
                 };
                 let KeyEvent { code, modifiers, .. } = key;
+                if code == KeyCode::F(2) {
+                    if let Some(job) = &active && let Some(questions) = &job.questions
+                        && let Some(group) = questions.pending() {
+                        let result = screen.with_terminal(|| answer_group(&group, questions, &job.steer));
+                        match result {
+                            Ok(true) => view.add("Question answered or skipped"),
+                            Ok(false) => view.status("F2 to answer"),
+                            Err(e) => view.add(&e.to_string()),
+                        }
+                        view.dirty = true;
+                    } else { view.status("No pending questions"); }
+                    continue;
+                }
                 // Any edit, turn or session switch invalidates an in-flight suggestion.
                 if let Some(pending) = next.take() { pending.abort(); }
                 if let Some(prompt) = view.next_prompt.take() {

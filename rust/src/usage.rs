@@ -107,9 +107,9 @@ impl ReportPrices {
         )
     }
 
-    pub fn apply(&self, model: &str, total: &mut Total) {
+    fn standard(&self, model: &str) -> Option<&Value> {
         let base = base_model(model);
-        let price = PRICING
+        PRICING
             .get(model)
             .or_else(|| PRICING.get(&base))
             .or_else(|| cached_rate(&self.0, model, &base))
@@ -117,8 +117,26 @@ impl ReportPrices {
                 ["input", "output", "cached_input"]
                     .iter()
                     .all(|field| rate[*field].as_f64().is_some())
-            });
-        if let Some(rate) = price {
+            })
+    }
+
+    pub fn label(&self, model: &str) -> Option<String> {
+        let rate = self.standard(model)?;
+        let per_million = |key: &str| {
+            let value = rate[key].as_f64().unwrap_or_default() * 1_000_000.0;
+            let price = format!("{value:.6}");
+            format!("${}", price.trim_end_matches('0').trim_end_matches('.'))
+        };
+        Some(format!(
+            "in {} · cache {} · out {} /1M",
+            per_million("input"),
+            per_million("cached_input"),
+            per_million("output")
+        ))
+    }
+
+    pub fn apply(&self, model: &str, total: &mut Total) {
+        if let Some(rate) = self.standard(model) {
             total.cost_usd = rate_cost(rate, total);
             total.unpriced_calls = 0;
         } else {
@@ -271,4 +289,14 @@ mod tests {
         e.body = json!({"error":{"resets_in_seconds": 604800}});
         assert_eq!(plan(&e, 1000.0, 0.0, 0.0, None), None);
     }
+}
+
+#[test]
+fn picker_prices_use_base_rates_per_million_and_skip_unknowns() {
+    let prices = ReportPrices(Value::Null);
+    assert_eq!(
+        prices.label("gpt-6.2-astra").as_deref(),
+        Some("in $8 · cache $0.4 · out $40 /1M")
+    );
+    assert!(prices.label("unknown-model").is_none());
 }

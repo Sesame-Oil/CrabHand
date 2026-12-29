@@ -1029,7 +1029,7 @@ async fn run(args: Args) -> Result<ExitCode> {
             maintenance::check(&home, cfg, store, http).await?;
         }
         Some(Action::Gc { days, dry_run }) => {
-            maintenance::collect_trash(&home, days, dry_run)?;
+            maintenance::collect_trash(&home, days, dry_run).await?;
         }
         Some(Action::Update { manifest_path }) => {
             let manifest_path = manifest_path

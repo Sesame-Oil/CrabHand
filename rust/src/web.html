@@ -27,13 +27,19 @@ details{margin-block:.7rem}summary{cursor:pointer}table{border-collapse:collapse
 #browser input{width:100%;box-sizing:border-box;font:inherit}#browser ul{padding-left:1rem}
 #browser summary{cursor:pointer;padding:.5rem 0}#browser button{max-width:100%;white-space:normal}
 @media(min-width:100rem){#browser{position:fixed;left:1rem;top:1rem;width:16rem;max-height:92vh}}
+#questions{padding:1rem;border:1px solid #8888;border-radius:.6rem;margin-block:.8rem}
+#questions fieldset{border:0;padding:0;margin:1rem 0}#questions legend{overflow-wrap:anywhere}
+#questions input{font:inherit;box-sizing:border-box;width:100%;padding:.5rem;margin-block:.5rem}
+#questions button[aria-pressed=true]{outline:2px solid #4787ed}
 </style><body><aside id="browser" aria-label="Browse projects and sessions" hidden></aside>
 <main id="app"><header><h1>Freehand Rust</h1>
 <label>Project <select id="projects"></select></label><button id="open-project" type="button">Open folder</button>
+<button id="rename-project" type="button">Rename project</button>
 <button id="no-project" type="button">No project</button>
 <label>Session <select id="sessions"><option value="">New session</option></select></label>
 <small id="session-activity" role="status" hidden></small></header>
 <p><small>Local agent. Commands run with the current user's permissions, not in a sandbox.</small></p>
+<section id="questions" aria-live="polite" hidden></section>
 <form id="run"><div class="buttons"><label for="task">Task</label>
 <button type="button" id="model-picker" title="Switch model">Choose model</button></div>
 <textarea id="task" rows="5"></textarea><div class="buttons">

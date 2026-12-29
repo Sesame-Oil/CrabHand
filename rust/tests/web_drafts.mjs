@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const script = new vm.Script(readFileSync(new URL('../src/web.js', import.meta.url), 'utf8'));
+const script = new vm.Script(['web_locale.js', 'web.js'].map(file =>
+  readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')).join('\n'));
 
 function browser() {
   const elements = new Map();
@@ -212,4 +213,92 @@ test('live images load in order without an empty bubble, even if a preview fails
   assert.equal(item.children.length, 2);
   assert.equal(item.children[1].children[0].textContent, 'Image unavailable');
   assert.equal(item.children[1].children[1].children[0].className, 'zoom-image');
+});
+
+test('session menu reuses unchanged options and shows elapsed turn time', () => {
+  const { run, sandbox } = browser();
+  sandbox.Option = function (text, value) { Object.assign(this, { text, value, dataset: {} }); };
+  run(`sessions.replaceChildren = (...items) => sessions.options = items;
+    rows = [{id:'first', title:'Work'}]; activeSessions = {first:{elapsed_s:63}}; sessionOptions(new Set())`);
+  const item = run('sessions.options[1]');
+  assert.equal(item.text, 'Running 1:03 · Work');
+  assert.equal(run('sessionOptions(new Set()); sessions.options[1]'), item);
+  assert.equal(run('activeSessions = {}; sessionOptions(new Set()); sessions.options[1].text'), 'Work');
+});
+
+test('stream updates reuse one text node and cap the preview', () => {
+  const { run, sandbox } = browser();
+  sandbox.document.createTextNode = () => ({
+    data: '', get length() { return this.data.length; }, appendData(text) { this.data += text; },
+  });
+  run(`live.append = node => live.firstChild = node; appendStream(live, '한글');`);
+  const node = run('live.firstChild');
+  run(`appendStream(live, 'x'.repeat(65000))`);
+  assert.equal(run('live.firstChild'), node);
+  assert.equal(node.length, 64000);
+  assert.ok(node.data.startsWith('한글'));
+});
+
+test('history failure leaves the current session and draft visible', async () => {
+  const { run, sandbox } = browser();
+  sandbox.api = async url => {
+    if (url.startsWith('/api/history')) throw Error('history offline');
+    return { text: 'destination' };
+  };
+  await assert.rejects(run(`switchSession('second')`), /history offline/);
+  assert.equal(run('selected'), 'first');
+  assert.equal(run('task.value'), '내 초안');
+});
+
+test('a background stream is visible when switching to its session', async () => {
+  const { run, sandbox } = browser();
+  sandbox.api = async () => ({ messages: [] });
+  run(`onEvent({sequence:1, type:'text_delta', session:'second', text:'진행 중'})`);
+  await run(`switchSession('second')`);
+  assert.equal(run('live.textContent'), '진행 중');
+  assert.equal(run('live.hidden'), false);
+  run(`onEvent({sequence:2, type:'model_call', session:'second'})`);
+  assert.equal(run('partialReplies.size'), 0);
+});
+
+test('Korean and English switch without changing the composer or user-provided labels', () => {
+  const { run, sandbox } = messageBrowser();
+  const node = { nodeType: 3, data: 'Open folder' };
+  sandbox.document.documentElement = {};
+  sandbox.document.querySelectorAll = () => [{ childNodes: [node] }];
+  sandbox.navigator = { language: 'ko-KR' };
+  run(`localize('auto')`);
+  assert.equal(node.data, '폴더 열기');
+  assert.equal(run(`$('send').textContent`), '실행');
+  assert.equal(run(`literalButton('Settings', () => {}).textContent`), 'Settings');
+  assert.equal(run('task.value'), '내 초안');
+  run(`localize('en')`);
+  assert.equal(node.data, 'Open folder');
+  assert.equal(run(`$('send').textContent`), 'Run');
+});
+
+test('questions have no default answer, keep drafts on polls and submit separately from steering', async () => {
+  const {run, sandbox} = messageBrowser();
+  const requests = [];
+  sandbox.api = async (url, method, data) => { requests.push({url, data}); return {}; };
+  run(`const host = $('questions'); host.append = (...nodes) => host.children.push(...nodes);
+    host.replaceChildren = (...nodes) => host.children = nodes;
+    activeSessions.first = {question:{request_id:'group',wait:true,
+      questions:[{question:'DB?',options:['A','B']},{question:'Language?',options:[]}]}};
+    drawQuestions()`);
+  const [, first, second, submit] = run('host.children');
+  assert.equal(first.children.at(-1).value, '');
+  await submit.onclick();
+  assert.equal(requests.length, 0);
+  await first.children[2].onclick();
+  const input = second.children.at(-1);
+  input.value = '한국어';
+  input.oninput();
+  run('drawQuestions()');
+  assert.equal(run('host.children[1]'), first);
+  await submit.onclick();
+  assert.equal(requests[0].url, '/api/answer');
+  assert.deepEqual([...requests[0].data.answers], ['B', '한국어']);
+  assert.equal(run('task.value'), '내 초안');
+  assert.equal(run('host.hidden'), true);
 });

@@ -176,7 +176,7 @@ conversation as an HTML file named after the session. Use `--line` for the line 
 - ChatGPT sign-in with browser OAuth/PKCE and token refresh, hosted API-key presets, gateways and model catalog sync.
 - Rust session list, continue, retry, rename, fork, Markdown/HTML export and trash recovery. CLI utilities include
   `trace --request/--verify`, `stats --days/--by-model`, `doctor`, `check`, `gc`, and `update`.
-  `gc --dry-run` previews expired Trash, old tool output files and snapshot stores no session still owns.
+  `gc --dry-run` previews expired Trash, old tool output files and unused snapshot refs and stores.
   You can change providers in a Rust session while keeping its messages and tool results.
 - ACP v1 over stdio: create and load sessions, replay archived messages and tool results, send text, images and embedded
   resources, and cancel a running prompt. On Unix, editor-provided stdio and streamable HTTP MCP servers are
@@ -185,6 +185,24 @@ conversation as an HTML file named after the session. Use `--line` for the line 
 - MCP servers from the user's `config.json`: `mcp add`, `list`, `remove`, `tools` and `call`, using stdio or streamable
   HTTP. `mcp add NAME --persistent -- COMMAND [ARGS...]` keeps a Unix stdio server alive across invocations (five
   minutes idle). In `--env` and `--header` values, `${NAME}` expands from the environment at runtime.
+  For remote OAuth servers use `crabhand mcp login NAME` (`--no-browser` prints the link without opening it).
+  `crabhand mcp logout NAME` forgets the local grant; it does not revoke the account at the provider.
+  A Bearer challenge with `resource_metadata` during initialization can start sign-in automatically.
+  Set `FREEHAND_MCP_AUTOLOGIN=0` for unattended jobs. An explicit Authorization header takes precedence.
+  Public clients use PKCE with a loopback callback, dynamic registration or an `oauth` object with `client_id`
+  and optional `scope` in the server entry. Use HTTPS except for loopback tests. Resource metadata must share
+  the MCP origin; authorization and token endpoints must share the issuer origin. Redirects are not followed.
+  Local grants in `$FREEHAND_HOME/mcp-oauth/` are bound to the configured URL and refreshed when supported.
+  A failed renewal requires a fresh login. A `tools/call` is never retried for authentication.
+- Interactive questions are enabled in the browser and full-screen terminal for OpenAI Responses, Chat and
+  Anthropic. Choose **Settings → Proactive questions** or set `"request_user_input": false` in `config.json`
+  to disable the tool on future turns. Press F2 in the terminal or use the browser card to answer or skip.
+  No option is preselected. A group holds one to three questions. The model can continue other work or wait
+  explicitly. Ordinary messages do not release a waiting question. Unanswered requests expire with the turn;
+  partially filled browser answers can be moved to the draft. Headless runs do not expose the tool.
+- **Settings → Language** sets `web_language` to `auto`, `ko` or `en`. Auto uses the browser language.
+  Korean labels cover the main browser controls, settings and question cards. Conversation content, diagnostics,
+  user filenames and terminal output remain unchanged.
 - Personal skills and slash commands under `$FREEHAND_HOME/{skills,commands}`, plus trusted project skills and
   commands. Use `skills` to list them, or enter `/NAME arguments` to expand one. CLI, web and ACP expand slash
   commands as user messages. New sessions announce available skills and MCP names. Project files and skills require
@@ -209,8 +227,11 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   rewind the conversation or change the project's Git index. It refuses to apply if the reverse patch overlaps
   current edits. `snapshots rewind ID` takes back multiple turns; use `--path FILE` to restrict a restore, or
   `--force` to replace selected files while keeping a recovery snapshot. Snapshots exclude ignored files, nested
-  Git repositories, files over 1 MiB, and the Freehand data directory. Captured project contents are kept under
-  `$FREEHAND_HOME/rust-snapshots`.
+  Git repositories, partial downloads, files over 10 MiB, and the Freehand data directory.
+  Each turn has a 100 MiB budget for new or dirty files (the initial scan can count the entire folder).
+  Keep up to 100 checkpoints per session. `gc` expires idle checkpoint indexes after 30 days unless needed
+  for recovery, and compacts shared stores while preserving recent objects for at least a day.
+  Captured project contents are kept under `$FREEHAND_HOME/rust-snapshots`.
   The web rewind panel can take back selected files or conversation turns, including archived turns. Rewinding
   into an archive removes later turns and their summaries from the model context, and returns the selected message
   and its images to the draft. Overlapping edits are marked before restore; force applies only to the selected

@@ -63,6 +63,7 @@ pub struct Steering {
     rx: Option<tokio::sync::mpsc::Receiver<String>>,
     pub(crate) queued: Vec<String>,
     http_only: bool,
+    pub questions: Option<crate::questions::Questions>,
 }
 
 impl Steering {
@@ -556,6 +557,7 @@ impl Agent {
                     }
                 };
             compacted_for_overflow = false;
+            reply.prune_history(&mut self.session.items);
             self.session.transcript_backup = None;
             let used = usage::record(&mut self.session, &reply.usage);
             self.session
@@ -599,6 +601,15 @@ impl Agent {
             // Checkpoint preparation may overlap the model call, but Bash must not write before the baseline is
             // captured.
             for (index, call) in reply.calls.iter().enumerate() {
+                if call.name == crate::questions::NAME
+                    && let Some(questions) = &steering.questions
+                {
+                    let answer = questions.ask(&call.args, event).await;
+                    let output = provider::tool_result(cfg.provider, &call.id, &answer);
+                    self.session.items.push(output);
+                    self.session.save()?;
+                    continue;
+                }
                 if call.name == "bash" {
                     snapshot.wait(event).await;
                 }
@@ -915,6 +926,9 @@ impl Agent {
                 &self.session.info.id,
                 credential.kind == Kind::Chatgpt,
             );
+            if summary.is_none() && steering.questions.is_some() {
+                crate::questions::advertise(cfg.provider, &mut body);
+            }
             if summary.is_some() {
                 if let Some(fields) = body.as_object_mut() {
                     fields.remove("tool_choice");

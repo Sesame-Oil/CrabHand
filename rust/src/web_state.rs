@@ -333,7 +333,10 @@ fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
     if !query.trash && !query.browse && q.is_empty() {
         return Ok(json!({"hits":[]}));
     }
-    let projects = known_projects(web);
+    let projects: std::collections::HashMap<_, _> = known_projects(web)
+        .into_iter()
+        .map(|row| (row.path, (row.name.to_lowercase(), row.name)))
+        .collect();
     let rows = if query.trash {
         session::trash_list(&web.home)?
     } else {
@@ -345,14 +348,15 @@ fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
         if query.trash && row.cwd != web.cwd {
             continue;
         }
-        let Some(project) = projects.iter().find(|project| project.path == row.cwd) else {
+        let Some((lower_name, project)) = projects.get(&row.cwd) else {
             continue;
         };
         let title = row.title.as_deref().unwrap_or_default();
         let mut snippet = None;
-        if !title.to_lowercase().contains(&q)
+        if !q.is_empty()
+            && !title.to_lowercase().contains(&q)
             && !row.id.contains(&q)
-            && !project.name.to_lowercase().contains(&q)
+            && !lower_name.contains(&q)
         {
             if query.trash {
                 continue;
@@ -377,7 +381,7 @@ fn search_projects(web: &Web, query: Search) -> anyhow::Result<Value> {
         };
         hits.push(
             json!({"id":row.id,"title":title,"snippet":snippet,"pinned":row.pinned,
-            "archived":row.archived,"project":project.name,"workspace":path}),
+            "archived":row.archived,"project":project,"workspace":path}),
         );
         if hits.len() > 40 {
             break;
@@ -687,6 +691,8 @@ const INTERFACE_SETTINGS: &[&str] = &[
 ];
 
 const SETTINGS: &[&str] = &[
+    "request_user_input",
+    "web_language",
     "show_thinking",
     "notify",
     "progress_updates",
@@ -1103,6 +1109,7 @@ fn valid_script(item: &ProjectScript) -> bool {
 
 #[derive(Deserialize)]
 pub(super) struct ProjectInput {
+    name: Option<String>,
     action: String,
     path: Option<PathBuf>,
     branch: Option<String>,
@@ -1114,7 +1121,7 @@ pub(super) struct ProjectInput {
 async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
     let mut standalone = false;
     let path = match input.action.as_str() {
-        "open" | "hide" => {
+        "open" | "hide" | "rename" => {
             let path = input
                 .path
                 .ok_or_else(|| anyhow::anyhow!("choose a project folder"))?
@@ -1184,6 +1191,13 @@ async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
             .cloned()
             .and_then(|rows| serde_json::from_value(rows).ok())
             .unwrap_or_default();
+        if input.action == "rename" {
+            anyhow::ensure!(
+                path == web.primary_cwd
+                    || rows.iter().any(|row| row.path == path && !row.standalone),
+                "choose an open project"
+            );
+        }
         if matches!(input.action.as_str(), "hide" | "remove-worktree") {
             rows.retain(|row| row.path != path);
         } else if !rows.iter().any(|row| row.path == path) {
@@ -1199,6 +1213,18 @@ async fn edit(web: &Web, input: ProjectInput) -> anyhow::Result<Value> {
                 path: path.clone(),
                 standalone,
             });
+        }
+        if input.action == "rename" {
+            let name = input.name.as_deref().unwrap_or_default().trim();
+            anyhow::ensure!(
+                !name.is_empty() && name.chars().count() <= 100 && !name.contains(char::is_control),
+                "choose a project name of 1–100 characters"
+            );
+            let row = rows
+                .iter_mut()
+                .find(|row| row.path == path)
+                .context("unknown project")?;
+            row.name = name.to_owned();
         }
         document.insert("rust_web_projects".into(), serde_json::to_value(rows)?);
         Ok(())
@@ -1454,6 +1480,7 @@ pub(super) async fn set_setting(
             }
             "show_thinking" => matches!(value.as_str(), Some("titles" | "full" | "off")),
             "notify" => matches!(value.as_str(), Some("bell" | "system" | "off")),
+            "web_language" => matches!(value.as_str(), Some("auto" | "en" | "ko")),
             "web_theme" => matches!(value.as_str(), Some("dark" | "light" | "system")),
             "reasoning_effort" => matches!(
                 value.as_str(),

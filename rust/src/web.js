@@ -36,12 +36,14 @@ let draftTimer;
 let writeDraft = Promise.resolve();
 let toolOutput;
 let rows = [];
+let sessionMenuKey;
 let workspace = '';
 let switchingProject = false;
 let sending = false;
 let returningDraft = false;
 let returnTried = null;
 let deferredEvents = [];
+const partialReplies = new Map();
 let suggestionEnabled = false;
 let titleEnabled = false;
 let completionVersion = 0;
@@ -65,6 +67,9 @@ async function api(path, method = 'GET', data, place) {
   return value;
 }
 function button(name, action) {
+  return literalButton(tr(name), action);
+}
+function literalButton(name, action) {
   const item = document.createElement('button');
   item.type = 'button';
   item.textContent = name;
@@ -109,7 +114,7 @@ function controls() {
   sessions.disabled = $('projects').disabled = locked || !!pendingFiles;
   const pending = activeSessions[selected]?.pending_model;
   $('send').disabled = !enabled || (busy && !pending && (!steerable || pictures.length > 0));
-  $('send').textContent = pending ? 'Queue for next turn' : busy ? 'Send steering message' : 'Run';
+  $('send').textContent = tr(pending ? 'Queue for next turn' : busy ? 'Send steering message' : 'Run');
   $('queue').hidden = !busy || !!pending;
   $('queue').disabled = !enabled;
   $('stop').disabled = !busy;
@@ -194,7 +199,7 @@ function pictureUrl(data) {
 function renderAttachments() {
   attachmentList.replaceChildren(...pictures.flatMap((file, i) => {
     const label = attachmentLabel(file);
-    const preview = button(label, () => openImage(pictureUrl(file.data), file.name));
+    const preview = literalButton(label, () => openImage(pictureUrl(file.data), file.name));
     preview.title = 'Preview image';
     const remove = button('Remove', () => {
       if (draftLocked()) return;
@@ -337,19 +342,23 @@ async function switchSession(id, save = true, place = workspace) {
     // Keep the old draft and its destination together until both sides of the handoff succeed.
     if (save) await remember(draftData());
     const data = await api('/api/draft?session=' + pathQuery(id), 'GET', undefined, place);
+    const history = id ? await api('/api/history?session=' + pathQuery(id), 'GET', undefined, place) : null;
     const backup = sessionStorage.getItem(draftBackupKey(id, place));
     if (backup) Object.assign(data, JSON.parse(backup));
     if (workspace !== place) {
       workspace = place;
       activeSessions = {};
+      partialReplies.clear();
       $('session-activity').hidden = true;
       sessions.title = '';
+      sessionMenuKey = undefined;
       after = 0;
       panel.hidden = true;
-      sessions.replaceChildren(new Option('New session', ''));
+      sessions.replaceChildren(new Option(tr('New session'), ''));
     }
     if (selected !== id) marked.delete(selected);
     selected = id;
+    drawQuestions();
     refreshModel();
     waitUntil = 0;
     queueList.replaceChildren();
@@ -363,8 +372,12 @@ async function switchSession(id, save = true, place = workspace) {
     live.hidden = true;
     toolOutput = null;
     if (id) {
-      const history = await api('/api/history?session=' + pathQuery(id));
       renderHistory(history.messages, log);
+      const partial = partialReplies.get(id);
+      if (partial) {
+        live.textContent = partial;
+        live.hidden = false;
+      }
     }
   } finally {
     sessions.value = selected;
@@ -374,6 +387,12 @@ async function switchSession(id, save = true, place = workspace) {
   }
 }
 sessions.onchange = () => switchSession(sessions.value).catch(e => { status.textContent = e.message; });
+function appendStream(node, text) {
+  // Avoid joining all the preceding text nodes for each incoming token.
+  if (!node.firstChild) node.append(document.createTextNode(''));
+  const tail = node.firstChild;
+  if (tail.length < 64000) tail.appendData(text.slice(0, 64000 - tail.length));
+}
 function onEvent(e) {
   if (e.sequence <= after) return;
   if (sending && !selected) {
@@ -394,7 +413,20 @@ function onEvent(e) {
       new Notification(title, { body, tag: e.session });
     }
   }
-  if (!selected || e.session !== selected || changingSession) return;
+  // Keep the visible conversation live until the destination is ready. A background
+  // response isn't in saved history yet, so retain its bounded preview until it finishes.
+  if (e.type === 'text_delta') {
+    const previous = partialReplies.get(e.session) || '';
+    if (previous.length < 64000) partialReplies.set(e.session, previous + e.text.slice(0, 64000 - previous.length));
+    if (partialReplies.size > 16) partialReplies.delete(partialReplies.keys().next().value);
+  } else if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
+    partialReplies.delete(e.session);
+  }
+  if (e.type === 'question' || e.type === 'answered' || e.type === 'result') {
+    if (activeSessions[e.session]) activeSessions[e.session].question = e.group || null;
+    if (selected === e.session) drawQuestions();
+  }
+  if (!selected || e.session !== selected) return;
   if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
     waitUntil = 0;
     live.textContent = '';
@@ -406,12 +438,12 @@ function onEvent(e) {
       reasoningBlock = pre('');
       log.append(reasoningBlock);
     }
-    if (reasoningBlock.textContent.length < 64000) reasoningBlock.append(e.text);
+    appendStream(reasoningBlock, e.text);
   }
   if (e.type === 'user') appendEntry(sentMessage(e));
   if (e.type === 'text_delta') {
     live.hidden = false;
-    if (live.textContent.length < 64000) live.append(e.text);
+    appendStream(live, e.text);
   }
   if (e.type === 'text') add(e.text, true);
   if (e.type === 'tool_start') {
@@ -422,7 +454,7 @@ function onEvent(e) {
     step.append(title, toolOutput);
     log.append(step);
   }
-  if (e.type === 'tool_output' && toolOutput && toolOutput.textContent.length < 64000) toolOutput.append(e.text);
+  if (e.type === 'tool_output' && toolOutput) appendStream(toolOutput, e.text);
   if (e.type === 'tool_end' && toolOutput) {
     toolOutput.textContent = e.result;
     if (!/\[exit 0(?: · \d+\.\d+s)?\]$/.test(e.result)) toolOutput.parentElement.open = true;
@@ -459,21 +491,93 @@ async function returnQueuedDraft() {
     controls();
   }
 }
+const questionDrafts = new Map();
+let displayedGroup;
+function drawQuestions(force = false) {
+  const host = $('questions');
+  const session = selected, place = workspace;
+  const group = activeSessions[session]?.question;
+  const key = JSON.stringify([place, session]);
+  let draft = questionDrafts.get(key);
+  if (group && group.request_id !== draft?.group.request_id) {
+    draft = { group, answers: group.questions.map(() => '') };
+    questionDrafts.set(key, draft);
+  }
+  if (!group && !draft?.answers.some(Boolean)) {
+    host.hidden = true;
+    host.replaceChildren();
+    displayedGroup = null;
+    questionDrafts.delete(key);
+    return;
+  }
+  const identity = JSON.stringify([key, draft.group.request_id, group?.wait ?? 'ended']);
+  if (!force && displayedGroup === identity) return;
+  displayedGroup = identity;
+  host.hidden = false;
+  host.replaceChildren(tr(group?.wait ? 'Waiting for your answer' : 'Answer questions'));
+  draft.group.questions.forEach(({ question, options }, i) => {
+    const fieldset = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = question;
+    const input = document.createElement('input');
+    input.placeholder = tr('Your answer');
+    input.value = draft.answers[i];
+    const choices = options.map(option => {
+      const choice = button('', () => { input.value = option; input.oninput(); });
+      choice.textContent = option;
+      return choice;
+    });
+    input.oninput = () => {
+      draft.answers[i] = input.value;
+      choices.forEach((choice, n) => choice.setAttribute('aria-pressed', String(input.value === options[n])));
+    };
+    input.oninput();
+    fieldset.append(legend, ...choices, input);
+    host.append(fieldset);
+  });
+  const send = async skip => {
+    if (session !== selected || workspace !== place || draft.sending || questionDrafts.get(key) !== draft) return;
+    if (!skip && draft.answers.some(a => !a.trim())) throw Error(tr('Choose or type an answer for every question'));
+    draft.sending = true;
+    try {
+      if (group) {
+        await api('/api/answer', 'POST', {session, request_id: group.request_id, answers: draft.answers, skip}, place);
+      } else if (!skip) {
+        mergeDraft(draft.group.questions.map((q, i) => q.question + '\n' + draft.answers[i]).join('\n\n'), []);
+      }
+      if (questionDrafts.get(key) === draft) questionDrafts.delete(key);
+      if (place === workspace && activeSessions[session]?.question?.request_id === draft.group.request_id) {
+        activeSessions[session].question = null;
+      }
+      drawQuestions();
+    } finally { draft.sending = false; }
+  };
+  host.append(button(group ? 'Send answers' : 'Add answers to draft', () => send(false)),
+    button('Skip group', () => send(true)));
+}
 function sessionOptions(unread) {
   const activity = $('session-activity');
   const running = Object.keys(activeSessions).length;
-  const counts = [running && `${running} running`, unread.size && `${unread.size} unread`];
+  const counts = [running && `${running} ${tr('running')}`, unread.size && `${unread.size} ${tr('unread')}`];
   const summary = counts.filter(Boolean).join(' · ');
   activity.hidden = !summary;
   if (activity.textContent !== summary) activity.textContent = summary;
   sessions.title = summary;
-  const options = [new Option('New session', '')];
-  for (const row of rows) {
-    if (row.archived && row.id !== selected) continue;
-    const state = Object.hasOwn(activeSessions, row.id) ? 'Running · ' : unread.has(row.id) ? 'Unread · ' : '';
-    const prefix = state + (row.pinned ? '★ ' : '');
-    const option = new Option(prefix + (row.title || row.id), row.id);
-    if (row.unfinished) option.dataset.pending = 'yes';
+  const menu = rows.filter(row => !row.archived || row.id === selected).map(row => {
+    const elapsed = activeSessions[row.id]?.elapsed_s;
+    const duration = Number.isFinite(elapsed)
+      ? ` ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}` : '';
+    const state = Object.hasOwn(activeSessions, row.id) ? `${tr('Running')}${duration} · `
+      : unread.has(row.id) ? tr('Unread') + ' · ' : '';
+    return [row.id, state + (row.pinned ? '★ ' : '') + (row.title || row.id), !!row.unfinished];
+  });
+  const key = JSON.stringify([selected, menu]);
+  if (key === sessionMenuKey) return;
+  sessionMenuKey = key;
+  const options = [new Option(tr('New session'), '')];
+  for (const [id, label, pending] of menu) {
+    const option = new Option(label, id);
+    if (pending) option.dataset.pending = 'yes';
     options.push(option);
   }
   sessions.replaceChildren(...options);
@@ -487,9 +591,11 @@ async function poll() {
     if (place !== workspace) return;
     document.body.dataset.ready = 'true';
     activeSessions = next.active_sessions || {};
-    rows = next.sessions.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+    rows = next.sessions.sort((a, b) => Number(b.pinned) - Number(a.pinned)
+      || (b.last_message ?? b.updated) - (a.last_message ?? a.updated));
     const unread = new Set(next.unread_sessions || []);
     sessionOptions(unread);
+    drawQuestions();
     for (const e of next.events) onEvent(e);
     const queued = (next.queued || []).filter(row => row.session === selected);
     queueList.replaceChildren(...queued.map(row => button('Remove queued: ' + (row.text.slice(0, 48) || 'Image'), async () => {
@@ -514,7 +620,7 @@ async function poll() {
         .then(refreshInbox).catch(() => marked.delete(row.id));
     }
     status.textContent = waitUntil ? 'Retry in ' + Math.max(0, Math.ceil(waitUntil - Date.now() / 1000)) + 's'
-      : busy ? 'Running…' : 'Ready';
+      : busy ? tr('Running…') : tr('Ready');
     const pendingModel = activeSessions[selected]?.pending_model;
     if (pendingModel) status.textContent += ' · Next turn: ' + pendingModel;
   } catch (e) { status.textContent = e.message; }
@@ -755,7 +861,7 @@ async function search(trash) {
   if (!trash) { panel.hidden = true; browser.hidden = false; }
   const input = document.createElement('input');
   input.type = 'search';
-  input.placeholder = trash ? 'Find deleted sessions' : 'Projects, sessions and conversations';
+  input.placeholder = tr(trash ? 'Find deleted sessions' : 'Projects, sessions and conversations');
   input.setAttribute('aria-label', input.placeholder);
   const results = document.createElement('section');
   host.replaceChildren(button('Close', () => { host.hidden = true; }), input, results);
@@ -786,7 +892,7 @@ async function search(trash) {
     for (const row of data.hits) {
       const item = document.createElement('li');
       const label = (row.pinned ? '★ ' : '') + (row.title || row.id) + (row.archived ? ' (archived)' : '');
-      item.append(button(label, async () => {
+      item.append(literalButton(label, async () => {
         if (trash) await sessionAction('restore', { session: row.id });
         else if (row.workspace !== workspace) await openWorkspace(row.workspace);
         if (workspace === row.workspace) await switchSession(row.id);
@@ -806,11 +912,18 @@ async function search(trash) {
         group(project.path === catalog.cwd ? '' : project.path, name);
       }
     }
-    if (!groups.size) results.append('No matches');
+    if (!groups.size) results.append(tr('No matches'));
     if (offset) results.append(button('Previous', () => update(Math.max(0, offset - 40))));
     if (data.more) results.append(button('Next', () => update(offset + data.hits.length)));
   };
-  input.oninput = () => update().catch(e => { status.textContent = e.message; });
+  let timer;
+  input.oninput = () => {
+    changes++;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (input.isConnected) update().catch(e => { status.textContent = e.message; });
+    }, 150);
+  };
   input.focus();
   await update();
 }
@@ -819,7 +932,7 @@ async function manage() {
   const row = rows.find(value => value.id === selected);
   const title = document.createElement('input');
   title.value = row?.title || '';
-  title.placeholder = 'Session title';
+  title.placeholder = tr('Session title');
   panel.replaceChildren(title,
     button('Rename', async () => { await sessionAction('rename', { title: title.value }); }),
     button(row?.pinned ? 'Unpin' : 'Pin', async () => { await sessionAction('pin', { on: !row?.pinned }); }),
@@ -852,7 +965,7 @@ async function rewindPanel() {
     new Option((row.archived ? 'Archived · ' : '') + (row.text || 'Image'), row.turn)));
   const snapshot = document.createElement('select');
   snapshot.setAttribute('aria-label', 'File snapshot');
-  snapshot.replaceChildren(new Option('Select a file snapshot', ''), ...info.snapshots.map(row =>
+  snapshot.replaceChildren(new Option(tr('Select a file snapshot'), ''), ...info.snapshots.map(row =>
     new Option(new Date(row.time * 1000).toLocaleString() + ' · ' + row.label, row.id)));
   const files = document.createElement('div');
   const chosen = new Set();
@@ -882,7 +995,9 @@ async function rewindPanel() {
   turn.onchange = () => {
     const number = Number(turn.value);
     snapshot.value = info.snapshots.find(row => Number.isInteger(row.turn) && row.turn >= number)?.id || '';
-    snapshot.onchange();
+    chosen.clear();
+    files.replaceChildren();
+    if (snapshot.value) files.append(button('Check affected files', loadFiles));
   };
   async function refresh() {
     if (!current()) return;
@@ -968,8 +1083,20 @@ $('projects').onchange = e => openWorkspace(e.target.value).catch(error => { sta
 $('open-project').onclick = async () => {
   try {
     const path = window.freehandDesktop?.pickFolder
-      ? await window.freehandDesktop.pickFolder() : window.prompt('Project folder');
+      ? await window.freehandDesktop.pickFolder() : window.prompt(tr('Project folder'));
     if (path) await openWorkspace((await editProject('open', path)).path);
+  } catch (e) { status.textContent = e.message; }
+};
+$('rename-project').onclick = async () => {
+  try {
+    const available = await projects();
+    const path = workspace || available.cwd;
+    const project = available.projects.find(row => row.path === path);
+    if (!project || project.standalone) throw Error(tr('Choose an open project'));
+    const name = window.prompt(tr('Project display name (folder will not move)'), project.name);
+    if (name === null) return;
+    await api('/api/projects', 'POST', { action: 'rename', path, name }, '');
+    await projects();
   } catch (e) { status.textContent = e.message; }
 };
 $('no-project').onclick = () => editProject('standalone').then(result => openWorkspace(result.path))
@@ -1183,7 +1310,9 @@ async function modelPanel() {
         const filtered = [...new Set(group)].filter(model => model && !seen.has(model)
           && modelMatches(query, model, name)).slice(0, 100);
         if (!filtered.length) continue;
-        const heading = document.createElement('h3'); heading.textContent = title + ' · ' + name; list.append(heading);
+        const heading = document.createElement('h3');
+        heading.textContent = tr(title) + ' · ' + name;
+        list.append(heading);
         for (const model of filtered) {
           seen.add(model);
           const row = document.createElement('div');
@@ -1231,12 +1360,22 @@ async function settings() {
   const choose = (label, key, options, current) => {
     const wrapper = document.createElement('label');
     const select = document.createElement('select');
-    select.replaceChildren(...options.map(value => new Option(value, value)));
+    select.replaceChildren(...options.map(value => new Option(tr(value), value)));
     select.value = current;
     select.onchange = () => set(key, select.value).catch(e => { status.textContent = e.message; });
-    wrapper.append(label + ' ', select, ' ');
+    wrapper.append(tr(label) + ' ', select, ' ');
     panel.append(wrapper);
     return select;
+  };
+  const language = choose('Language', 'web_language', ['auto', 'en', 'ko'], data.web_language || 'auto');
+  [tr('Auto'), 'English', '한국어'].forEach((name, i) => { language.options[i].text = name; });
+  language.onchange = async () => {
+    try {
+      await set('web_language', language.value);
+      localize(language.value);
+      drawQuestions(true);
+      await settings();
+    } catch (e) { status.textContent = e.message; }
   };
   const appearances = choose('Theme', 'web_theme', ['system', 'light', 'dark'], data.web_theme || 'system');
   appearances.addEventListener('change', () => theme(appearances.value));
@@ -1258,6 +1397,7 @@ async function settings() {
   const effort = choose('Effort', 'reasoning_effort', data.efforts, data.reasoning_effort);
   effort.disabled = data.efforts.length === 0;
   for (const [label, key, fallback] of [
+    ['Proactive questions', 'request_user_input', true],
     ['Progress updates', 'progress_updates', true], ['Auto resume after plan limit', 'auto_resume_usage_limit', true],
     ['File snapshots', 'snapshots', true], ['Next question (one additional model request)', 'next_question', false],
     ['Automatic session titles (one additional model request)', 'session_titles', false],
@@ -1271,12 +1411,12 @@ async function settings() {
         if (key === 'session_titles') titleEnabled = input.checked;
         if (key === 'next_question') suggestionEnabled = input.checked;
       }).catch(e => { status.textContent = e.message; });
-    wrapper.append(input, label + ' ');
+    wrapper.append(input, tr(label) + ' ');
     panel.append(wrapper);
   }
   const model = document.createElement('input');
   model.value = data.model || '';
-  model.placeholder = 'Model ID';
+  model.placeholder = tr('Model ID');
   model.setAttribute('list', 'available-models');
   const matches = document.createElement('datalist');
   matches.id = 'available-models';
@@ -1305,7 +1445,7 @@ function field(label, value = '', type = 'text') {
   const input = document.createElement('input');
   input.type = type;
   input.value = value;
-  wrap.append(label + ' ', input);
+  wrap.append(tr(label) + ' ', input);
   return { wrap, input };
 }
 async function connectionsPanel(pick) {
@@ -1313,7 +1453,7 @@ async function connectionsPanel(pick) {
   const picker = document.createElement('select');
   picker.replaceChildren(...data.connections.map(row => new Option(
     row.name + (row.id === data.active ? ' · Default' : ''), row.id
-  )), new Option('New connection', ''));
+  )), new Option(tr('New connection'), ''));
   picker.value = pick ?? data.active;
   picker.onchange = () => connectionsPanel(picker.value).catch(e => { status.textContent = e.message; });
   const stored = data.connections.find(row => row.id === picker.value);
@@ -1388,7 +1528,7 @@ async function toolsPanel() {
   const action = (action, name, fields = {}) => api('/api/tools', 'POST', { action, name, ...fields });
   for (const row of reply.servers) {
     const item = document.createElement('li');
-    item.append(button(row.name, async () => {
+    item.append(literalButton(row.name, async () => {
       const result = await api('/api/tools?server=' + pathQuery(row.name));
       item.append(pre(result.tools.map(tool => tool.name + ' · ' + (tool.description || '')).join('\n')));
     }), button('Remove', async () => {
@@ -1677,7 +1817,7 @@ function previewActions(path) {
 function findInConversation(direction = 1) {
   const matches = [...log.children].filter(node => findText && node.textContent.toLowerCase().includes(findText));
   log.querySelector('[data-found]')?.removeAttribute('data-found');
-  if (!matches.length) return 'No matches';
+  if (!matches.length) return tr('No matches');
   findIndex = (findIndex + direction + matches.length) % matches.length;
   const chosen = matches[findIndex];
   chosen.dataset.found = '';
@@ -1725,7 +1865,7 @@ async function inbox() {
   for (const row of data.sessions) {
     const item = document.createElement('li');
     const state = row.running ? 'Running' : row.unread ? 'Unread' : row.status.replaceAll('_', ' ');
-    item.append(button(row.title || row.id, async () => {
+    item.append(literalButton(row.title || row.id, async () => {
       await openWorkspace(row.workspace === catalog.cwd ? '' : row.workspace);
       await switchSession(row.id);
     }), ` ${row.project} · ${state}`);
@@ -1917,7 +2057,7 @@ async function workbench(action, path = '') {
       const picked = new Set();
       const addEntry = (name, select) => {
         const row = document.createElement('li');
-        row.append(button(name, select));
+        row.append(literalButton(name, select));
         entries.append(row);
       };
       if (path) addEntry('Parent folder', () => workbench('files', path.split(/[\\/]/).slice(0, -1).join('/')));
@@ -1989,6 +2129,7 @@ window.freehandDesktop?.onCommand((command, value) => {
   }
 });
 api('/api/settings').then(data => {
+  localize(data.web_language);
   theme(data.web_theme || 'system');
   notifyMode = data.notify || 'bell';
   thinkingMode = data.show_thinking || 'titles';

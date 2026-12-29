@@ -888,3 +888,150 @@ async fn browser_browse_and_manual_unread_round_trip() {
         assert_eq!(activity["sessions"][0]["unread"], unread);
     }
 }
+
+#[tokio::test]
+async fn browser_renames_project_without_moving_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let web = Web::start(root.path());
+    let path = root.path().canonicalize().unwrap();
+    let rename = |name| {
+        web.http
+            .post(format!("{}api/projects", web.url))
+            .json(&json!({"action":"rename","path":path,"name":name}))
+    };
+    reply(rename("   "), 400).await;
+    reply(rename("새 이름"), 200).await;
+    let data = reply(web.get("api/projects"), 200).await;
+    assert_eq!(data["projects"][0]["name"], "새 이름");
+    assert_eq!(data["projects"][0]["path"], json!(path));
+    assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn failed_attachment_save_returns_original_message_once_without_starting_a_model_call() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config::Config::new(Default::default(), Default::default(), false).unwrap();
+    let mut session = Session::create(
+        &root.path().join("home"),
+        root.path().canonicalize().unwrap(),
+        cfg,
+    )
+    .unwrap();
+    let timestamp = session.info.last_message;
+    session.info.status = "done".into();
+    session.save().unwrap();
+    assert_eq!(session.info.last_message, timestamp);
+    let id = session.info.id.clone();
+    std::fs::write(session.dir.join("image-blobs"), "not a directory").unwrap();
+    drop(session);
+    let web = Web::start(root.path());
+    let post =
+        |path: &str, body: Value| web.http.post(format!("{}api/{path}", web.url)).json(&body);
+    reply(post("run", json!({"session":id,"retry":true})), 409).await;
+    let images = json!([{"name":"원본.png","data":"iVBORw0KGgo="}]);
+    reply(
+        post(
+            "run",
+            json!({"session":id,"text":"original","images":images}),
+        ),
+        202,
+    )
+    .await;
+    for _ in 0..100 {
+        let state = reply(web.get("api/status"), 200).await;
+        if state["returned"] == json!([id]) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let recover = || post("queue/return", json!({"session":id,"text":"later"}));
+    let data = reply(recover(), 200).await;
+    assert_eq!(data["draft"]["text"], "original\n\nlater");
+    assert_eq!(data["draft"]["images"], images);
+    assert_eq!(reply(recover(), 200).await["claimed"], 0);
+}
+
+#[tokio::test]
+async fn browser_explicit_answer_releases_question_and_switch_disables_it() {
+    use axum::routing::post;
+    let root = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = Router::new().route("/v1/responses",post(move |Json(body):Json<Value>| {
+        tx.send(body.clone()).unwrap();
+        async move {
+            let ask = body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "request_user_input")
+                && !body["input"].to_string().contains("function_call_output");
+            let output = if ask {
+                json!({"type":"function_call","call_id":"choice","name":"request_user_input",
+                    "arguments":json!({"questions":[{"question":"DB?","options":["Postgres","SQLite"]}],
+                        "wait":true}).to_string()})
+            } else {json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]})};
+            let event = json!({"type":"response.completed","response":{"status":"completed","output":[output]}});
+            ([("content-type","text/event-stream")],format!("data: {event}\n\n"))
+        }
+    }));
+    let base = serve(mock).await;
+    config::edit_document(&root.path().join("home"), |doc| {
+        doc.insert("api_base".into(), json!(format!("{base}/v1")));
+        doc.insert("auth".into(), json!("none"));
+        doc.insert("snapshots".into(), json!(false));
+        Ok(())
+    })
+    .unwrap();
+    let web = Web::start(root.path());
+    let send =
+        |path: &str, body: Value| web.http.post(format!("{}api/{path}", web.url)).json(&body);
+    let first = reply(send("run", json!({"text":"Choose DB"})), 202).await;
+    let id = first["session"].as_str().unwrap();
+    let question = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let state = reply(web.get("api/status"), 200).await;
+            let group = &state["active_sessions"][id]["question"];
+            if group.is_object() {
+                break group.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(question["questions"][0]["question"], "DB?");
+    let answer = |request_id: Value| {
+        send(
+            "answer",
+            json!({"session":id,"request_id":request_id,
+        "answers":["SQLite"],"skip":false}),
+        )
+    };
+    reply(answer(json!("stale")), 409).await;
+    reply(answer(question["request_id"].clone()), 200).await;
+    let _ = rx.recv().await.unwrap();
+    let follow = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        follow["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["type"] == "function_call_output"
+                && v["output"].as_str().unwrap().contains("SQLite"))
+    );
+    for (key, value) in [
+        ("request_user_input", json!(false)),
+        ("web_language", json!("ko")),
+    ] {
+        reply(send("settings", json!({"key":key,"value":value})), 200).await;
+    }
+    assert_eq!(
+        reply(web.get("api/settings"), 200).await["web_language"],
+        "ko"
+    );
+    reply(send("run", json!({"text":"no questions"})), 202).await;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next["tools"].as_array().unwrap().len(), 1);
+}

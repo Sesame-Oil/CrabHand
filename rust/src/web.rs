@@ -140,8 +140,10 @@ impl ModelSelection {
 }
 
 struct Running {
+    questions: Option<freehand_rs::questions::Questions>,
     pending: Option<ModelSelection>,
     started: u64,
+    turn_started: std::time::Instant,
     stop: Option<oneshot::Sender<()>>,
     steer: Option<tokio::sync::mpsc::Sender<String>>,
 }
@@ -280,6 +282,7 @@ pub async fn serve(
             "/api/workbench/scripts",
             get(state::scripts).post(state::save_scripts),
         )
+        .route("/api/answer", post(answer_question))
         .route("/api/queue/remove", post(remove_queued))
         .route(
             "/api/queue/return",
@@ -435,7 +438,11 @@ async fn page(State(web): State<Web>, headers: HeaderMap) -> Response {
 }
 
 async fn script(State(web): State<Web>, headers: HeaderMap) -> Response {
-    javascript(&web, &headers, include_str!("web.js"))
+    javascript(
+        &web,
+        &headers,
+        concat!(include_str!("web_locale.js"), "\n", include_str!("web.js")),
+    )
 }
 
 async fn markdown_script(State(web): State<Web>, headers: HeaderMap) -> Response {
@@ -514,7 +521,9 @@ async fn status(
             let pending = running.pending.as_ref().map(|next| &next.config.model);
             (
                 session,
-                json!({"steerable":running.steer.is_some(),"pending_model":pending}),
+                json!({"steerable":running.steer.is_some(),"pending_model":pending,
+                    "elapsed_s":running.turn_started.elapsed().as_secs(),
+                    "question":running.questions.as_ref().and_then(|q| q.pending())}),
             )
         })
         .collect();
@@ -668,17 +677,24 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let id = session.info.id.clone();
-    let text = commands::expand(&web.home, &session.info.cwd, session.config.trusted, &text)
-        .unwrap_or(text);
+    if input.retry && !session.info.unfinished {
+        return error(StatusCode::CONFLICT, "this session has no unfinished turn");
+    }
     let (stop, mut cancel) = oneshot::channel();
-    let (send, steering) = Steering::interactive(&session.config);
+    let (send, mut steering) = Steering::interactive(&session.config);
+    let questions_enabled = freehand_rs::config::document(&web.home)
+        .ok()
+        .is_some_and(|doc| doc.get("request_user_input") != Some(&Value::Bool(false)));
+    steering.questions = questions_enabled.then(Default::default);
     let steerable = true;
     let started = job.seq;
     job.active.insert(
         id.clone(),
         Running {
+            questions: steering.questions.clone(),
             pending: None,
             started,
+            turn_started: std::time::Instant::now(),
             steer: Some(send),
             stop: Some(stop),
         },
@@ -695,22 +711,37 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             store: web.store,
             http: web.http,
         };
-        let mut next = (!input.retry).then_some((text, images));
+        let mut next = (!input.retry).then(|| Queued {
+            id: String::new(),
+            text,
+            images,
+            names: input
+                .images
+                .into_iter()
+                .map(|picture| picture.name)
+                .collect(),
+        });
         let mut steering = steering;
         loop {
             let result = async {
-                let item = if let Some((text, images)) = &mut next {
+                let mut prepared = None;
+                let expanded;
+                let item = if let Some(message) = &next {
                     let cfg = &agent.session.config;
+                    expanded = commands::expand(
+                        agent.session.home(),
+                        &agent.session.info.cwd,
+                        cfg.trusted,
+                        &message.text,
+                    )
+                    .unwrap_or_else(|| message.text.clone());
+                    let text = expanded.trim();
                     let images =
-                        freehand_rs::attachments::fit(std::mem::take(images), cfg.image_budget())
+                        freehand_rs::attachments::fit(message.images.clone(), cfg.image_budget())
                             .await?;
-                    let text = text.trim();
                     let (user, keys) =
                         freehand_rs::image_blobs::web_message(&agent.session, text, &images)?;
-                    shared.lock().unwrap().push(
-                        &running,
-                        json!({"type":"user","text":text,"image_keys":keys}),
-                    );
+                    prepared = Some(json!({"type":"user","text":text,"image_keys":keys}));
                     Some((text, user))
                 } else {
                     None
@@ -718,7 +749,18 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                 agent
                     .run_item_with_steering(
                         item,
-                        |e| shared.lock().unwrap().push(&running, e),
+                        |e| {
+                            let mut job = shared.lock().unwrap();
+                            // The session event follows the durable save. Earlier failures
+                            // must return the original text and attachments, not a retry.
+                            if e["type"] == "session"
+                                && let Some(user) = prepared.take()
+                            {
+                                next = None;
+                                job.push(&running, user);
+                            }
+                            job.push(&running, e);
+                        },
                         async {
                             (&mut cancel).await?;
                             Ok(())
@@ -730,6 +772,12 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
             .await;
             let mut job = shared.lock().unwrap();
             let failure = result.err().map(|e| e.to_string());
+            if let Some(unsent) = next.take() {
+                job.returned
+                    .entry(running.clone())
+                    .or_default()
+                    .push_back(unsent);
+            }
             // Apply before constructing the next message or its steering channel.
             let pending = job
                 .active
@@ -754,19 +802,15 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
                     .get_mut(&agent.session.info.id)
                     .and_then(VecDeque::pop_front)
                 {
-                    let (send, channel) = Steering::interactive(&agent.session.config);
+                    let (send, mut channel) = Steering::interactive(&agent.session.config);
+                    channel.questions = questions_enabled.then(Default::default);
                     if let Some(active) = job.active.get_mut(&running) {
+                        active.questions = channel.questions.clone();
                         active.steer = Some(send);
+                        active.turn_started = std::time::Instant::now();
                     }
                     steering = channel;
-                    let text = commands::expand(
-                        agent.session.home(),
-                        &agent.session.info.cwd,
-                        agent.session.config.trusted,
-                        &message.text,
-                    )
-                    .unwrap_or(message.text);
-                    next = Some((text, message.images));
+                    next = Some(message);
                     continue;
                 }
             }
@@ -791,6 +835,46 @@ async fn run(Workspace(web): Workspace, headers: HeaderMap, Json(input): Json<In
         Json(json!({"session":id,"steerable":steerable})),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct QuestionAnswer {
+    session: String,
+    request_id: String,
+    answers: Vec<String>,
+    skip: bool,
+}
+
+async fn answer_question(
+    Workspace(web): Workspace,
+    headers: HeaderMap,
+    Json(input): Json<QuestionAnswer>,
+) -> Response {
+    if !authorized(&web, &headers) {
+        return error(StatusCode::FORBIDDEN, "invalid service token");
+    }
+    let mut job = web.job.lock().unwrap();
+    let Some((questions, steer)) = job
+        .active
+        .get(&input.session)
+        .and_then(|r| r.questions.as_ref().zip(r.steer.as_ref()))
+    else {
+        return error(StatusCode::CONFLICT, "question expired");
+    };
+    match questions.answer(
+        &input.request_id,
+        (!input.skip).then_some(input.answers),
+        steer,
+    ) {
+        Ok(_) => {
+            job.push(
+                &input.session,
+                json!({"type":"answered","request_id":input.request_id}),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

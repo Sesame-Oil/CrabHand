@@ -78,18 +78,17 @@ impl ApiError {
         if self.status == 429 || self.plan_limit() {
             return false;
         }
-        if self.status == 413
-            || matches!(
-                self.code(),
-                Some("context_length_exceeded" | "model_context_window_exceeded")
-            )
-        {
+        if matches!(
+            self.code(),
+            Some("context_length_exceeded" | "model_context_window_exceeded")
+        ) {
             return true;
         }
         let error = self.body.get("error").unwrap_or(&self.body);
         let message = error
             .get("message")
             .and_then(Value::as_str)
+            .or_else(|| error.as_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
         (400..500).contains(&self.status)
@@ -98,6 +97,11 @@ impl ApiError {
                 "maximum context window",
                 "prompt is too long",
                 "prompt too long",
+                "prompt token limit exceeded",
+                "maximum prompt length",
+                "exceeded model token limit",
+                "context window exceeded",
+                "context length exceeded",
                 "exceeded the model's context size",
             ]
             .iter()
@@ -134,6 +138,21 @@ pub struct Reply {
     pub(crate) prompt_limit: Option<usize>,
     pub(crate) imported_tokens: Option<u64>,
     pub incomplete: bool,
+    removed_reasoning: std::collections::HashSet<String>,
+}
+
+impl Reply {
+    pub(crate) fn prune_history(&self, history: &mut Vec<Value>) {
+        if !self.removed_reasoning.is_empty() {
+            // Transformations describe the request, never items in the new output.
+            history.retain(|item| {
+                item["type"] != "reasoning"
+                    || !item["id"]
+                        .as_str()
+                        .is_some_and(|id| self.removed_reasoning.contains(id))
+            });
+        }
+    }
 }
 
 pub fn user(
@@ -1162,6 +1181,20 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
         prompt_limit: None,
         imported_tokens: None,
         incomplete: false,
+        removed_reasoning: array(&data["input_transformations"])
+            .iter()
+            .filter(|item| {
+                provider == Provider::OpenaiResponses
+                    && item["type"] == "reasoning"
+                    && item["action"] == "removed"
+            })
+            .filter_map(|item| {
+                item["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect(),
     };
     if data["refusal"].is_object()
         || data["stop_reason"] == "refusal"
@@ -1341,4 +1374,29 @@ mod stream_tests {
             println!("{count} events x {bytes} bytes: {} us", samples[2]);
         }
     }
+}
+
+#[test]
+fn transformations_prune_only_old_reasoning_even_before_empty_retries() {
+    let mut history = vec![
+        json!({"type":"reasoning","id":"a"}),
+        json!({"type":"message","id":"a"}),
+        json!({"type":"reasoning","id":"b"}),
+    ];
+    let reply = decode(
+        Provider::OpenaiResponses,
+        json!({"output":[],"input_transformations":[
+        {"type":"reasoning","action":"removed","id":"a"},
+        {"type":"message","action":"removed","id":"b"},
+        {"type":"reasoning","action":"kept","id":"b"}]}),
+    )
+    .unwrap();
+    reply.prune_history(&mut history);
+    assert_eq!(
+        history,
+        vec![
+            json!({"type":"message","id":"a"}),
+            json!({"type":"reasoning","id":"b"})
+        ]
+    );
 }

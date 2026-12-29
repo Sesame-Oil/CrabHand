@@ -95,6 +95,7 @@ impl ModelCache {
 
     pub(super) fn refresh(&mut self, picker: &mut Picker, cfg: &Config, view: &mut View) {
         picker.model_source = self.source(cfg);
+        picker.prices = Some(freehand_rs::usage::ReportPrices::load(&self.home));
         if let Some(saved) = connections::saved_models(&self.home, cfg) {
             picker.choices = self.with_manual(&connections::identity(cfg), saved);
             picker.loading = None;
@@ -130,6 +131,7 @@ impl ModelCache {
             view,
         );
         picker.model_source = self.source(cfg);
+        picker.prices = Some(freehand_rs::usage::ReportPrices::load(&self.home));
         picker.loading = loading.then_some(key);
         picker.update(view);
         picker

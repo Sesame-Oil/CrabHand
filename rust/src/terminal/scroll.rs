@@ -182,6 +182,20 @@ mod tests {
         assert_eq!(pane.viewport(48, &mut offset, 12, 80), 36..48);
     }
     #[test]
+    fn markdown_table_drag_selects_the_pointed_row_by_cells() {
+        let reply = crate::terminal::layout::markdown("A | B\n---|---\n가 | 나다\n라 | 마바");
+        let log: Vec<_> = reply
+            .render(40)
+            .lines()
+            .map(|line| (line.to_owned(), Tone::Plain))
+            .collect();
+        let mut pane = Pane::default();
+        pane.start((3, 6), &log[3].0);
+        pane.selection.as_mut().unwrap().1 = (3, 8);
+        assert_eq!(pane.take(&log).as_deref(), Some("마바"));
+    }
+
+    #[test]
     fn select_wide_cells_in_reverse_and_double_click_paths() {
         let mut pane = Pane::default();
         let log: Vec<(String, Tone)> = vec![

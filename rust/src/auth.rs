@@ -558,7 +558,7 @@ fn check_claims(token: &str, client_id: &str, nonce: &str) -> Result<Value> {
     Ok(claims)
 }
 
-fn secret() -> String {
+pub(crate) fn secret() -> String {
     [
         Uuid::new_v4().simple().to_string(),
         Uuid::new_v4().simple().to_string(),
@@ -566,7 +566,10 @@ fn secret() -> String {
     .concat()
 }
 
-async fn callback(listener: TcpListener, state: &str) -> Result<(String, Option<String>)> {
+pub(crate) async fn callback(
+    listener: TcpListener,
+    state: &str,
+) -> Result<(String, Option<String>)> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let request = time::timeout(Duration::from_secs(3), async {

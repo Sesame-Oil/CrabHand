@@ -1,6 +1,8 @@
 //! MCP client transports and configuration. Keep stdio and HTTP framing behind one connection
 //! interface so the CLI and editor broker can share request handling.
 
+pub mod oauth;
+
 use crate::{config, wire};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
@@ -37,6 +39,8 @@ pub struct Spec {
     pub env: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<oauth::Options>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -296,6 +300,9 @@ impl Http {
              configured address only. Check the complete endpoint with the service provider.",
             response.status()
         );
+        if response.status() == 401 && value["method"] == "initialize" {
+            return Err(oauth::challenge(response.headers()).into());
+        }
         ensure!(
             response.status().is_success(),
             "MCP server answered HTTP {}",

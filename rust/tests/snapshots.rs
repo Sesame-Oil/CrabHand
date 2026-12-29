@@ -209,7 +209,7 @@ async fn capture_preserves_literal_paths_symlinks_and_exclusions() {
     for name in ["-dash", "a\nb", ":(glob)*", "spaces [1]", "ignored"] {
         fs::write(cwd.join(name), "text").unwrap();
     }
-    fs::write(cwd.join("large"), vec![0; 1_048_577]).unwrap();
+    fs::write(cwd.join("large"), vec![0; 10 * 1024 * 1024 + 1]).unwrap();
     symlink("ignored", cwd.join("link")).unwrap();
     let id = pending.finish(&ctx).await.unwrap().unwrap();
     assert_eq!(
@@ -221,4 +221,99 @@ async fn capture_preserves_literal_paths_symlinks_and_exclusions() {
     assert!(!cwd.join("a\nb").exists());
     assert!(cwd.join("ignored").exists());
     assert!(cwd.join("large").exists());
+}
+
+#[tokio::test]
+async fn ignore_changes_and_new_occupants_survive_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    fs::create_dir(&cwd).unwrap();
+    let cfg = Config::new(Settings::default(), Settings::default(), false).unwrap();
+    let ctx = Session::create(&tmp.path().join("home"), cwd.clone(), cfg).unwrap();
+    fs::write(cwd.join(".gitignore"), "private/\n").unwrap();
+    fs::create_dir(cwd.join("private")).unwrap();
+    fs::write(cwd.join("private/keep"), "mine").unwrap();
+    let pending = Pending::start(&ctx, "ignore").await.unwrap();
+    fs::remove_file(cwd.join(".gitignore")).unwrap();
+    fs::write(cwd.join("download.part"), "partial").unwrap();
+    fs::write(cwd.join("medium"), vec![0; 2 * 1024 * 1024]).unwrap();
+    pending.finish(&ctx).await.unwrap();
+    snapshots::undo(&ctx).await.unwrap();
+    assert!(cwd.join("private/keep").exists());
+    assert!(cwd.join("download.part").exists());
+    assert!(!cwd.join("medium").exists());
+    let file = cwd.join("deleted");
+    fs::write(&file, "old").unwrap();
+    let pending = Pending::start(&ctx, "remove").await.unwrap();
+    fs::remove_file(&file).unwrap();
+    pending.finish(&ctx).await.unwrap();
+    fs::write(&file, "replacement").unwrap();
+    assert!(snapshots::restore(&ctx, None, &[], true).await.is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "replacement");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(snapshots::restore(&ctx, None, &[], true).await.is_err());
+    assert!(file.is_dir());
+}
+
+#[tokio::test]
+async fn gc_reclaims_expired_refs_but_keeps_shared_trees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir(&cwd).unwrap();
+    let cfg = Config::new(Settings::default(), Settings::default(), false).unwrap();
+    let old = Session::create(&home, cwd.clone(), cfg.clone()).unwrap();
+    let edit = Pending::start(&old, "first").await.unwrap();
+    fs::write(cwd.join("file"), "shared").unwrap();
+    edit.finish(&old).await.unwrap();
+    let dir = old.dir.clone();
+    drop(old);
+    let active = Session::create(&home, cwd.clone(), cfg).unwrap();
+    let edit = Pending::start(&active, "second").await.unwrap();
+    fs::write(cwd.join("file"), "later").unwrap();
+    edit.finish(&active).await.unwrap();
+    for name in ["session.json", "snapshots.json"] {
+        let path = dir.join(name);
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if name == "session.json" {
+            data["updated"] = 1.into();
+        } else {
+            data[0]["time"] = 1.into();
+        }
+        fs::write(path, data.to_string()).unwrap();
+    }
+    assert_eq!(
+        snapshots::collect_unused(&home, &cwd, true).await.unwrap(),
+        1
+    );
+    assert!(dir.join("snapshots.json").exists());
+    assert_eq!(
+        snapshots::collect_unused(&home, &cwd, false).await.unwrap(),
+        1
+    );
+    assert!(!dir.join("snapshots.json").exists());
+    snapshots::undo(&active).await.unwrap();
+    assert_eq!(fs::read_to_string(cwd.join("file")).unwrap(), "shared");
+}
+
+#[tokio::test]
+async fn oversized_turn_does_not_offer_partial_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    fs::create_dir(&cwd).unwrap();
+    let cfg = Config::new(Settings::default(), Settings::default(), false).unwrap();
+    let session = Session::create(&tmp.path().join("home"), cwd.clone(), cfg).unwrap();
+    fs::write(cwd.join("initial"), "start").unwrap();
+    let pending = Pending::start(&session, "budget").await.unwrap();
+    for n in 0..10 {
+        fs::File::create(cwd.join(n.to_string()))
+            .unwrap()
+            .set_len(10 * 1024 * 1024)
+            .unwrap();
+    }
+    let error = pending.finish(&session).await.unwrap_err();
+    assert!(error.to_string().contains("100 MiB"));
+    assert!(snapshots::list(&session).unwrap().is_empty());
 }
