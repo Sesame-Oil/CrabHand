@@ -7,6 +7,7 @@ mod scroll;
 
 use anyhow::{Context, Result, ensure};
 use crossterm::{
+    SynchronizedUpdate,
     cursor::{Hide, MoveTo, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -517,7 +518,9 @@ impl Picker {
                         .map_or(80, |(cols, _)| usize::from(cols.saturating_sub(1)).max(5));
                     view.scroll = view
                         .entries(columns)
-                        .take(at + usize::from(view.live_text().is_some()))
+                        .take(
+                            at + usize::from(at >= view.after_live() && view.live_text().is_some()),
+                        )
                         .map(|(text, tone)| gutter(&text, tone, columns, usize::MAX).len())
                         .sum();
                 }
@@ -713,6 +716,7 @@ struct View {
     flash: Option<Instant>,
     turn: Option<Instant>,
     shown_second: u64,
+    live_at: Option<usize>,
     live: String,
     tool_live: Option<String>,
     output_expanded: bool,
@@ -757,6 +761,7 @@ impl View {
             flash: None,
             turn: None,
             shown_second: 0,
+            live_at: None,
             live: String::new(),
             tool_live: None,
             output_expanded: false,
@@ -821,6 +826,10 @@ impl View {
         self.styled(text, Tone::Plain);
     }
     fn user(&mut self, text: &str) {
+        // A steering message must not move the output already on screen below it.
+        if self.live_text().is_some() {
+            self.live_at.get_or_insert(self.lines.len());
+        }
         let lines: Vec<_> = text.lines().collect();
         if lines.len() > 12 {
             self.styled(
@@ -844,9 +853,16 @@ impl View {
             self.styled(text, Tone::User);
         }
     }
+    fn complete_output(&mut self, line: Scrollback) {
+        let at = self.live_at.take().unwrap_or(self.lines.len());
+        self.lines.insert(at, line);
+        self.dirty = true;
+    }
     fn reply(&mut self, text: &str) {
         if !text.trim().is_empty() {
-            self.push(Scrollback::Reply(layout::markdown(text)));
+            self.complete_output(Scrollback::Reply(layout::markdown(text)));
+        } else {
+            self.live_at = None;
         }
     }
     fn start_turn(&mut self) {
@@ -856,6 +872,11 @@ impl View {
     }
     fn finish_turn(&mut self, result: &Result<String>) {
         self.flush_summary();
+        self.live.clear();
+        if let Some(output) = self.tool_live.take().filter(|s| !s.is_empty()) {
+            self.command_output(&output, None);
+        }
+        self.live_at = None;
         if let Some(started) = self.turn.take() {
             if result.is_ok() {
                 self.styled(
@@ -879,7 +900,7 @@ impl View {
             .filter(|s| s.starts_with("[exit "))
             .unwrap_or("");
         let summary = format!("Command output · {count} line(s) {last} · Ctrl+O to expand");
-        self.push(Scrollback::Command {
+        self.complete_output(Scrollback::Command {
             summary,
             output,
             full_log,
@@ -920,7 +941,8 @@ impl View {
     }
     fn appearance(&mut self, prefs: &Value) {
         self.thinking = prefs["show_thinking"] == "full";
-        if !self.thinking {
+        if !self.thinking && !self.summary.is_empty() {
+            self.live_at = None;
             self.summary.clear();
         }
         self.palette = Palette::new(
@@ -932,7 +954,8 @@ impl View {
     fn flush_summary(&mut self) {
         if !self.summary.is_empty() {
             let summary = std::mem::take(&mut self.summary);
-            self.styled(&summary, Tone::Info);
+            let limited = summary.chars().take(MESSAGE_CHARS).collect();
+            self.complete_output(Scrollback::Text(limited, Tone::Info));
         }
     }
     fn on_event(&mut self, event: Value) {
@@ -955,10 +978,12 @@ impl View {
                 self.add("Question pending · F2 to answer or skip");
             }
             Some("model_call") => {
+                self.live_at = None;
                 self.live.clear();
                 self.status("Waiting for model…");
             }
             Some("tool_start") => {
+                self.live_at = None;
                 self.live.clear();
                 self.tool_live = Some(String::new());
                 self.status(
@@ -1088,6 +1113,10 @@ impl View {
             .collect()
     }
 
+    fn after_live(&self) -> usize {
+        self.live_at.map_or(0, |at| self.lines.len() - at)
+    }
+
     fn entries(&self, width: usize) -> impl Iterator<Item = (Cow<'_, str>, Tone)> {
         let room = width.saturating_sub(layout::cells(prefixes(Tone::Reply).0));
         let live = self.live_text().map(|text| {
@@ -1099,12 +1128,17 @@ impl View {
                 (layout::streaming(text, room), Tone::Reply)
             }
         });
-        live.into_iter()
-            .chain(self.lines.iter().rev().map(move |line| match line {
-                Scrollback::Reply(reply) => (reply.render(room), Tone::Reply),
-                Scrollback::Text(text, tone) => (Cow::Borrowed(text.as_str()), *tone),
-                Scrollback::Command { .. } => (line.display(self.output_expanded), Tone::Info),
-            }))
+        let lines = self.lines.iter().rev().map(move |line| match line {
+            Scrollback::Reply(reply) => (reply.render(room), Tone::Reply),
+            Scrollback::Text(text, tone) => (Cow::Borrowed(text.as_str()), *tone),
+            Scrollback::Command { .. } => (line.display(self.output_expanded), Tone::Info),
+        });
+        let newer = self.after_live();
+        lines
+            .clone()
+            .take(newer)
+            .chain(live)
+            .chain(lines.skip(newer))
     }
 
     fn scroll_rows(&self, width: usize, limit: usize) -> Vec<(String, Tone)> {
@@ -1139,11 +1173,21 @@ impl View {
         let (cols, rows) = terminal::size()?;
         let cols = usize::from(cols.saturating_sub(1));
         let rows = usize::from(rows);
-        let out = &mut screen.0;
+        screen
+            .0
+            .sync_update(|out| self.draw_frame(out, queued, cols, rows))?
+    }
+
+    fn draw_frame(
+        &mut self,
+        out: &mut impl Write,
+        queued: &VecDeque<String>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<()> {
         queue!(out, ResetColor, Hide, MoveTo(0, 0), Clear(ClearType::All))?;
         if rows < 6 || cols < 8 {
             queue!(out, Print(fit("Make the terminal larger", cols)), Show)?;
-            out.flush()?;
             return Ok(());
         }
         let shell = self.input.chars.first() == Some(&'!') && self.modal.is_none();
@@ -1369,12 +1413,11 @@ impl View {
             MoveTo((caret_col + prefix) as u16, (top + caret_row + 1) as u16),
             Show
         )?;
-        out.flush()?;
         Ok(())
     }
 }
 
-fn paint(out: &mut io::Stdout, row: usize, color: Color, text: &str, cols: usize) -> Result<()> {
+fn paint(out: &mut impl Write, row: usize, color: Color, text: &str, cols: usize) -> Result<()> {
     queue!(
         out,
         MoveTo(0, row as u16),
@@ -1951,10 +1994,6 @@ pub async fn run(
                 {
                     requested = false;
                     next = Some(tokio::spawn(crate::interactive::follow_up(agent.as_ref().unwrap())));
-                }
-                view.live.clear();
-                if let Some(output) = view.tool_live.take().filter(|s| !s.is_empty()) {
-                    view.command_output(&output, None);
                 }
             }
             _ = tick.tick() => {
@@ -2754,6 +2793,56 @@ mod tests {
         assert!(view.images.is_empty() && view.cleared_draft.is_none());
         assert!(view.history_draft.is_empty());
         assert_eq!(view.history_at, 0);
+    }
+
+    #[test]
+    fn busy_frame_separates_tool_output_queue_and_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let mut view = View::new(&agent);
+        view.start_turn();
+        view.on_event(serde_json::json!({"type":"tool_start"}));
+        view.on_event(serde_json::json!({"type":"tool_output", "text":"실행 중"}));
+        view.input.set("작성 중");
+        let queued = VecDeque::from(["대기 중".to_owned()]);
+        let mut frame = Vec::new();
+        view.draw_frame(&mut frame, &queued, 48, 8).unwrap();
+        let frame = String::from_utf8(frame).unwrap();
+        for (row, text) in [
+            (0, "실행 중"),
+            (2, "Running Bash"),
+            (3, "대기 중"),
+            (5, "작성 중"),
+        ] {
+            let (before, _) = frame.split_once(text).unwrap();
+            assert_eq!(frame.matches(text).count(), 1);
+            assert!(
+                before
+                    .rsplit_once('H')
+                    .unwrap()
+                    .0
+                    .ends_with(&format!("[{};1", row + 1))
+            );
+        }
+    }
+
+    #[test]
+    fn messages_sent_during_streaming_stay_below_the_current_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let mut view = View::new(&agent);
+        view.start_turn();
+        view.on_event(serde_json::json!({"type":"text_delta", "text":"답변"}));
+        view.user("추가 요청");
+        view.on_event(serde_json::json!({"type":"text_delta", "text":" 계속"}));
+        view.user("하나 더");
+        let check = |view: &View| {
+            let rows: Vec<_> = view.scroll_rows(40, 3).into_iter().map(|r| r.0).collect();
+            assert_eq!(rows, [" ├─ 답변 계속", " › 추가 요청", " › 하나 더"]);
+        };
+        check(&view);
+        view.on_event(serde_json::json!({"type":"text", "text":"답변 계속"}));
+        check(&view);
     }
 
     #[test]
