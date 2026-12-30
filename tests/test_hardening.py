@@ -565,6 +565,10 @@ def test_snapshots_batch_restore_and_md_js_nested_links(tmp_path):
     ("(see https://example.com/x)", 'https://</span>example.com/x</a>)'),                   # the ) is not the link's
     ("- step\n  ```sh\n  ls -la\n  ```\n- next", "<pre><code>ls -la</code></pre></div></li><li>next"),
     ("| a | b |\n|---|---|\n| `x | y` | z |", "<td><code>x | y</code></td><td>z</td>"),
+    ("| Name | Status |\n| --- | --- |\n| Alice | Ready |\nBob | Pending\n| Carol | Done |",
+     "<tr><td>Bob</td><td>Pending</td></tr><tr><td>Carol</td><td>Done</td></tr>"),
+    ("| a | b |\n|---|---|\n| x | y\nz | w |\nRun `a | b`",
+     "<tr><td>x</td><td>y</td></tr><tr><td>z</td><td>w</td></tr></tbody></table></div>"),
     ("line one\nline two", "<p>line one<br>line two</p>"),
     ("__bold__, _em_ and snake_case_name", "<strong>bold</strong>, <em>em</em> and snake_case_name"),
     ("<https://a.example/c>", 'href="https://a.example/c"'),

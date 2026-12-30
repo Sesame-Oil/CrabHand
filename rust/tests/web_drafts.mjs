@@ -302,3 +302,41 @@ test('questions have no default answer, keep drafts on polls and submit separate
   assert.equal(run('task.value'), '내 초안');
   assert.equal(run('host.hidden'), true);
 });
+
+test('first send failure preserves the original attachments and text', async () => {
+  const { run, sandbox } = browser();
+  sandbox.api = async () => { throw Error('offline'); };
+  run(`selected = ''; pictures = [{name:'first.png'}]; controls()`);
+  await run('submit(false)');
+  assert.equal(run(`status.textContent`), 'offline');
+  assert.equal(run('pictures[0].name'), 'first.png');
+  assert.equal(run('task.value'), '내 초안');
+});
+
+test('one pending login per service refreshes the current picker only after success', async () => {
+  const {run, sandbox} = browser();
+  let finish;
+  let starts = 0;
+  sandbox.api = async url => {
+    if (url !== '/api/auth') return {model: 'current'};
+    starts++;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const first = run(`signIn('chatgpt')`);
+  assert.equal(first, run(`signIn('chatgpt')`));
+  assert.equal(starts, 1);
+  finish({});
+  await first;
+  assert.match(run(`$('model-picker').textContent`), /current/);
+  assert.equal(run('pendingSignIns.size'), 0);
+});
+
+test('progress after retry replaces the countdown even when reasoning is hidden', () => {
+  const {run} = browser();
+  run(`live.firstChild = {length:0, appendData() {}};`);
+  run(`waitUntil = 345; thinkingMode = 'off'; onEvent({sequence:1,type:'reasoning_delta',session:'first'})`);
+  assert.equal(run('waitUntil'), 0);
+  assert.equal(run('activity'), 'Thinking…');
+  run(`onEvent({sequence:2,type:'text_delta',session:'first',text:'reply'})`);
+  assert.equal(run('activity'), 'Writing…');
+});

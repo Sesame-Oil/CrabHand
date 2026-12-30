@@ -19,6 +19,7 @@ const korean = new Map(Object.entries({
   'Session actions': '대화 관리', Settings: '설정', Trash: '휴지통', Terminal: '터미널', Tools: '도구',
   Usage: '사용량', 'Web preview': '웹 미리 보기', Ready: '준비됨', 'Running…': '실행 중…', Running: '실행 중',
   Unread: '읽지 않음', running: '실행 중', unread: '읽지 않음', 'Proactive questions': '작업 중 질문 허용',
+  'Thinking…': '생각 중…', 'Writing…': '작성 중…', 'Running tool…': '도구 실행 중…',
   'Answer questions': '질문에 답하기', 'Waiting for your answer': '답변 대기 중', 'Your answer': '직접 입력',
   'Send answers': '답변 보내기', 'Skip group': '질문 건너뛰기', 'Add answers to draft': '답변을 초안에 추가',
   'Choose or type an answer for every question': '모든 질문에 답을 선택하거나 입력해 주세요',

@@ -1,6 +1,7 @@
 //! Interactive terminal state and input routing. Render a local view of agent events while
 //! keeping draft editing and terminal lifetimes independent of persisted conversation content.
 
+mod card;
 pub(crate) mod layout;
 mod model_cache;
 mod scroll;
@@ -592,6 +593,7 @@ async fn clipboard_image() -> Result<tempfile::NamedTempFile> {
         return Ok(file);
     }
     use tokio::io::AsyncReadExt;
+    let mut failure = "install wl-clipboard or xclip to paste images".to_owned();
     for (program, args) in [
         ("wl-paste", ["--type", "image/png"].as_slice()),
         (
@@ -612,18 +614,27 @@ async fn clipboard_image() -> Result<tempfile::NamedTempFile> {
             .take()
             .context("clipboard has no output")?
             .take((LIMIT + 1) as u64);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(3), output.read_to_end(&mut data)).await,
-            Ok(Ok(_))
-        ) {
-            continue;
+        match tokio::time::timeout(Duration::from_secs(3), output.read_to_end(&mut data)).await {
+            Ok(Ok(_)) => failure = "no supported image on the clipboard".into(),
+            Ok(Err(e)) => {
+                failure = format!("{program}: {e}");
+                continue;
+            }
+            Err(_) => {
+                failure = format!("{program} did not answer");
+                continue;
+            }
         }
-        if data.len() <= LIMIT && freehand_rs::provider::image_mime(&data).is_some() {
+        ensure!(
+            data.len() <= LIMIT,
+            "clipboard image exceeds the attachment limit"
+        );
+        if freehand_rs::provider::image_mime(&data).is_some() {
             file.write_all(&data)?;
             return Ok(file);
         }
     }
-    anyhow::bail!("no supported image on the clipboard (use wl-paste or xclip on Linux)")
+    anyhow::bail!(failure)
 }
 
 struct FileMenu {
@@ -696,6 +707,7 @@ impl Scrollback {
 }
 
 struct View {
+    card: Option<card::Card>,
     banner: Footer,
     footer: Footer,
     palette: Palette,
@@ -773,6 +785,7 @@ impl View {
             menu_closed: false,
             files: None,
             modal: None,
+            card: None,
             vim_normal: false,
         };
         for (name, command) in commands::available(
@@ -871,6 +884,7 @@ impl View {
         self.status("Starting…");
     }
     fn finish_turn(&mut self, result: &Result<String>) {
+        self.card = None;
         self.flush_summary();
         self.live.clear();
         if let Some(output) = self.tool_live.take().filter(|s| !s.is_empty()) {
@@ -933,6 +947,23 @@ impl View {
         self.status = clean(status).replace('\n', " ");
         self.dirty = true;
     }
+    async fn paste_image(&mut self) {
+        if self.images.len() >= 8 {
+            self.status("Attach at most eight images");
+            return;
+        }
+        match clipboard_image().await {
+            Ok(file) => {
+                self.images.push(file.path().to_owned());
+                self.clipboard_files.push(file);
+                self.status(&format!(
+                    "Clipboard image attached · {} image(s)",
+                    self.images.len()
+                ));
+            }
+            Err(error) => self.status(&error.to_string()),
+        }
+    }
     async fn copy(&mut self, text: &str) {
         match crate::interactive::clipboard(text).await {
             Ok(()) => self.status("Copied to the clipboard"),
@@ -968,6 +999,9 @@ impl View {
                 self.reply(event["text"].as_str().unwrap_or_default());
             }
             Some("text_delta") => {
+                if self.status != "Writing…" {
+                    self.status("Writing…");
+                }
                 let text = event["text"].as_str().unwrap_or_default();
                 if self.live.len() < 64_000 {
                     self.live.push_str(&clean(text));
@@ -975,7 +1009,12 @@ impl View {
                 self.dirty = true;
             }
             Some("question") => {
-                self.add("Question pending · F2 to answer or skip");
+                if event["group"]["wait"] == true {
+                    self.card = Some(card::Card::new(event["group"].clone()));
+                    self.status("Waiting for your answer · F2");
+                } else {
+                    self.add("Question pending · F2 to answer or skip");
+                }
             }
             Some("model_call") => {
                 self.live_at = None;
@@ -998,10 +1037,15 @@ impl View {
                     self.dirty = true;
                 }
             }
-            Some("reasoning_delta") if self.thinking && self.summary.len() < 64_000 => {
-                self.summary
-                    .push_str(&clean(event["text"].as_str().unwrap_or_default()));
-                self.dirty = true;
+            Some("reasoning_delta") => {
+                if self.status != "Thinking…" {
+                    self.status("Thinking…");
+                }
+                if self.thinking && self.summary.len() < 64_000 {
+                    self.summary
+                        .push_str(&clean(event["text"].as_str().unwrap_or_default()));
+                    self.dirty = true;
+                }
             }
             Some("tool_end") => {
                 self.tool_live = None;
@@ -1011,7 +1055,10 @@ impl View {
                     .filter(|_| result.contains("[output shortened; see "));
                 self.command_output(result, full.map(PathBuf::from));
             }
-            Some("retry") => self.status(&format!("Retrying in {}s…", event["wait_s"])),
+            Some("retry") => {
+                self.live.clear();
+                self.status(&format!("Retrying in {}s…", event["wait_s"]));
+            }
             Some("transport_fallback") => self.add(event["reason"].as_str().unwrap_or_default()),
             Some("snapshot_error") => self.add(event["message"].as_str().unwrap_or_default()),
             _ => (),
@@ -1189,6 +1236,9 @@ impl View {
         if rows < 6 || cols < 8 {
             queue!(out, Print(fit("Make the terminal larger", cols)), Show)?;
             return Ok(());
+        }
+        if let Some(card) = &mut self.card {
+            return card.draw(out, self.palette, cols, rows);
         }
         let shell = self.input.chars.first() == Some(&'!') && self.modal.is_none();
         let rule = if shell {
@@ -1457,43 +1507,6 @@ fn gutter(text: &str, tone: Tone, width: usize, limit: usize) -> Vec<String> {
         .enumerate()
         .map(|(i, text)| format!("{}{text}", if i == 0 && has_start { first } else { rest }))
         .collect()
-}
-
-fn answer_group(
-    group: &Value,
-    questions: &freehand_rs::questions::Questions,
-    steer: &mpsc::Sender<String>,
-) -> Result<bool> {
-    use crate::terminal_auth::{choose, printable};
-    let id = group["request_id"].as_str().unwrap();
-    let mut answers = Vec::new();
-    for q in group["questions"].as_array().unwrap() {
-        let mut options: Vec<_> = q["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let count = options.len();
-        options.extend(["Type another answer", "Skip group"]);
-        let Some(at) = choose(&printable(q["question"].as_str().unwrap()), &options)? else {
-            return Ok(false);
-        };
-        if at == count + 1 {
-            questions.answer(id, None, steer)?;
-            return Ok(true);
-        }
-        if at == count {
-            let Some(answer) = crate::line("Answer: ")? else {
-                return Ok(false);
-            };
-            answers.push(answer);
-        } else {
-            answers.push(options[at].to_owned());
-        }
-    }
-    questions.answer(id, Some(answers), steer)?;
-    Ok(true)
 }
 
 struct Active {
@@ -2006,12 +2019,35 @@ pub async fn run(
                     view.dirty = true;
                 }
                 if quitting || !event::poll(Duration::ZERO)? { continue; }
-                let key = match event::read()? {
+                let input = event::read()?;
+                if let Some(card) = &mut view.card {
+                    view.dirty = true;
+                    match card.event(input) {
+                        card::Action::Stay => (),
+                        card::Action::Close => view.card = None,
+                        card::Action::Submit(answers) => {
+                            let id = card.group["request_id"].as_str().unwrap();
+                            if let Some(job) = &active && let Some(questions) = &job.questions {
+                                match questions.answer(id,answers,&job.steer) {
+                                    Ok(_) => view.status("Answer sent"),
+                                    Err(error) => view.add(&error.to_string()),
+                                }
+                            }
+                            view.card = None;
+                        }
+                    }
+                    continue;
+                }
+                let key = match input {
                     Event::Resize(..) => { view.dirty = true; continue; }
                     Event::Mouse(event) if mouse => {
                         if let Some(text) = view.mouse_event(event) {
                             view.copy(&text).await;
                         }
+                        continue;
+                    }
+                    Event::Paste(text) if text.is_empty() && active.is_none() && picker.is_none() => {
+                        view.paste_image().await;
                         continue;
                     }
                     Event::Paste(text) => {
@@ -2031,12 +2067,7 @@ pub async fn run(
                 if code == KeyCode::F(2) {
                     if let Some(job) = &active && let Some(questions) = &job.questions
                         && let Some(group) = questions.pending() {
-                        let result = screen.with_terminal(|| answer_group(&group, questions, &job.steer));
-                        match result {
-                            Ok(true) => view.add("Question answered or skipped"),
-                            Ok(false) => view.status("F2 to answer"),
-                            Err(e) => view.add(&e.to_string()),
-                        }
+                        view.card = Some(card::Card::new(group));
                         view.dirty = true;
                     } else { view.status("No pending questions"); }
                     continue;
@@ -2318,17 +2349,7 @@ pub async fn run(
                     KeyCode::Char('a') if ctrl => { view.dirty |= view.input.edit(KeyCode::Home); }
                     KeyCode::Char('e') if ctrl => { view.dirty |= view.input.edit(KeyCode::End); }
                     KeyCode::Char('v') if ctrl && active.is_none() => {
-                        if view.images.len() >= 8 { view.status("Attach at most eight images"); }
-                        else {
-                            match clipboard_image().await {
-                                Ok(file) => {
-                                    view.images.push(file.path().to_owned());
-                                    view.clipboard_files.push(file);
-                                    view.status(&format!("Clipboard image attached · {} image(s)", view.images.len()));
-                                }
-                                Err(error) => view.status(&error.to_string()),
-                            }
-                        }
+                        view.paste_image().await;
                     }
                     KeyCode::Char('o') if ctrl => view.toggle_output(),
                     KeyCode::Char('l') if ctrl => view.dirty = true,
@@ -2793,6 +2814,24 @@ mod tests {
         assert!(view.images.is_empty() && view.cleared_draft.is_none());
         assert!(view.history_draft.is_empty());
         assert_eq!(view.history_at, 0);
+    }
+
+    #[test]
+    fn activity_recovers_after_retry_and_questions_leave_drafts_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = model_agent(temp.path(), "http://127.0.0.1:1/v1");
+        let mut view = View::new(&agent);
+        view.input.set("작성 중");
+        view.on_event(serde_json::json!({"type":"retry","wait_s":2}));
+        view.on_event(serde_json::json!({"type":"reasoning_delta","text":"think"}));
+        assert_eq!(view.status, "Thinking…");
+        view.on_event(serde_json::json!({"type":"text_delta","text":"hello"}));
+        assert_eq!(view.status, "Writing…");
+        view.on_event(serde_json::json!({"type":"question","group":{"wait":true}}));
+        assert!(view.card.is_some());
+        view.finish_turn(&Ok(String::new()));
+        assert!(view.card.is_none());
+        assert_eq!(view.input.text(), "작성 중");
     }
 
     #[test]

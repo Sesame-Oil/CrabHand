@@ -251,6 +251,29 @@ fn persistent_stdio_keeps_state_after_tool_errors_and_restarts_after_idle_exit()
     };
     let (pid, seq) = count();
     assert_eq!(seq, 2);
+    let socket = fs::read_dir(root.join("rust-mcp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
+        .unwrap();
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    let separate = cmd(root)
+        .current_dir(&other)
+        .args(["call", "stateful", "count"])
+        .output()
+        .unwrap();
+    assert!(separate.status.success());
+    let text = String::from_utf8(separate.stdout).unwrap();
+    let second = text.split_whitespace().next().unwrap();
+    assert_ne!(second, pid.to_string());
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", second])
+            .status()
+            .unwrap()
+            .success()
+    );
     let failed = call("missing");
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("-32602"));
@@ -272,11 +295,6 @@ fn persistent_stdio_keeps_state_after_tool_errors_and_restarts_after_idle_exit()
     assert!(String::from_utf8_lossy(&result.stdout).contains("count_stateful"));
     assert_eq!(count(), (pid, 6));
 
-    let socket = fs::read_dir(root.join("rust-mcp"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "sock"))
-        .unwrap();
     assert!(
         Command::new("kill")
             .args(["-KILL", &pid.to_string()])

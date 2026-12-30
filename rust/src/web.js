@@ -27,6 +27,8 @@ let activeSessions = {};
 let steerable = false;
 let after = 0;
 let waitUntil = 0;
+let activity = '';
+const pendingSignIns = new Map();
 let snapshotBusy = false;
 let pictures = [];
 let pendingFiles = 0;
@@ -160,6 +162,7 @@ function remember(data, place = workspace) {
   return writeDraft;
 }
 function editedDraft() {
+  returnTried = null;
   $('suggestion').hidden = true;
   clearTimeout(draftTimer);
   const data = draftData(), place = workspace;
@@ -361,6 +364,7 @@ async function switchSession(id, save = true, place = workspace) {
     drawQuestions();
     refreshModel();
     waitUntil = 0;
+    activity = '';
     queueList.replaceChildren();
     task.value = data.text || '';
     pictures = Array.isArray(data.images) ? data.images : [];
@@ -419,7 +423,7 @@ function onEvent(e) {
     const previous = partialReplies.get(e.session) || '';
     if (previous.length < 64000) partialReplies.set(e.session, previous + e.text.slice(0, 64000 - previous.length));
     if (partialReplies.size > 16) partialReplies.delete(partialReplies.keys().next().value);
-  } else if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
+  } else if (['model_call', 'retry', 'text', 'result', 'transport_fallback'].includes(e.type)) {
     partialReplies.delete(e.session);
   }
   if (e.type === 'question' || e.type === 'answered' || e.type === 'result') {
@@ -427,11 +431,15 @@ function onEvent(e) {
     if (selected === e.session) drawQuestions();
   }
   if (!selected || e.session !== selected) return;
-  if (['model_call', 'text', 'result', 'transport_fallback'].includes(e.type)) {
+  if (['model_call', 'retry', 'text', 'result', 'transport_fallback'].includes(e.type)) {
     waitUntil = 0;
+    activity = '';
     live.textContent = '';
     live.hidden = true;
   }
+  const phase = {reasoning_delta: 'Thinking…', text_delta: 'Writing…', tool_start: 'Running tool…',
+    tool_end: 'Running…', answered: 'Running…'}[e.type];
+  if (phase) { waitUntil = 0; activity = phase; }
   if (e.type !== 'reasoning_delta') reasoningBlock = null;
   if (e.type === 'reasoning_delta' && thinkingMode === 'full') {
     if (!reasoningBlock?.isConnected) {
@@ -470,7 +478,7 @@ async function returnQueuedDraft() {
   if (returningDraft || sending || changingSession || switchingProject || pendingFiles || !selected) return;
   const id = selected, place = workspace;
   const draft = draftData();
-  const key = JSON.stringify([id, draft.text.length, draft.images.length]);
+  const key = JSON.stringify([place, id, draft.text.length, draft.images.length]);
   if (key === returnTried) return;
   returningDraft = true;
   controls();
@@ -514,7 +522,8 @@ function drawQuestions(force = false) {
   if (!force && displayedGroup === identity) return;
   displayedGroup = identity;
   host.hidden = false;
-  host.replaceChildren(tr(group?.wait ? 'Waiting for your answer' : 'Answer questions'));
+  const label = group?.wait ? tr('Waiting for your answer') : tr('Answer questions');
+  host.replaceChildren(group && !group.wait ? tr('Running…') + ' · ' + label : label);
   draft.group.questions.forEach(({ question, options }, i) => {
     const fieldset = document.createElement('fieldset');
     const legend = document.createElement('legend');
@@ -620,7 +629,8 @@ async function poll() {
         .then(refreshInbox).catch(() => marked.delete(row.id));
     }
     status.textContent = waitUntil ? 'Retry in ' + Math.max(0, Math.ceil(waitUntil - Date.now() / 1000)) + 's'
-      : busy ? tr('Running…') : tr('Ready');
+      : activeSessions[selected]?.question?.wait ? tr('Waiting for your answer')
+      : busy ? tr(activity || 'Running…') : tr('Ready');
     const pendingModel = activeSessions[selected]?.pending_model;
     if (pendingModel) status.textContent += ' · Next turn: ' + pendingModel;
   } catch (e) { status.textContent = e.message; }
@@ -1448,6 +1458,16 @@ function field(label, value = '', type = 'text') {
   wrap.append(tr(label) + ' ', input);
   return { wrap, input };
 }
+function signIn(service) {
+  if (pendingSignIns.has(service)) return pendingSignIns.get(service);
+  const allow_plaintext = service === 'copilot'
+    && window.confirm('Allow the official SDK to store the Copilot sign-in?');
+  if (service === 'copilot' && !allow_plaintext) return;
+  const request = api('/api/auth', 'POST', { action: 'login', service, allow_plaintext })
+    .then(() => refreshModel()).finally(() => pendingSignIns.delete(service));
+  pendingSignIns.set(service, request);
+  return request;
+}
 async function connectionsPanel(pick) {
   const data = await api('/api/connections');
   const picker = document.createElement('select');
@@ -1514,11 +1534,12 @@ async function connectionsPanel(pick) {
       if (window.confirm('Delete this saved connection?')) { await change('delete', { confirm: true }); await connectionsPanel(); }
     }));
   for (const [label, service] of [['ChatGPT', 'chatgpt'], ['GitHub Copilot', 'copilot']]) {
-    panel.append(button('Sign in to ' + label, () => {
-      const allow_plaintext = service === 'copilot' && window.confirm('Allow the official SDK to store the Copilot sign-in?');
-      if (service === 'copilot' && !allow_plaintext) return;
-      return api('/api/auth', 'POST', { action: 'login', service, allow_plaintext });
-    }), button('Sign out of ' + label, () => api('/api/auth', 'POST', { action: 'logout', service })));
+    panel.append(button('Sign in to ' + label, () => signIn(service)),
+      button('Sign out of ' + label, async () => {
+        if (pendingSignIns.has(service)) throw Error('Sign-in is still in progress');
+        await api('/api/auth', 'POST', { action: 'logout', service });
+        await refreshModel();
+      }));
   }
 }
 async function toolsPanel() {

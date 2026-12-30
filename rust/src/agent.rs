@@ -999,6 +999,19 @@ impl Agent {
                     if let Some(limit) = reply.prompt_limit {
                         self.session.record_copilot_window(limit);
                     }
+                    if reply.exhausted {
+                        reply.prune_history(&mut self.session.items);
+                        let used = usage::record(&mut self.session, &reply.usage);
+                        self.session.trace(&json!({"type":"response","call":turn,"model":cfg.model,
+                            "output":[],"usage":reply.usage,"accounting":used,"time":now(),"context_full":true}))?;
+                        self.session.save()?;
+                        return Err(ApiError {
+                            status: 200,
+                            body: json!({"code":"context_window_exceeded"}),
+                            retry_after: None,
+                        }
+                        .into());
+                    }
                     if summary.is_some() {
                         let used = usage::record(&mut self.session, &reply.usage);
                         self.session.trace(
@@ -1019,7 +1032,20 @@ impl Agent {
             self.session
                 .trace(&json!({"type":"error", "call":turn, "message":error.to_string()}))?;
             let api = error.downcast_ref::<ApiError>();
-            if api.is_some_and(|e| e.code() == Some("invalid_prompt")) {
+            if api.is_some_and(|e| {
+                e.context_full()
+                    || e.status == 402
+                    || matches!(
+                        e.code(),
+                        Some(
+                            "invalid_prompt"
+                                | "credit_balance_exhausted"
+                                | "insufficient_quota"
+                                | "quota_exceeded"
+                                | "billing_hard_limit_reached"
+                        )
+                    )
+            }) {
                 return Err(error);
             }
             if !without_stream_options
@@ -1077,23 +1103,16 @@ impl Agent {
             let stream_failure = error.is::<StreamInterrupted>()
                 || api.is_some_and(|e| {
                     e.status == 200
-                        && !e.context_full()
                         && !matches!(
                             e.code(),
                             Some("server_overloaded" | "policy_capacity_unavailable")
                         )
                 });
             let request_failure = api.is_some_and(|e| {
-                !matches!(
-                    e.code(),
-                    Some("insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached")
-                ) && (matches!(e.status, 408 | 409 | 500..=599)
+                matches!(e.status, 408 | 409 | 500..=599)
                     || e.status == 429
                         && (e.retry_after.is_some()
-                            || matches!(
-                                e.code(),
-                                Some("rate_limit_exceeded" | "rate_limit_error")
-                            )))
+                            || matches!(e.code(), Some("rate_limit_exceeded" | "rate_limit_error")))
             }) || req_error
                 .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_body());
             let is_remote = reqwest::Url::parse(&cfg.api_base).ok().is_some_and(|url| {

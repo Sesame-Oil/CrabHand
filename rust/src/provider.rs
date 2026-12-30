@@ -65,6 +65,15 @@ pub struct ApiError {
     pub retry_after: Option<f64>,
 }
 
+fn context_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "context_length_exceeded" | "context_window_exceeded" | "model_context_window_exceeded"
+        )
+    )
+}
+
 impl ApiError {
     pub fn code(&self) -> Option<&str> {
         let error = self.body.get("error").unwrap_or(&self.body);
@@ -78,10 +87,7 @@ impl ApiError {
         if self.status == 429 || self.plan_limit() {
             return false;
         }
-        if matches!(
-            self.code(),
-            Some("context_length_exceeded" | "model_context_window_exceeded")
-        ) {
+        if context_code(self.code()) {
             return true;
         }
         let error = self.body.get("error").unwrap_or(&self.body);
@@ -138,6 +144,7 @@ pub struct Reply {
     pub(crate) prompt_limit: Option<usize>,
     pub(crate) imported_tokens: Option<u64>,
     pub incomplete: bool,
+    pub(crate) exhausted: bool,
     removed_reasoning: std::collections::HashSet<String>,
 }
 
@@ -571,7 +578,8 @@ pub(crate) async fn send_copilot(
     }
     let mut decoded = decode(
         Provider::OpenaiChat,
-        json!({"choices":[{"message":reply["output"],
+        json!({"status":reply["status"],"incomplete_details":reply["incomplete_details"],
+        "choices":[{"message":reply["output"],
         "finish_reason":if reply["status"] == "incomplete" { "length" } else { "stop" }}],"usage":reply["usage"]}),
     )?;
     decoded.prompt_limit = reply["_provider_context_window"]
@@ -761,9 +769,78 @@ impl Sse {
 }
 
 #[derive(Default)]
+struct ChatSlots {
+    calls: Vec<(u64, Value)>,
+    ids: BTreeMap<String, usize>,
+    indices: BTreeMap<u64, Vec<usize>>,
+    next: u64,
+}
+
+impl ChatSlots {
+    fn slot(&mut self, tool: &Value) -> Result<&mut Value> {
+        let idx = tool["index"]
+            .as_u64()
+            .or_else(|| tool["index"].as_str()?.parse().ok());
+        let id = tool["id"].as_str().filter(|s| !s.is_empty());
+        let named = tool["function"]["name"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+        let mut slot = id.and_then(|v| self.ids.get(v).copied());
+        if slot.is_none() {
+            let candidates = idx.and_then(|i| self.indices.get(&i));
+            let last = match idx {
+                Some(_) => candidates.and_then(|v| v.last().copied()),
+                None => self.calls.len().checked_sub(1),
+            };
+            if id.is_some() {
+                slot =
+                    last.filter(|&i| self.calls[i].1["id"].is_null() && (idx.is_some() || !named));
+            } else if (idx.is_some() && candidates.is_none_or(|v| v.len() == 1))
+                || (idx.is_none() && self.calls.len() == 1 && !named)
+            {
+                slot = last;
+            } else {
+                // Never guess which parallel command an anonymous fragment belongs to.
+                let mut pending = self.calls.iter().enumerate().filter(|(i, (_, call))| {
+                    candidates.is_none_or(|v| v.contains(i))
+                        && call["function"]["arguments"]
+                            .as_str()
+                            .is_none_or(|s| serde_json::from_str::<Value>(s).is_err())
+                });
+                slot = pending.next().map(|(i, _)| i);
+                if pending.next().is_some() {
+                    return Err(StreamInterrupted.into());
+                }
+                if slot.is_none() && !named {
+                    slot = last;
+                }
+            }
+        }
+        let slot = slot.unwrap_or_else(|| {
+            let order = idx.unwrap_or(self.next);
+            self.next = self.next.max(order.saturating_add(1));
+            self.calls
+                .push((order, json!({"type":"function","function":{}})));
+            self.calls.len() - 1
+        });
+        if let Some(idx) = idx {
+            let slots = self.indices.entry(idx).or_default();
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+        }
+        if let Some(id) = id {
+            self.ids.insert(id.to_owned(), slot);
+        }
+        Ok(&mut self.calls[slot].1)
+    }
+}
+
+#[derive(Default)]
 struct Assembly {
     output: BTreeMap<u64, Value>,
     unindexed: Vec<(u64, Value)>,
+    chat: ChatSlots,
     tool_json: BTreeMap<u64, String>,
     message: Value,
     usage: Value,
@@ -927,11 +1004,7 @@ impl Assembly {
                         merge_reasoning_details(&mut self.message["reasoning_details"], details);
                     }
                     for tool in array(&delta["tool_calls"]) {
-                        let index = tool["index"].as_u64().unwrap_or(self.output.len() as u64);
-                        let result = self
-                            .output
-                            .entry(index)
-                            .or_insert_with(|| json!({"type":"function","function":{}}));
+                        let result = self.chat.slot(tool)?;
                         if tool["id"].as_str().is_some_and(|id| !id.is_empty()) {
                             result["id"] = tool["id"].clone();
                         }
@@ -1009,7 +1082,7 @@ impl Assembly {
         if !self.complete {
             return Err(StreamInterrupted.into());
         }
-        let mut output: Vec<_> = if self.unindexed.is_empty() {
+        let output: Vec<_> = if self.unindexed.is_empty() {
             self.output.into_values().collect()
         } else {
             let mut items: Vec<_> = self.output.into_iter().chain(self.unindexed).collect();
@@ -1029,13 +1102,11 @@ impl Assembly {
             }
             Provider::OpenaiChat | Provider::Copilot => {
                 let mut message = self.message;
-                if !output.is_empty() {
-                    for (index, call) in output.iter_mut().enumerate() {
-                        if call["id"].as_str().is_none_or(str::is_empty) {
-                            call["id"] = json!(format!("call_{index}"));
-                        }
-                    }
-                    message["tool_calls"] = json!(output);
+                let mut calls = self.chat.calls;
+                if !calls.is_empty() {
+                    calls.sort_by_key(|(index, _)| *index);
+                    message["tool_calls"] =
+                        Value::Array(calls.into_iter().map(|(_, call)| call).collect());
                 }
                 json!({"choices":[{"message":message,"finish_reason":self.response}],"usage":self.usage})
             }
@@ -1181,6 +1252,7 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
         prompt_limit: None,
         imported_tokens: None,
         incomplete: false,
+        exhausted: false,
         removed_reasoning: array(&data["input_transformations"])
             .iter()
             .filter(|item| {
@@ -1196,6 +1268,15 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
             })
             .collect(),
     };
+    // A paid input may end with a syntactically valid but unfinished tool call.
+    if (data["status"] == "incomplete"
+        && context_code(data["incomplete_details"]["reason"].as_str()))
+        || data["stop_reason"] == "model_context_window_exceeded"
+    {
+        reply.exhausted = true;
+        reply.incomplete = true;
+        return Ok(reply);
+    }
     if data["refusal"].is_object()
         || data["stop_reason"] == "refusal"
         || array(&data["output"]).iter().any(|item| {
@@ -1251,7 +1332,14 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
             let choice = array(&data["choices"])
                 .first()
                 .context("missing Chat Completions choice")?;
-            let message = &choice["message"];
+            let mut message = choice["message"].clone();
+            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls.iter_mut().filter(|c| c.is_object()) {
+                    if call["id"].as_str().is_none_or(str::is_empty) {
+                        call["id"] = json!(format!("call_{}", uuid::Uuid::new_v4().simple()));
+                    }
+                }
+            }
             if !message.is_object() {
                 bail!("missing assistant message");
             }
@@ -1262,7 +1350,7 @@ fn decode(provider: Provider, data: Value) -> Result<Reply> {
                     .calls
                     .push(read_call(call, "id", &call["function"], "arguments")?);
             }
-            reply.items.push(message.clone());
+            reply.items.push(message);
         }
         Provider::Anthropic => {
             let content = data["content"]
@@ -1337,6 +1425,43 @@ mod stream_tests {
             .unwrap();
         }
         assembly.finish(Provider::OpenaiChat).unwrap()
+    }
+
+    #[test]
+    fn chat_fragments_follow_ids_when_indices_are_missing_or_reused() {
+        let mut slots = ChatSlots::default();
+        for id in ["a", "b"] {
+            let call = slots.slot(&json!({"id":id,"index":0})).unwrap();
+            call["id"] = json!(id);
+            call["function"]["arguments"] = json!("{");
+        }
+        assert!(slots.slot(&json!({"index":0})).is_err());
+        assert!(slots.slot(&json!({})).is_err());
+        slots.slot(&json!({"id":"a"})).unwrap()["function"]["arguments"] = json!("{}");
+        assert_eq!(slots.slot(&json!({"index":null})).unwrap()["id"], "b");
+        let mut reply = json!({"choices":[{"message":{"tool_calls":[
+            {"function":{"name":"bash","arguments":"{}"}}]}}]});
+        let a = decode(Provider::OpenaiChat, reply.clone()).unwrap();
+        let b = decode(Provider::OpenaiChat, reply.take()).unwrap();
+        assert_ne!(a.calls[0].id, b.calls[0].id);
+        assert_eq!(a.items[0]["tool_calls"][0]["id"], a.calls[0].id);
+    }
+
+    #[test]
+    fn anthropic_context_stop_is_not_an_output_token_limit() {
+        let reply = decode(
+            Provider::Anthropic,
+            json!({"stop_reason":"model_context_window_exceeded",
+            "content":[{"type":"tool_use","id":"partial","name":"bash","input":{}}]}),
+        )
+        .unwrap();
+        assert!(reply.exhausted && reply.calls.is_empty() && reply.items.is_empty());
+        let reply = decode(
+            Provider::Anthropic,
+            json!({"stop_reason":"max_tokens","content":[]}),
+        )
+        .unwrap();
+        assert!(reply.incomplete && !reply.exhausted);
     }
 
     #[test]

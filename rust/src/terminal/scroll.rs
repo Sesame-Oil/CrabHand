@@ -17,6 +17,7 @@ pub(super) struct Pane {
     press: Option<(Instant, Point)>,
     selection: Option<(Point, Point)>,
     word: bool,
+    link: Option<(Point, String)>,
 }
 
 impl Pane {
@@ -127,7 +128,72 @@ impl Pane {
     }
 }
 
+// Find the target in the original line, not a truncated fragment of a wrapped URL.
+fn link_at(text: &str, columns: usize, from_bottom: usize, x: usize) -> Option<String> {
+    let mut remaining = from_bottom;
+    for line in text.rsplit('\n') {
+        let wrapped = super::wrap(line, columns);
+        if remaining >= wrapped.len() {
+            remaining -= wrapped.len();
+            continue;
+        }
+        let row = wrapped.len() - remaining - 1;
+        let mut byte = wrapped[..row].iter().map(String::len).sum::<usize>();
+        let mut col = 0;
+        for c in wrapped[row].chars() {
+            col += width(c);
+            if col > x {
+                break;
+            }
+            byte += c.len_utf8();
+        }
+        if col <= x {
+            return None;
+        }
+        let boundary = |c: char| c.is_whitespace() || "<>\"`".contains(c);
+        let token = line[..byte].rsplit(boundary).next()?;
+        let start = byte - token.len();
+        let token = line[start..].split(boundary).next()?;
+        let raw = token.trim_start_matches(['(', '[']);
+        let start = start + token.len() - raw.len();
+        let mut raw = raw.trim_end_matches(['.', ',', ';', ':', '!', ']']);
+        if raw.ends_with(')') && raw.matches(')').count() > raw.matches('(').count() {
+            raw = &raw[..raw.len() - 1];
+        }
+        if byte < start || byte >= start + raw.len() {
+            return None;
+        }
+        if !(raw.starts_with("https://") || raw.starts_with("http://")) {
+            return None;
+        }
+        let url = reqwest::Url::parse(raw).ok()?;
+        return (url.has_host() && url.username().is_empty() && url.password().is_none())
+            .then(|| raw.to_owned());
+    }
+    None
+}
+
 impl View {
+    fn reply_link(&self, y: usize, x: usize) -> Option<String> {
+        let columns = self.pane.columns;
+        let room = columns.checked_sub(4)?;
+        let mut below = self.scroll + self.pane.height.checked_sub(y + 1)?;
+        if self.scroll == 0 {
+            let total = self.scroll_rows(columns, self.pane.height).len();
+            below = total.checked_sub(y + 1)?;
+        }
+        for (text, tone) in self.entries(columns) {
+            let count = super::gutter(&text, tone, columns, below + 1).len();
+            if count > below {
+                if !matches!(tone, Tone::Reply) {
+                    return None;
+                }
+                return link_at(&text, room, below, x.checked_sub(4)?);
+            }
+            below -= count;
+        }
+        None
+    }
     pub(super) fn mouse_event(&mut self, event: MouseEvent) -> Option<String> {
         use MouseEventKind::*;
         self.dirty = true;
@@ -137,6 +203,7 @@ impl View {
             ScrollUp => self.scroll = self.scroll.saturating_add(3),
             ScrollDown => self.scroll = self.scroll.saturating_sub(3),
             Down(MouseButton::Left) if y < self.pane.height => {
+                self.pane.link = self.reply_link(y, x).map(|url| ((y, x), url));
                 let log = self.scroll_rows(self.pane.columns, usize::MAX);
                 let row = log.len().saturating_sub(self.scroll + self.pane.height) + y;
                 if let Some((text, _)) = log.get(row) {
@@ -144,6 +211,7 @@ impl View {
                 }
             }
             Drag(MouseButton::Left) if self.pane.tracking() => {
+                self.pane.link = None;
                 let total = self.scroll_rows(self.pane.columns, usize::MAX).len();
                 if y == 0 {
                     self.scroll = (self.scroll + 1).min(total.saturating_sub(self.pane.height));
@@ -156,7 +224,16 @@ impl View {
                     *end = (row, x);
                 }
             }
+            Down(MouseButton::Right) => return self.reply_link(y, x),
             Up(MouseButton::Left) if self.pane.tracking() => {
+                if let Some((point, url)) = self.pane.link.take()
+                    && point == (y, x)
+                    && self.reply_link(y, x).as_ref() == Some(&url)
+                {
+                    self.pane.selection = None;
+                    freehand_rs::auth::open_browser(&url);
+                    return None;
+                }
                 let log = self.scroll_rows(self.pane.columns, usize::MAX);
                 return self.pane.take(&log);
             }
@@ -169,6 +246,26 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wrapped_web_links_keep_the_full_destination_and_ignore_other_schemes() {
+        let md = super::super::layout::markdown("[문서](https://example.org/path)");
+        assert_eq!(
+            link_at(md.plain(), 10, 1, 1).as_deref(),
+            Some("https://example.org/path")
+        );
+        assert_eq!(
+            link_at("한글 https://example.org/", 40, 0, 6).as_deref(),
+            Some("https://example.org/")
+        );
+        assert!(link_at(md.plain(), 10, 0, 0).is_none());
+        for url in [
+            "file:///tmp/test",
+            "javascript:alert(1)",
+            "https://user@example.org/",
+        ] {
+            assert!(link_at(url, 40, 0, 1).is_none());
+        }
+    }
     #[test]
     fn viewport_tracks_new_output_only_at_the_bottom() {
         let mut pane = Pane::default();

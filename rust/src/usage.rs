@@ -168,9 +168,20 @@ pub(crate) fn price(session: &Session, input_tokens: u64) -> Option<Value> {
 
 pub(crate) fn record(session: &mut Session, raw: &Value) -> Total {
     let mut current = from_wire(raw);
-    let cost = price(session, current.input_tokens)
-        .map(|rate| rate_cost(&rate, &current))
-        .or_else(|| raw["cost_usd"].as_f64().or_else(|| raw["cost"].as_f64()));
+    let byok = raw["is_byok"] == true;
+    let actual = raw["cost_details"]["upstream_inference_cost"]
+        .as_f64()
+        .filter(|_| byok && session.config.runtime.pricing_per_token.is_none())
+        .map(|amount| amount + raw["cost"].as_f64().unwrap_or_default());
+    let cost = actual
+        .or_else(|| price(session, current.input_tokens).map(|rate| rate_cost(&rate, &current)))
+        .or_else(|| {
+            if byok {
+                None
+            } else {
+                raw["cost_usd"].as_f64().or_else(|| raw["cost"].as_f64())
+            }
+        });
     current.cost_usd = cost.unwrap_or_default();
     current.unpriced_calls = u64::from(cost.is_none());
     session.info.usage.add(&current);
@@ -257,6 +268,18 @@ pub fn plan(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn byok_adds_router_fee_unless_an_explicit_rate_overrides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg =
+            crate::config::Config::new(Default::default(), Default::default(), false).unwrap();
+        let mut session = Session::create(dir.path(), dir.path().into(), cfg).unwrap();
+        let raw = serde_json::json!({"is_byok":true,"cost":0.25,"cost_details":{"upstream_inference_cost":1}});
+        assert_eq!(record(&mut session, &raw).cost_usd, 1.25);
+        session.config.runtime.pricing_per_token = Some(serde_json::json!({"input":0.1}));
+        assert_eq!(record(&mut session, &raw).cost_usd, 0.0);
+    }
 
     #[test]
     fn chooses_server_schedule_and_bounds_unknown_resets() {

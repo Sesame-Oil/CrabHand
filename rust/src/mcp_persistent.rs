@@ -25,6 +25,16 @@ use tokio::{
 const IDLE: Duration = Duration::from_secs(300);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+fn server_folder(spec: &Spec) -> Result<PathBuf> {
+    if let Some(cwd) = &spec.cwd {
+        return Ok(cwd.canonicalize()?);
+    }
+    let here = env::current_dir()?;
+    Ok(freehand_rs::commands::git_root(&here)
+        .unwrap_or(here)
+        .canonicalize()?)
+}
+
 fn socket(home: &Path, name: &str, spec: &Spec) -> Result<PathBuf> {
     let root = home.join("rust-mcp");
     session::private_dir(&root)?;
@@ -34,7 +44,12 @@ fn socket(home: &Path, name: &str, spec: &Spec) -> Result<PathBuf> {
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
         "the Rust MCP socket directory must be private and owned by the current user"
     );
-    let fields = json!([name, spec, freehand_rs::mcp::expanded_env(spec)]);
+    let fields = json!([
+        name,
+        spec,
+        server_folder(spec)?,
+        freehand_rs::mcp::expanded_env(spec)
+    ]);
     let hash = Sha256::digest(serde_json::to_vec(&fields)?);
     let short: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(root.canonicalize()?.join(format!("{short}.sock")))
@@ -225,6 +240,7 @@ pub async fn serve(home: &Path, name: &str, mut spec: Spec, http: Client) -> Res
     let listener = UnixListener::bind(&socket)?;
     let _unlink = Unlink::new(socket.clone())?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    spec.cwd = Some(server_folder(&spec)?);
     spec.persistent = false;
     let mut conn = Connection::open(http, spec, DEFAULT_TIMEOUT).await?;
     loop {

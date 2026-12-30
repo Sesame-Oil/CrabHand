@@ -547,6 +547,7 @@ pub fn markdown(source: &str) -> Markdown {
     let source = clean(source);
     let mut out = String::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut link = None;
     let mut code = false;
     let mut quote = 0usize;
     let mut tables = Vec::new();
@@ -561,6 +562,17 @@ pub fn markdown(source: &str) -> Markdown {
         Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     for ev in Parser::new_ext(&source, options) {
         match ev {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                link = Some((out.len(), clean(&dest_url)));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((start, url)) = link.take()
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                    && out[start..] != url
+                {
+                    out.push_str(&format!(" <{url}>"));
+                }
+            }
             Event::Start(Tag::Heading { .. }) => newline(&mut out),
             Event::End(TagEnd::Heading(level)) => {
                 newline(&mut out);

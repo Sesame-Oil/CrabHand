@@ -773,7 +773,19 @@ async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Valu
         )
         .await?;
         let tracking = tracked.trim().split_once(' ');
-        let (remote, destination) = tracking.unwrap_or((remote, &head));
+        let (remote, upstream) = tracking.unwrap_or((remote, &head));
+        // Creating a topic from origin/main sets its upstream to main, not its push destination.
+        let redirect = upstream != head
+            && !matches!(
+                git_command(cwd, "git", &["config", "--get", "push.default"])
+                    .await
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "upstream" | "tracking"
+            );
+        let destination = if redirect { head.as_str() } else { upstream };
         ensure!(
             remotes.lines().any(|r| r == remote) && !remote.starts_with('-'),
             "invalid push remote"
@@ -804,7 +816,14 @@ async fn branch_action(cwd: &Path, home: &Path, input: &GitInput) -> Result<Valu
             input.confirm && input.target.as_ref() == Some(&target),
             "push target changed; confirm again"
         );
-        let output = push_branch(cwd, remote, &head, destination, tracking.is_none()).await?;
+        let output = push_branch(
+            cwd,
+            remote,
+            &head,
+            destination,
+            redirect || tracking.is_none(),
+        )
+        .await?;
         return Ok(json!({"status":output}));
     }
     let remote_head = format!("refs/remotes/{remote}/HEAD");
@@ -1244,6 +1263,34 @@ mod tests {
             .unwrap();
         assert_eq!(refs.lines().count(), 1);
         assert!(refs.contains("refs/heads/main"));
+        git_command(cwd, "git", &["checkout", "-b", "topic", "origin/main"])
+            .await
+            .unwrap();
+        git_command(cwd, "git", &["config", "push.default", "upstream"])
+            .await
+            .unwrap();
+        assert_eq!(
+            call(json!({"action":"push-target"})).await.unwrap()["destination"],
+            "main"
+        );
+        git_command(cwd, "git", &["config", "push.default", "simple"])
+            .await
+            .unwrap();
+        let topic = call(json!({"action":"push-target"})).await.unwrap();
+        assert_eq!(topic["destination"], "topic");
+        call(json!({"action":"push","confirm":true,"target":topic["target"]}))
+            .await
+            .unwrap();
+        assert_eq!(
+            git_command(cwd, "git", &["config", "branch.topic.merge"])
+                .await
+                .unwrap()
+                .trim(),
+            "refs/heads/topic"
+        );
+        git_command(cwd, "git", &["checkout", "main"])
+            .await
+            .unwrap();
         git_command(
             cwd,
             "git",

@@ -961,6 +961,61 @@ fn responses_retry_does_not_repeat_a_tool_and_can_continue_session() {
 }
 
 #[test]
+fn exhaustion_never_runs_partial_calls_or_retries_permanent_errors() {
+    let call = json!({"type":"function_call","name":"bash","call_id":"partial",
+        "arguments":json!({"command":"touch should-not-exist"}).to_string()});
+    for (status, mime, body) in [
+        (
+            "200 OK",
+            "text/event-stream",
+            sse(&[json!({"type":"response.incomplete","response":{
+            "status":"incomplete","incomplete_details":{"reason":"model_context_window_exceeded"},
+            "output":[call],"usage":{"input_tokens":37}}})]),
+        ),
+        (
+            "503 Service Unavailable",
+            "application/json",
+            json!({"error":{"code":"context_length_exceeded"}}).to_string(),
+        ),
+        (
+            "200 OK",
+            "text/event-stream",
+            sse(&[json!({"type":"error","code":"credit_balance_exhausted"})]),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mock = server("/v1/responses", vec![(status, mime, body.clone())]);
+        let output = cmd(temp.path())
+            .args([
+                "--api-base",
+                &mock.url,
+                "--auth",
+                "none",
+                "-p",
+                "test",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(mock.task.join().unwrap().len(), 1);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !text.contains(r#""type":"retry""#) && !text.contains("tool_start"),
+            "{text}"
+        );
+        assert!(!temp.path().join("should-not-exist").exists());
+        if body.contains("partial") {
+            let stats = cmd(temp.path()).arg("stats").output().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&stats.stdout).unwrap()["input_tokens"],
+                37
+            );
+        }
+    }
+}
+
+#[test]
 fn api_key_quota_error_is_not_polled_and_a_pending_turn_can_be_retried() {
     let temp = tempfile::tempdir().unwrap();
     let mock = server(
@@ -1705,6 +1760,17 @@ async fn browser_runs_two_sessions_in_one_project_and_stops_only_the_selected_tu
     })
     .await
     .unwrap();
+    // A rejected merge must leave the entire queue available for the next claim.
+    let full = json!({"session":first,"text":"x".repeat(256*1024)});
+    assert!(
+        !send("queue/return", Some(full))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(view().await["returned"], json!([first]));
     let current_draft = json!({"session":first,"text":"Keep this draft"});
     let returned: Value = send("queue/return", Some(current_draft.clone()))
         .send()

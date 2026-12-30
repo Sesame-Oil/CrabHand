@@ -104,7 +104,9 @@ a clipboard image on macOS and on Linux with `wl-paste` or `xclip`. `!` runs a s
 `!!` runs locally. Escape stops a running command or turn, and Ctrl+O expands command output. `/login` shows the
 sign-in options; `/logout` removes saved credentials without changing environment variables.
 
-Wheel scrolling is enabled by default. Drag to copy text, or double-click to copy a word or path. PgUp/PgDn
+A paste event without text also checks for a clipboard image. Click an HTTP or HTTPS URL in a reply to open it,
+or right-click to copy it. Wheel scrolling is enabled by default. Drag to copy text, or double-click to copy a word
+or path. PgUp/PgDn
 move by a page; End returns to the newest line. New output does not pull you away from older lines. Use
 `/mouse off` for the terminal's own text selection, `/mouse on` to restore capture, or `/mouse` to toggle.
 `/vim on`, `/vim off`, `/thinking titles|full|off` and `/theme auto|dark|light` work during turns too.
@@ -184,7 +186,8 @@ conversation as an HTML file named after the session. Use `--line` for the line 
   Sign in from the CLI before using an editor that needs credentials.
 - MCP servers from the user's `config.json`: `mcp add`, `list`, `remove`, `tools` and `call`, using stdio or streamable
   HTTP. `mcp add NAME --persistent -- COMMAND [ARGS...]` keeps a Unix stdio server alive across invocations (five
-  minutes idle). In `--env` and `--header` values, `${NAME}` expands from the environment at runtime.
+  minutes idle). The server runs in its configured `cwd`, otherwise the Git root or current directory. Each
+  resolved directory has its own server. In `--env` and `--header` values, `${NAME}` expands from the environment.
   For remote OAuth servers use `crabhand mcp login NAME` (`--no-browser` prints the link without opening it).
   `crabhand mcp logout NAME` forgets the local grant; it does not revoke the account at the provider.
   A Bearer challenge with `resource_metadata` during initialization can start sign-in automatically.
@@ -197,6 +200,7 @@ conversation as an HTML file named after the session. Use `--line` for the line 
 - Interactive questions are enabled in the browser and full-screen terminal for OpenAI Responses, Chat and
   Anthropic. Choose **Settings → Proactive questions** or set `"request_user_input": false` in `config.json`
   to disable the tool on future turns. Press F2 in the terminal or use the browser card to answer or skip.
+  Waiting questions open automatically. Click an option or use ↑/↓ and Enter. Esc hides the card; F2 reopens it.
   No option is preselected. A group holds one to three questions. The model can continue other work or wait
   explicitly. Ordinary messages do not release a waiting question. Unanswered requests expire with the turn;
   partially filled browser answers can be moved to the draft. Headless runs do not expose the tool.
